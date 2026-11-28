@@ -75,6 +75,11 @@ pub struct Pipelines<'g> {
 }
 
 impl<'g> Pipelines<'g> {
+    /// Pipelines built or refused so far.
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
             gpu,

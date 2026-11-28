@@ -35,6 +35,8 @@ const BUFFER: u32 = 1;
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
+/// The most evicted addresses `VkBackend::evicted_at` remembers.
+const EVICTED_CAP: usize = 1 << 16;
 
 /// A device-local image standing for one title resource.
 pub(super) struct TitleImage {
@@ -65,6 +67,8 @@ pub(super) struct TitleImage {
     pub(super) views: HashMap<super::textures::TexKey, vk::ImageView>,
     /// The image has `STORAGE` usage (unordered access, chunk 10c).
     pub(super) storage: bool,
+    /// An image at the same address was evicted before this one was made (upload counters).
+    pub(super) reborn: bool,
 }
 
 /// The copyable part of a `TitleImage`, used while recording.
@@ -152,6 +156,31 @@ fn host_memory_note() -> String {
     )
 }
 
+/// Bytes of title memory that were not resident when a texture hash or a GPU import first
+/// read them (`absent_bytes`): over the title's shared pool, pages our reads or the import's
+/// pinning brought in (an anonymous page read is the zero page and costs nothing).
+pub(super) static ABSENT_HASHED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(super) static ABSENT_IMPORTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// How many bytes of the pages over `at..at + len` are not resident (`mincore`); 0 when the
+/// kernel cannot tell.
+pub(super) fn absent_bytes(at: usize, len: usize) -> u64 {
+    const PAGE: usize = 4096;
+    if len == 0 {
+        return 0;
+    }
+    let start = at & !(PAGE - 1);
+    let span = (at + len).next_multiple_of(PAGE) - start;
+    let mut v = vec![0u8; span / PAGE];
+    // SAFETY: `v` holds one byte per page of the page-aligned range.
+    if unsafe { libc::mincore(start as *mut libc::c_void, span, v.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    v.iter().filter(|&&b| b & 1 == 0).count() as u64 * PAGE as u64
+}
+
 /// Frees staging buffers whose submission has completed (or failed before using them).
 fn free_staging(gpu: &Gpu, staging: Vec<Staging>) {
     for s in staging {
@@ -222,6 +251,11 @@ pub struct VkBackend<'g> {
     pub(super) frames: u64,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
+    /// The addresses of evicted images not made again since (upload counters): at most one
+    /// per address a texture was made at.
+    pub(super) evicted_at: HashSet<u64>,
+    /// When the last `NATIV64_MEM_REPORT` line was printed.
+    mem_report: Option<std::time::Instant>,
     /// Tests: the most device memory the images may hold (a failing allocation beyond it).
     #[cfg(test)]
     pub(super) budget: Option<u64>,
@@ -360,6 +394,8 @@ impl<'g> VkBackend<'g> {
             dump: None,
             frames: 0,
             dd: Default::default(),
+            evicted_at: HashSet::new(),
+            mem_report: None,
             #[cfg(test)]
             budget: None,
             heap: ImageHeap::default(),
@@ -467,6 +503,7 @@ impl<'g> VkBackend<'g> {
         free_staging(gpu, staging);
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
+        self.mem_report();
         super::profile::stop(super::profile::Phase::Record, tr);
         let total = t0.elapsed();
         if total >= super::profile::SLOW_EXECUTE {
@@ -705,6 +742,7 @@ impl<'g> VkBackend<'g> {
                 watched: Default::default(),
                 views: HashMap::new(),
                 storage,
+                reborn: self.evicted_at.remove(&address),
             })
         }
     }
@@ -770,16 +808,75 @@ impl<'g> VkBackend<'g> {
         self.stats.placed_bytes = bytes;
     }
 
+    /// Remembers that an image at `address` was evicted (upload counters); the set is
+    /// emptied past `EVICTED_CAP` addresses so that it stays bounded.
+    pub(super) fn note_evicted(&mut self, address: u64) {
+        if self.evicted_at.len() >= EVICTED_CAP {
+            self.evicted_at.clear();
+        }
+        self.evicted_at.insert(address);
+    }
+
+    /// `NATIV64_MEM_REPORT=<seconds>`: the memory line at most once in that period, from
+    /// `execute` (scene loads present nothing for minutes).
+    fn mem_report(&mut self) {
+        static PERIOD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let Some(period) = *PERIOD.get_or_init(|| {
+            std::env::var("NATIV64_MEM_REPORT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&s| s > 0)
+        }) else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .mem_report
+            .is_some_and(|t| now.duration_since(t).as_secs() < period)
+        {
+            return;
+        }
+        self.mem_report = Some(now);
+        let line = self.memory_line();
+        eprintln!("{line}");
+    }
+
     /// A line of memory counters (every 600 frames, and with `NATIV64_PROFILE`).
     pub(super) fn memory_line(&mut self) -> String {
         self.refresh_stats();
         let host = host_memory_note();
+        let (blocks, block_bytes) = self.heap.held();
+        let ours = format!(
+            "heap blocks {blocks} ({} MiB), staging {} MiB, imports {} ({} MiB, retired {}), \
+             view registry {} (~{} MiB), tex entries {}, bound {}+{}, evicted addresses {}, \
+             pipelines {}, image views {}",
+            block_bytes >> 20,
+            self.tex.ring.cap() >> 20,
+            self.draw.mem.imports(),
+            self.draw.mem.imported_bytes() >> 20,
+            self.draw.mem.retired(),
+            crate::d3d12::descriptor::view_capacity(),
+            (crate::d3d12::descriptor::view_capacity()
+                * (size_of::<Option<crate::d3d12::descriptor::View>>() + 12))
+                >> 20,
+            self.tex.entries_len(),
+            self.tex.bound_len().0,
+            self.tex.bound_len().1,
+            self.evicted_at.len(),
+            self.draw.pipelines.len(),
+            self.draw.image_view_count(),
+        );
+        let absent = format!(
+            "absent before hash {} MiB, before import {} MiB",
+            ABSENT_HASHED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            ABSENT_IMPORTED.load(std::sync::atomic::Ordering::Relaxed) >> 20
+        );
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
         let s = &self.stats;
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
-             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; {host}",
+             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1556,6 +1653,33 @@ pub(super) mod tests {
         b.execute(&[vec![clear([0.0, 1.0, 0.0, 1.0])]]);
         let r = b.read_back(res).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn absent_bytes_counts_the_pages_never_touched() {
+        let len = 16 * 4096;
+        // SAFETY: a fresh private anonymous mapping, unmapped below.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let at = p as usize;
+        assert_eq!(absent_bytes(at, len), len as u64);
+        // SAFETY: inside the mapping.
+        unsafe { std::ptr::write_bytes((at + 4096) as *mut u8, 1, 2 * 4096) };
+        assert_eq!(absent_bytes(at, len), (len - 2 * 4096) as u64);
+        // an unaligned range counts the pages it touches
+        assert_eq!(absent_bytes(at + 4096 + 100, 4096), 0);
+        assert_eq!(absent_bytes(at + 100, 10), 4096);
+        // SAFETY: the mapping made above.
+        unsafe { libc::munmap(p, len) };
     }
 
     #[test]

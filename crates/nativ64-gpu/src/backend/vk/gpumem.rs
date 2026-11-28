@@ -154,7 +154,6 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// Bytes imported.
-    #[cfg(test)]
     pub fn imported_bytes(&self) -> usize {
         self.imports.values().map(|i| i.buffer.len).sum()
     }
@@ -191,13 +190,11 @@ impl<'g> GpuMemory<'g> {
     }
 
     /// How many ranges are imported.
-    #[cfg(test)]
     pub fn imports(&self) -> usize {
         self.imports.len()
     }
 
     /// How many replaced imports are waiting for the submission to finish.
-    #[cfg(test)]
     pub fn retired(&self) -> usize {
         self.retired.len()
     }
@@ -324,6 +321,10 @@ impl<'g> GpuMemory<'g> {
         let ti = profile::start();
         let t0 = std::time::Instant::now();
         let step = profile::step(profile::Step::Import);
+        super::replay::ABSENT_IMPORTED.fetch_add(
+            super::replay::absent_bytes(start, end - start),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let imported = self.gpu.import_host(start as *mut u8, end - start);
         drop(step);
         profile::stop(profile::Phase::Import, ti);

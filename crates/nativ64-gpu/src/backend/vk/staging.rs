@@ -134,6 +134,11 @@ impl StagingRing {
         Ok((b.buffer, at, s))
     }
 
+    /// Bytes of the current buffer (0: none).
+    pub(super) fn cap(&self) -> u64 {
+        self.block.as_ref().map_or(0, |b| b.cap)
+    }
+
     /// Gives back the last `len` bytes of an allocation that was not used.
     pub(super) fn rollback(&mut self, len: usize) {
         self.used = self.used.saturating_sub(len as u64);

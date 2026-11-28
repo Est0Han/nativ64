@@ -150,6 +150,16 @@ pub(super) struct TexState {
 pub(super) const UPLOAD_CAP: u64 = 256 << 20;
 
 impl TexState {
+    /// Entries classified so far (one per registry index seen).
+    pub(super) fn entries_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Lengths of the bound view tables of bindings 0 and 1.
+    pub(super) fn bound_len(&self) -> (usize, usize) {
+        (self.bound.len(), self.bound1.len())
+    }
+
     /// The keys of the placed views registered so far.
     pub(super) fn placed_keys(&self) -> Vec<PlacedKey> {
         self.by_placed.keys().copied().collect()
@@ -553,6 +563,10 @@ fn upload(
     let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
     let t0 = std::time::Instant::now();
+    super::replay::ABSENT_HASHED.fetch_add(
+        super::replay::absent_bytes(at, size),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
     let data = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
     let hash = hash64(data);
@@ -626,6 +640,15 @@ fn upload(
         });
     }
     tex.staged += total as u64;
+    let cause = match (t.uploaded.is_some(), t.reborn) {
+        (true, _) => Exec::UploadsChanged,
+        (false, true) => {
+            profile::exec_add(Exec::RebornBytes, total as u64);
+            Exec::UploadsReborn
+        }
+        (false, false) => Exec::UploadsNew,
+    };
+    profile::exec_add(cause, 1);
     // SAFETY: `cb` is recording outside a rendering instance; the staging buffer lives until
     // the submission is done; the image is in GENERAL.
     unsafe { d.cmd_copy_buffer_to_image(cb, buffer, t.image, vk::ImageLayout::GENERAL, &regions) };
@@ -785,9 +808,12 @@ impl<'g> VkBackend<'g> {
     /// the descriptors that held its views are written again (holes until then).
     pub(super) fn evict(&mut self, victim: Victim) {
         self.stats.evictions += 1;
+        profile::exec_add(Exec::Evictions, 1);
         match victim {
             Victim::Image(res) => {
                 if let Some(Some(t)) = self.images.remove(&res) {
+                    profile::exec_add(Exec::EvictBytes, t.size);
+                    self.note_evicted(t.address);
                     self.draw.forget_image(res);
                     // SAFETY: the GPU is idle between submissions, and the image was not used
                     // by the recording one (`eviction_order`).
@@ -797,6 +823,8 @@ impl<'g> VkBackend<'g> {
             }
             Victim::Placed(key) => {
                 if let Some(Some(t)) = self.placed.remove(&key) {
+                    profile::exec_add(Exec::EvictBytes, t.size);
+                    self.note_evicted(t.address);
                     // SAFETY: as above.
                     unsafe { self.destroy(t) };
                 }

@@ -174,9 +174,18 @@ pub(super) enum Exec {
     PrepNs,
     /// Descriptor writes of the sync (views made included).
     DescrNs,
+    /// Uploads by cause: an image's first, a changed hash, the first of an image made again
+    /// after its address was evicted (and that one's bytes).
+    UploadsNew,
+    UploadsChanged,
+    UploadsReborn,
+    RebornBytes,
+    /// Images evicted and their device bytes.
+    Evictions,
+    EvictBytes,
 }
 
-const EXECS: usize = 17;
+const EXECS: usize = 23;
 static EXEC: [AtomicU64; EXECS] = [const { AtomicU64::new(0) }; EXECS];
 
 pub(super) fn exec_add(e: Exec, n: u64) {
@@ -224,7 +233,8 @@ pub(super) fn slow_line(
         "slow execute {:.0} ms ({draws} draws): sync {:.0} ms in {passes} passes, record {:.0} ms; \
          imports {} in {:.0} ms, uploads {} ({:.1} MB) in {:.0} ms, pipelines {} in {:.0} ms, \
          fence wait {:.0} ms; sync split: prep {:.0} ms, images {} in {:.0} ms (alloc {:.0} ms, \
-         evict {:.0} ms), overlap {:.0} ms, watch {:.0} ms (alias {:.0} ms), descr {:.0} ms",
+         evict {:.0} ms), overlap {:.0} ms, watch {:.0} ms (alias {:.0} ms), descr {:.0} ms; \
+         uploads split: new {}, changed {}, after eviction {} ({:.1} MB); evicted {} ({:.1} MB)",
         total.as_secs_f64() * 1e3,
         sync.as_secs_f64() * 1e3,
         record.as_secs_f64() * 1e3,
@@ -245,6 +255,12 @@ pub(super) fn slow_line(
         ms(took[Exec::WatchNs as usize]),
         ms(took[Exec::AliasNs as usize]),
         ms(took[Exec::DescrNs as usize]),
+        took[Exec::UploadsNew as usize],
+        took[Exec::UploadsChanged as usize],
+        took[Exec::UploadsReborn as usize],
+        took[Exec::RebornBytes as usize] as f64 / 1e6,
+        took[Exec::Evictions as usize],
+        took[Exec::EvictBytes as usize] as f64 / 1e6,
     )
 }
 
@@ -433,7 +449,8 @@ mod tests {
             "slow execute 1500 ms (42 draws): sync 400 ms in 2 passes, record 1100 ms; \
              imports 120 in 900 ms, uploads 3 (4.5 MB) in 50 ms, pipelines 5 in 300 ms, \
              fence wait 7 ms; sync split: prep 0 ms, images 9 in 80 ms (alloc 60 ms, evict 0 ms), \
-             overlap 0 ms, watch 20 ms (alias 10 ms), descr 0 ms"
+             overlap 0 ms, watch 20 ms (alias 10 ms), descr 0 ms; \
+             uploads split: new 0, changed 0, after eviction 0 (0.0 MB); evicted 0 (0.0 MB)"
         );
     }
 

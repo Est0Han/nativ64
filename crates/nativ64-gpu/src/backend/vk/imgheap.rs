@@ -131,6 +131,12 @@ impl ImageHeap {
         })
     }
 
+    /// The shared blocks alive and their bytes (dedicated allocations not included).
+    pub(super) fn held(&self) -> (usize, u64) {
+        let n = self.blocks.iter().flatten().count();
+        (n, n as u64 * BLOCK)
+    }
+
     /// Gives `m` back; a block left empty is freed.
     ///
     /// # Safety

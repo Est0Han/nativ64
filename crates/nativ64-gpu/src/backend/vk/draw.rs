@@ -247,6 +247,10 @@ impl<'g> DrawState<'g> {
     }
 
     /// The arena's size in bytes (0 when there is none).
+    pub(super) fn image_view_count(&self) -> usize {
+        self.image_views.len()
+    }
+
     pub(super) fn arena_bytes(&self) -> usize {
         self.arena.as_ref().map_or(0, |(b, _)| b.size)
     }
