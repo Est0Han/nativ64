@@ -529,12 +529,14 @@ fn upload(
     }
     let (at, size) = (t.address as usize, layout.size as usize);
     let tw = profile::exec_timer(Exec::WatchNs);
-    if !table::is_committed(at, size) {
+    // Held until the bytes are hashed and detiled: a title thread freeing or decommitting them
+    // meanwhile waits for it instead of pulling the pages from under the read.
+    let Some(_pinned) = table::pin_committed(at, size) else {
         log_once(format!(
             "texture memory {at:#x} (+{size:#x}) is not committed: not uploaded"
         ));
         return false;
-    }
+    };
     // pages not written since the last look: the hash would be the same
     let watched = super::watch::is_watched((at, at + size))
         || table::committed_run(at).is_some_and(super::watch::watch);
@@ -551,7 +553,7 @@ fn upload(
     let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
     let t0 = std::time::Instant::now();
-    // SAFETY: the range lies in committed, accessible pages of the memory table.
+    // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
     let data = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
     let hash = hash64(data);
     stats.hashed += size as u64;

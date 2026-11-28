@@ -23,7 +23,7 @@
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
@@ -167,14 +167,68 @@ struct Table {
     regions: BTreeMap<usize, Region>,
     /// Where the next address search of each `Placement::lo` starts.
     cursors: BTreeMap<usize, usize>,
+    /// Ranges a host thread is reading ([`pin_committed`]): `start..end`, one entry per pin.
+    pins: Vec<(usize, usize)>,
 }
 
+static TABLE: Mutex<Table> = Mutex::new(Table {
+    regions: BTreeMap::new(),
+    cursors: BTreeMap::new(),
+    pins: Vec::new(),
+});
+/// Signalled when a pin goes.
+static UNPINNED: Condvar = Condvar::new();
+
 fn table() -> MutexGuard<'static, Table> {
-    static T: Mutex<Table> = Mutex::new(Table {
-        regions: BTreeMap::new(),
-        cursors: BTreeMap::new(),
-    });
-    T.lock().unwrap_or_else(|e| e.into_inner())
+    TABLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits, the table unlocked meanwhile, until no pin overlaps `start..end`: what makes pages
+/// unreadable (decommit, release, a placeholder, a protection without read) waits for the
+/// readers that pinned them.
+fn unpinned(
+    mut t: MutexGuard<'static, Table>,
+    start: usize,
+    end: usize,
+) -> MutexGuard<'static, Table> {
+    while t.pins.iter().any(|&(s, e)| s < end && start < e) {
+        t = UNPINNED.wait(t).unwrap_or_else(|e| e.into_inner());
+    }
+    t
+}
+
+/// A range of committed, readable pages that stays so while this lives (see [`pin_committed`]).
+#[derive(Debug)]
+pub struct Pinned {
+    start: usize,
+    end: usize,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let mut t = table();
+        if let Some(i) = t.pins.iter().position(|&p| p == (self.start, self.end)) {
+            t.pins.swap_remove(i);
+        }
+        drop(t);
+        UNPINNED.notify_all();
+    }
+}
+
+/// When every page of `addr..addr + size` is committed and accessible (as [`is_committed`]):
+/// a pin that keeps them so until it is dropped. A `VirtualFree`, a placeholder split or a
+/// `VirtualProtect` that would take read access away from a pinned page waits for the pin, so
+/// a host thread (the GPU backend hashing or detiling a texture) can read title memory that
+/// another title thread is freeing. The pinning thread must not free or protect the range
+/// itself while it holds the pin, and must hold it briefly: such calls of the title block.
+pub fn pin_committed(addr: usize, size: usize) -> Option<Pinned> {
+    let end = addr.checked_add(size)?;
+    let mut t = table();
+    if !committed_in(&t, addr, end) {
+        return None;
+    }
+    t.pins.push((addr, end));
+    Some(Pinned { start: addr, end })
 }
 
 /// Ranges the GPU backend must forget (see [`take_gpu_changes`]).
@@ -409,6 +463,13 @@ pub fn mark_mapped(addr: usize, len: usize, protect: u32) -> Result<(), u32> {
 /// `MEM_RELEASE`: unmaps the allocation that starts exactly at `base`.
 pub fn release(base: usize) -> Result<(), u32> {
     let mut t = table();
+    loop {
+        let size = t.regions.get(&base).ok_or(ERROR_INVALID_ADDRESS)?.size;
+        t = unpinned(t, base, base + size);
+        if t.regions.get(&base).is_some_and(|r| r.size == size) {
+            break;
+        }
+    }
     let r = t.regions.remove(&base).ok_or(ERROR_INVALID_ADDRESS)?;
     // SAFETY: the whole mapping `alloc` made.
     unsafe { libc::munmap(base as *mut c_void, r.size) };
@@ -429,6 +490,13 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
         _ if kind == MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER && size != 0 => placeholder(addr, size),
         MEM_DECOMMIT => {
             let mut t = table();
+            if size != 0 {
+                let end = addr.checked_add(size).ok_or(ERROR_INVALID_PARAMETER)?;
+                t = unpinned(t, addr & !(PAGE - 1), align_up(end, PAGE));
+            } else if let Some(r) = t.regions.get(&addr) {
+                let end = addr + r.size;
+                t = unpinned(t, addr, end);
+            }
             let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
             let (start, end) = if size == 0 {
                 if addr != b {
@@ -459,9 +527,9 @@ pub fn free(addr: usize, size: usize, kind: u32) -> Result<(), u32> {
 /// placeholder: reserved pages, released later by its base) and the rest of the allocation it
 /// was in is split around it.
 fn placeholder(addr: usize, size: usize) -> Result<(), u32> {
-    let mut t = table();
-    let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
     let end = addr.checked_add(size).ok_or(ERROR_INVALID_PARAMETER)?;
+    let mut t = unpinned(table(), addr, end);
+    let b = find(&t, addr).ok_or(ERROR_INVALID_ADDRESS)?;
     if !addr.is_multiple_of(PAGE) || !end.is_multiple_of(PAGE) {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -508,8 +576,11 @@ pub fn is_committed(addr: usize, size: usize) -> bool {
     let Some(end) = addr.checked_add(size) else {
         return false;
     };
-    let t = table();
-    let Some(b) = find(&t, addr & !(PAGE - 1)) else {
+    committed_in(&table(), addr, end)
+}
+
+fn committed_in(t: &Table, addr: usize, end: usize) -> bool {
+    let Some(b) = find(t, addr & !(PAGE - 1)) else {
         return false;
     };
     let r = &t.regions[&b];
@@ -578,6 +649,9 @@ pub fn protect(addr: usize, size: usize, new: u32) -> Result<u32, u32> {
         .map(|e| align_up(e, PAGE))
         .ok_or(ERROR_INVALID_PARAMETER)?;
     let mut t = table();
+    if host_prot(new) & libc::PROT_READ == 0 {
+        t = unpinned(t, start, end);
+    }
     if let Some(b) = find(&t, start) {
         let region = t.regions.get_mut(&b).unwrap();
         if end > b + region.size {
@@ -837,6 +911,38 @@ mod tests {
             assert_eq!(VirtualFree(p, 0, MEM_RELEASE), 1);
             assert_eq!(u32_at(&mbi(p), 32), MEM_FREE);
         }
+    }
+
+    #[test]
+    fn a_pinned_range_is_freed_or_hidden_only_once_unpinned() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let p = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        assert!(pin_committed(p + 0xf800, 0x1000).is_none());
+        // a decommit, a protection without read and a release each wait for the reader
+        let changes: [fn(usize) -> bool; 3] = [
+            |p| free(p, 0x1000, MEM_DECOMMIT).is_ok(),
+            |p| protect(p + 0x1000, 0x1000, PAGE_NOACCESS).is_ok(),
+            |p| release(p).is_ok(),
+        ];
+        for change in changes {
+            let p = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+            let pin = pin_committed(p + 0x800, 0x1000).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let t = std::thread::spawn(move || tx.send(change(p)).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            // SAFETY: pinned, so still committed and readable.
+            assert_eq!(unsafe { ((p + 0x1700) as *const u8).read_volatile() }, 0);
+            drop(pin);
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            t.join().unwrap();
+        }
+        // other ranges are not held up
+        let q = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+        let _pin = pin_committed(q, 0x1000).unwrap();
+        assert!(protect(q + 0x1000, 0x1000, RO).is_ok());
+        assert!(free(q + 0x2000, 0x1000, MEM_DECOMMIT).is_ok());
+        assert!(pin_committed(q + 0x2000, 1).is_none());
     }
 
     #[test]
