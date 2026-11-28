@@ -887,9 +887,10 @@ impl<'g> VkBackend<'g> {
             self.draw.image_view_count(),
         );
         let absent = format!(
-            "absent before hash {} MiB, before import {} MiB",
+            "absent before hash {} MiB, before import {} MiB, pool holes not read {} MiB",
             ABSENT_HASHED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
-            ABSENT_IMPORTED.load(std::sync::atomic::Ordering::Relaxed) >> 20
+            ABSENT_IMPORTED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            crate::xmem::HOLES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) >> 20
         );
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();

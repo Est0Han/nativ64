@@ -567,8 +567,14 @@ fn upload(
         super::replay::absent_bytes(at, size),
         std::sync::atomic::Ordering::Relaxed,
     );
+    // Pages of the title's pool it never wrote are taken as zeros, not read: a read would make
+    // the pool allocate them (a render target or a texture not streamed in yet).
     // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
-    let data = unsafe { std::slice::from_raw_parts(at as *const u8, size) };
+    let gathered = unsafe { crate::xmem::copy_skipping_holes(at, size) };
+    // SAFETY: as above.
+    let data = gathered
+        .as_deref()
+        .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
     let hash = hash64(data);
     stats.hashed += size as u64;
     profile::stop(Phase::Hash, th);

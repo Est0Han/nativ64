@@ -357,6 +357,62 @@ pub fn is_pool_backed(address: usize) -> bool {
     p.views.contains_key(&(address & !(PHYSICAL_PAGE - 1)))
 }
 
+/// Bytes `copy_skipping_holes` gave as zeros instead of reading them (since the start).
+pub static HOLES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A copy of `at..at + len` in which the 64 KiB pages that view a pool slot with no data yet
+/// (`SEEK_DATA`: the title never wrote it) are zeros, not read; None when no page of the range
+/// is such a hole (read the memory itself). A read fault on a shared mapping fills the file, so
+/// reading a hole through its view would allocate pool memory that only ever holds zeros.
+///
+/// # Safety
+/// The pages of `at..at + len` that are not holes are readable.
+pub unsafe fn copy_skipping_holes(at: usize, len: usize) -> Option<Vec<u8>> {
+    let end = at.checked_add(len)?;
+    let holes: Vec<bool> = {
+        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let fd = p.fd?;
+        if p.views.is_empty() {
+            return None;
+        }
+        (at & !(PHYSICAL_PAGE - 1)..end)
+            .step_by(PHYSICAL_PAGE)
+            .map(|a| {
+                p.views.get(&a).is_some_and(|&slot| {
+                    let from = (slot * PHYSICAL_PAGE) as libc::off_t;
+                    // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read
+                    // or written through its offset).
+                    let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
+                    data < 0 || data >= from + PHYSICAL_PAGE as libc::off_t
+                })
+            })
+            .collect()
+    };
+    if !holes.contains(&true) {
+        return None;
+    }
+    // zeroed by the kernel: the hole pages of the copy are not touched either
+    let mut out = vec![0u8; len];
+    let first = at & !(PHYSICAL_PAGE - 1);
+    for (i, &hole) in holes.iter().enumerate() {
+        let page = first + i * PHYSICAL_PAGE;
+        let (from, to) = (page.max(at), (page + PHYSICAL_PAGE).min(end));
+        if hole {
+            HOLES_SKIPPED.fetch_add((to - from) as u64, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
+        // SAFETY: a page of the range that is not a hole (caller).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                from as *const u8,
+                out.as_mut_ptr().add(from - at),
+                to - from,
+            )
+        };
+    }
+    Some(out)
+}
+
 /// The pool: bytes of the pages the title holds, and bytes the memfd really holds (`st_blocks`,
 /// holes excluded). The second stays above the first only while freed pages are not punched.
 pub fn pool_usage() -> (u64, u64) {
@@ -921,6 +977,32 @@ mod tests {
             );
             XMemFreePhysicalPages(2, more.as_ptr());
             XMemFreePhysicalPages(2, pages[2..].as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_copy_gives_zeros_for_pages_never_written_without_filling_them() {
+        unsafe {
+            let (base, pages) = region_with_pages(3, 3);
+            std::ptr::write_bytes((base + PHYSICAL_PAGE) as *mut u8, 0x5a, PHYSICAL_PAGE);
+            assert!(!slot_has_data(pages[0]) && slot_has_data(pages[1]));
+            // from the middle of page 0 to the middle of page 2
+            let (at, len) = (base + 100, 2 * PHYSICAL_PAGE);
+            let copy = copy_skipping_holes(at, len).expect("holes in the range");
+            assert_eq!(copy.len(), len);
+            let split = PHYSICAL_PAGE - 100;
+            assert!(copy[..split].iter().all(|&b| b == 0));
+            assert!(copy[split..split + PHYSICAL_PAGE]
+                .iter()
+                .all(|&b| b == 0x5a));
+            assert!(copy[split + PHYSICAL_PAGE..].iter().all(|&b| b == 0));
+            assert!(
+                !slot_has_data(pages[0]) && !slot_has_data(pages[2]),
+                "the holes were not read"
+            );
+            // no hole: the memory is read as it is
+            assert!(copy_skipping_holes(base + PHYSICAL_PAGE, PHYSICAL_PAGE).is_none());
+            XMemFreePhysicalPages(3, pages.as_ptr());
         }
     }
 
