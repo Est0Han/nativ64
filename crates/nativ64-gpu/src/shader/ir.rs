@@ -2136,32 +2136,43 @@ fn simplify_phis(f: &mut Func) {
                 b.phis.retain(|p| !repl.contains_key(&p.dst));
             }
         }
-        // dead phis
-        let mut uses: HashMap<Val, usize> = HashMap::new();
-        let mut count = |s: &Src| {
+        // Dead phis, in one pass: a phi is live when an instruction, an import or a branch
+        // reads it, or a live phi does (cycles of phis nothing else reads go together). Peeling
+        // one layer per round took thousands of rounds on a shader of 14k blocks.
+        let mut live: HashSet<Val> = HashSet::new();
+        let mut work: Vec<Val> = Vec::new();
+        let mut mark = |s: &Src, work: &mut Vec<Val>| {
             if let Src::Val(v) = s {
-                *uses.entry(*v).or_default() += 1;
+                if live.insert(*v) {
+                    work.push(*v);
+                }
             }
         };
         for b in &f.blocks {
-            for p in &b.phis {
-                for (_, s) in &p.args {
-                    if *s != Src::Val(p.dst) {
-                        count(s);
-                    }
-                }
-            }
             for i in &b.insts {
-                i.srcs.iter().flatten().for_each(&mut count);
-                i.imps.iter().for_each(|(_, s)| count(s));
+                i.srcs.iter().flatten().for_each(|s| mark(s, &mut work));
+                i.imps.iter().for_each(|(_, s)| mark(s, &mut work));
             }
             if let Term::Branch { cond, .. } = &b.term {
-                cond.iter().for_each(|(_, s)| count(s));
+                cond.iter().for_each(|(_, s)| mark(s, &mut work));
             }
         }
+        let phi_args: HashMap<Val, &[(BlockId, Src)]> = f
+            .blocks
+            .iter()
+            .flat_map(|b| b.phis.iter().map(|p| (p.dst, &p.args[..])))
+            .collect();
+        while let Some(v) = work.pop() {
+            if let Some(args) = phi_args.get(&v) {
+                for (_, s) in args.iter() {
+                    mark(s, &mut work);
+                }
+            }
+        }
+        drop(phi_args);
         for b in &mut f.blocks {
             let before = b.phis.len();
-            b.phis.retain(|p| uses.contains_key(&p.dst));
+            b.phis.retain(|p| live.contains(&p.dst));
             changed |= b.phis.len() != before;
         }
         if !changed {

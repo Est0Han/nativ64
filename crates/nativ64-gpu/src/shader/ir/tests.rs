@@ -837,3 +837,80 @@ fn memory_forms_the_ir_cannot_model_are_typed_errors() {
         "{e}"
     );
 }
+
+/// A loop head whose phis form a long chain and a cycle nothing reads, beside a live pair:
+/// every dead phi goes in one round (peeling one layer per round hung the translation of a
+/// 14k-block program), the live ones and what they read stay.
+#[test]
+fn dead_phi_chains_and_cycles_go_in_one_round() {
+    // long enough that a round per layer would run for minutes
+    const N: u32 = 20_000;
+    let (a, b) = (Val(0), Val(1));
+    let v = |n: u32| Src::Val(Val(n));
+    let phi = |dst: u32, x: Src, y: Src| Phi {
+        reg: Reg::V(0),
+        dst: Val(dst),
+        args: vec![(0, x), (1, y)],
+    };
+    // chain: phi 2 reads arg b, phi k reads phi k - 1, phi N + 1 is the dead end
+    let mut phis: Vec<Phi> = (2..N + 2)
+        .map(|k| phi(k, v(0), if k == 2 { v(1) } else { v(k - 1) }))
+        .collect();
+    // a cycle of two phis nothing else reads
+    phis.push(phi(N + 2, v(0), v(N + 3)));
+    phis.push(phi(N + 3, v(1), v(N + 2)));
+    // live: the branch reads phi N + 4, which reads phi N + 5
+    phis.push(phi(N + 4, v(0), v(N + 5)));
+    phis.push(phi(N + 5, v(1), v(N + 4)));
+    let mut vals = vec![
+        ValInfo {
+            reg: Reg::V(0),
+            def: ValDef::Arg
+        };
+        2
+    ];
+    vals.extend((0..phis.len()).map(|index| ValInfo {
+        reg: Reg::V(0),
+        def: ValDef::Phi { block: 1, index },
+    }));
+    let mut f = Func {
+        wave32: false,
+        blocks: vec![
+            Block {
+                at: 0,
+                phis: Vec::new(),
+                insts: Vec::new(),
+                term: Term::Jump(1),
+                preds: Vec::new(),
+            },
+            Block {
+                at: 4,
+                phis,
+                insts: Vec::new(),
+                term: Term::Branch {
+                    op: "s_cbranch_scc1",
+                    cond: vec![(Reg::Scc, v(N + 4))],
+                    taken: 1,
+                    fall: 2,
+                },
+                preds: vec![0, 1],
+            },
+            Block {
+                at: 8,
+                phis: Vec::new(),
+                insts: Vec::new(),
+                term: Term::End,
+                preds: vec![1],
+            },
+        ],
+        entry: 0,
+        vals,
+        args: vec![(Reg::V(0), a), (Reg::V(1), b)],
+        uniform_args: Vec::new(),
+        idom: vec![None, Some(0), Some(1)],
+        rpo: vec![0, 1, 2],
+    };
+    simplify_phis(&mut f);
+    let left: Vec<u32> = f.blocks[1].phis.iter().map(|p| p.dst.0).collect();
+    assert_eq!(left, [N + 4, N + 5]);
+}
