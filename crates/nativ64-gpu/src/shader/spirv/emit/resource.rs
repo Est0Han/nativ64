@@ -17,7 +17,7 @@ use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::Enc;
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
-use crate::shader::resource::{unified_typed, SamplerDesc};
+use crate::shader::resource::{unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
 
@@ -794,8 +794,14 @@ impl<'a> Tr<'a> {
         let numeric = field(self, 5, 7);
         let (one, jj) = (self.g.k(1), self.g.k(j));
         let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
+        // packed: one dword holds the four, 10, 10, 10 and 2 bits from bit 0
+        let packed_log2 = self.g.k(PACKED);
+        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_log2]);
+        let (four, zero) = (self.g.k(4), self.g.k(0));
         let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+        let size = self.g.select(packed, four, size);
         let skip = self.g.op(Op::IMul, tu, &[jj, size]);
+        let skip = self.g.select(packed, zero, skip);
         let skip64 = self.zext(skip);
         let from = self.add64(off, skip64);
         let size64 = self.zext(size);
@@ -812,13 +818,16 @@ impl<'a> Tr<'a> {
         let (three, eight, all) = (self.g.k(3), self.g.k(8), self.g.k(u32::MAX));
         let byte = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
         let shift = self.g.op(Op::IMul, tu, &[byte, eight]);
+        let packed_shift = self.g.k(10 * j);
+        let shift = self.g.select(packed, packed_shift, shift);
         let x = self.g.op(Op::ShiftRightLogical, tu, &[word, shift]);
         let bits = self.g.op(Op::ShiftLeftLogical, tu, &[eight, log2]);
+        let packed_bits = self.g.k(if j == 3 { 2 } else { 10 });
+        let bits = self.g.select(packed, packed_bits, bits);
         let word_bits = self.g.k(32);
         let unused = self.g.op(Op::ISub, tu, &[word_bits, bits]);
         let ones = self.g.op(Op::ShiftRightLogical, tu, &[all, unused]);
         let raw = self.g.op(Op::BitwiseAnd, tu, &[x, ones]);
-        let zero = self.g.k(0);
         let signed = self.g.op(Op::BitFieldSExtract, tu, &[raw, zero, bits]);
         // the conversions
         let max = self.g.op(Op::ConvertUToF, tf, &[ones]);

@@ -3677,6 +3677,8 @@ pub(crate) mod stage {
             "buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256",
             "s_mov_b32 s15, 0x11014fac",
             "buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32",
+            "tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_2_10_10_10_UNORM] offset:256",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:48",
         ]);
         cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))
     }
@@ -3716,6 +3718,13 @@ pub(crate) mod stage {
             for (k, want) in [0.0, 1.0, 0.0, 128.0 / 255.0].into_iter().enumerate() {
                 near(base + k, want);
             }
+        }
+        // the packed layout: 10, 10, 10 and 2 bits from bit 0
+        for (k, want) in [768.0 / 1023.0, 63.0 / 1023.0, 0.0, 2.0 / 3.0]
+            .into_iter()
+            .enumerate()
+        {
+            near(12 + k, want);
         }
         // halves -256 and -32768 over 32767, clamped to -1
         near(4, -256.0 / 32767.0);

@@ -1135,8 +1135,10 @@ it says otherwise.
    run time (unorm, snorm, uint, sint, float of 8, 16, 32 bits, from aligned dwords); a
    missing fourth component is 1, the others 0; a component past the end reads 0 bytes.
    Assumed **[unverified]**: the identity destination swizzle (`DST_SEL` of word 3 is not
-   read), components aligned to their size. Not decoded (a built or loaded buffer reads 0, an
-   MTBUF is refused): packed formats (10_11_11, 10_10_10_2...), scaled and BGRA formats.
+   read), components aligned to their size. Of the packed layouts only 10_10_10_2 from bit 0
+   (`R10G10B10A2`, hardware name `2_10_10_10`) is decoded. Not decoded (a built or loaded
+   buffer reads 0, an MTBUF is refused): the other packed ones (10_11_11, 11_11_10...),
+   scaled and BGRA formats.
    The `d16` forms and typed stores are still refused. Tests: conversions run on a device
    (`NATIV64_SPIRV_RUN=1`), translation for loaded buffers, records in the backend.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view

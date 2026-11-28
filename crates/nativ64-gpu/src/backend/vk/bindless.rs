@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(element(42, 0, false), (4, 4)); // r32 uint
         assert_eq!(element(0, 48, false), (48, 48)); // structured
         assert_eq!(element(39, 0, true), (4, 0)); // raw
-        assert_eq!(element(24, 0, false), (1, 0)); // no decoding
+        assert_eq!(element(26, 0, false), (1, 0)); // no decoding
     }
 
     #[test]

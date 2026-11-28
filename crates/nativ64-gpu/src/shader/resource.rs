@@ -73,15 +73,22 @@ impl SamplerDesc {
 
 /// The element of a typed buffer as the shader decodes it (`buffer_load_format`, MTBUF): the
 /// number of components in bits 0-2, the log2 of their bytes in bits 3-4 and their numeric
-/// type in bits 5-7 (0 unorm, 1 snorm, 2 uint, 3 sint, 4 float). 0: a format with no
-/// decoding (packed components, scaled types), which reads as 0.
+/// type in bits 5-7 (0 unorm, 1 snorm, 2 uint, 3 sint, 4 float). A log2 of [`PACKED`] is one
+/// dword of 10, 10, 10 and 2 bits from bit 0. 0: a format with no decoding (other packed
+/// layouts, scaled types), which reads as 0.
 pub fn typed_code(components: u32, log2_bytes: u32, numeric: u32) -> u32 {
     components | log2_bytes << 3 | numeric << 5
 }
 
+/// The log2 field of the packed 10_10_10_2 element (`R10G10B10A2`).
+pub const PACKED: u32 = 3;
+
 /// The bytes of an element of [`typed_code`] (0 for none).
 pub fn typed_bytes(code: u32) -> u32 {
-    (code & 7) << (code >> 3 & 3)
+    match code >> 3 & 3 {
+        PACKED => 4,
+        log2 => (code & 7) << log2,
+    }
 }
 
 /// A format name's tail, `<bits>_<bits>..._<NUMERIC>`, as a [`typed_code`]: components of one
@@ -96,6 +103,10 @@ fn typed_name(name: &str) -> u32 {
         Some("FLOAT") => 4,
         _ => return 0,
     };
+    // LLVM names the layout from the high bits down
+    if parts == ["2", "10", "10", "10"] {
+        return typed_code(4, PACKED, numeric);
+    }
     let log2 = match parts.first() {
         Some(&"8") => 0,
         Some(&"16") => 1,
@@ -136,6 +147,8 @@ pub fn dxgi_typed(format: u32) -> u32 {
         13 => (4, 1, 1),
         14 => (4, 1, 3),
         16 => (2, 2, FLOAT),
+        24 => (4, PACKED, 0),
+        25 => (4, PACKED, 2),
         17 => (2, 2, 2),
         18 => (2, 2, 3),
         28 => (4, 0, 0),
@@ -211,11 +224,14 @@ mod tests {
         }
         assert_eq!(unified_typed(11), dxgi_typed(57));
         assert_eq!(unified_typed(1), dxgi_typed(61)); // the default format, 8 unorm
-                                                      // packed, scaled, invalid
-        for unified in [0, 3, 30, 50, 127] {
+                                                      // the packed 10_10_10_2 layout
+        assert_eq!(unified_typed(50), dxgi_typed(24));
+        assert_eq!(typed_bytes(dxgi_typed(24)), 4);
+        // the other packed layouts, scaled, invalid
+        for unified in [0, 3, 30, 44, 52, 127] {
             assert_eq!(unified_typed(unified), 0, "{unified}");
         }
-        assert_eq!(dxgi_typed(24), 0);
+        assert_eq!(dxgi_typed(26), 0);
     }
 
     #[test]
