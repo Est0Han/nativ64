@@ -1074,6 +1074,40 @@ it says otherwise.
      221, ps a sampler neither constant nor loaded 174, ps `image_gather4_lz` 148, cs
      `s_load_dwordx8` 126, ps `image_load` 112, ps and vs loaded descriptor words used as
      numbers 109 and 84, ps `image_get_lod` 64, ps `image_store` 50.
+   **As built (chunk 9b, the mesh stage)** (`io.rs::MeshIo`, `spirv/emit/mesh.rs`).
+   * **Shapes seen [seen]** (6685 mesh programs of the corpus): all are groups of 128 lanes
+     with at most 128 vertices and 128 triangles, 13 to 17 user SGPRs, no per-primitive
+     output; every one reads the wave info only as `s_bfe_u32 s3, s3, 0x40018`, sends one
+     `MSG_GS_ALLOC_REQ` and exports `prim`, `pos0`, `param0..17` and, for 1438, `pos1`.
+   * **Entry.** User dword `i` of the layout is `s[8+i]` (`MeshIo::user`, `root_index`):
+     the root block stays indexed by the layout's user dword, as the backend fills it, and
+     tables and used rows are named by SGPR. Confirmed on a program whose layout puts a
+     table at user dword 9 and whose code loads through `s17` at the offsets of its used rows
+     **[seen]**. `s3` = wave index (`LocalInvocationIndex / 64`) in bits 24-27, nothing else
+     (another use is refused); `v5` = flat group index × group size, `x + nx * (y + ny * z)`
+     (**[unverified]**: the order for a dispatch of more than one dimension). The console
+     lane index is `LocalInvocationIndex % 64`.
+   * **Outputs.** Thread `i` exports vertex `i` and primitive `i` (**[unverified]** as a
+     statement about the hardware; it is what the programs compute). The program runs as a
+     function called by the entry point and exports into `Private` variables; `s_sendmsg
+     MSG_GS_ALLOC_REQ` (thread 0) stores `m0` (vertices in bits 0-11, primitives from bit
+     12) in a `Workgroup` dword. After the call: workgroup barrier,
+     `OpSetMeshOutputsEXT` (counts clamped to the declared maxima), then each thread writes
+     vertex `i` (`Position`, linked parameters, `ClipDistance` sized to the highest distance
+     exported) if `i < vertices` and triangle `i` if `i < primitives`: indices are the
+     9-bit fields at bits 0, 10, 20 of the `exp prim` dword, bit 31 (null primitive) gives
+     the degenerate triangle (0, 0, 0).
+   * **Resources** as in 9a; also `image_load` (the used rows give the kind), LDS and
+     `s_barrier`; `image_sample` with implicit derivatives is refused.
+   * **Linking.** `translate_pair` accepts mesh + PS: locations by semantic as for VS + PS.
+   * Refused by name: topologies other than triangles, per-primitive outputs (none seen;
+     they would need `PerPrimitiveEXT` on both stages), more vertices or primitives than
+     lanes or than 256, messages other than the allocation, a program without it.
+   * Tests: synthetic mesh blobs (`spirv-val`): entry modes and built-ins, clip distances,
+     the pair with a PS, one refusal each. Not executed on a device: the backend has no mesh
+     pipeline yet (chunk 10d: `DispatchMesh`, `ExecuteIndirect`; device needs
+     `VK_EXT_mesh_shader`, 128-invocation mesh groups and subgroup operations in the mesh
+     stage).
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

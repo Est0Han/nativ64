@@ -711,10 +711,11 @@ impl<'a> Tr<'a> {
             // the slot: the table's base plus what the program added to its low dword
             let lo = self.bits_of(c.srcs[0][0]);
             let root = self.root();
-            let user = self.user_dword(root, u32::from(t));
+            let index = self.io().root_index(t);
+            let user = self.user_dword(root, u32::from(index));
             let delta = self.g.op(Op::ISub, tu, &[lo, user]);
             let delta = self.zext(delta);
-            let slot = self.table_base(t);
+            let slot = self.table_base(index);
             let slot = self.add64(slot, delta);
             let slot = self.add64(slot, off);
             // our slots hold `"nVEW"` and the registry index
@@ -1007,7 +1008,7 @@ impl<'a> Tr<'a> {
         if is_vertex && !explicit {
             return refuse("image_sample in a vertex stage");
         }
-        if matches!(self.io(), StageIo::Compute(_)) && !explicit {
+        if matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) && !explicit {
             // quad derivatives need DerivativeGroupLinearKHR (an extension and a device check)
             return refuse("image_sample with implicit derivatives in a compute program");
         }
@@ -1164,13 +1165,13 @@ impl<'a> Tr<'a> {
         let Some((sgpr, offset)) = origin else {
             return refuse("an image that is not loaded from a table slot at a constant offset");
         };
-        // Only compute programs carry used-resource rows. A load in a vertex or pixel
+        // Only compute and mesh programs carry used-resource rows. A load in a vertex or pixel
         // program is taken as a read of an SRV (a typed texture fetch) [unverified: a UAV
         // load in a graphics stage would be read through the wrong binding].
-        let kind = self
-            .io()
-            .descriptor_kind(sgpr, offset)
-            .or_else(|| (!store && !matches!(self.io(), StageIo::Compute(_))).then_some(0));
+        let kind = self.io().descriptor_kind(sgpr, offset).or_else(|| {
+            let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+            (!store && graphics).then_some(0)
+        });
         let Some(kind) = kind else {
             return refuse("an image whose table slot no used-resource row names");
         };
@@ -1264,10 +1265,12 @@ impl<'a> Tr<'a> {
 
     /// The workgroup memory: a `u32` array of the record's LDS size.
     fn lds(&mut self) -> R<(u32, u32)> {
-        let StageIo::Compute(cs) = self.io() else {
-            return refuse("workgroup memory outside a compute program");
+        let bytes = match self.io() {
+            StageIo::Compute(c) => c.lds_bytes,
+            StageIo::Mesh(m) => m.lds_bytes,
+            _ => return refuse("workgroup memory outside a compute or mesh program"),
         };
-        let n = cs.lds_bytes.div_ceil(4);
+        let n = bytes.div_ceil(4);
         if n == 0 {
             return refuse("an LDS access in a program with no LDS");
         }
@@ -1366,10 +1369,10 @@ impl<'a> Tr<'a> {
     }
 
     /// `s_barrier`: every invocation of the group meets here, so the group's memory is
-    /// consistent. Refused outside a compute program and under a per-lane branch.
+    /// consistent. Refused outside a compute or mesh program and under a per-lane branch.
     pub(super) fn barrier(&mut self) -> R<()> {
-        if !matches!(self.io(), StageIo::Compute(_)) {
-            return refuse("s_barrier outside a compute program");
+        if !matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) {
+            return refuse("s_barrier outside a compute or mesh program");
         }
         if self.lane_ifs > 0 {
             return refuse("s_barrier under a per-lane branch");

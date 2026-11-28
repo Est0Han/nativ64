@@ -1,5 +1,5 @@
-//! Stage inputs and outputs of the hardware VS and PS (`docs/shaders.md`, Inputs and outputs;
-//! chunk 8): what the stage data and the container signatures say about the entry registers,
+//! Stage inputs and outputs of the hardware stages (`docs/shaders.md`, Inputs and outputs;
+//! chunks 8, 9b and 10c): what the stage data and the container signatures say about the entry registers,
 //! the vertex attributes, the pixel inputs and the render targets, and the linking of a
 //! VS+PS pair by semantic. The emitter (`spirv/emit/stage.rs`) turns a `StageIo` into the
 //! entry point.
@@ -161,11 +161,39 @@ pub struct CsIo {
     pub lds_bytes: u32,
 }
 
+/// A mesh program's entry (`docs/shaders.md`, chunk 9b): the user SGPRs from s8, the group and
+/// what it outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshIo {
+    /// The user SGPRs: s8 is user dword 0 (`MESH_USER_SGPR`).
+    pub user: Range<u16>,
+    pub tables: BTreeSet<u16>,
+    /// Thread-group size in lanes (`LocalSize` x).
+    pub group_lanes: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    /// Output topology of the stage data (2: triangles).
+    pub topology: u8,
+    /// `exp param n` → location (an output nothing reads has none and is dropped).
+    pub params: BTreeMap<u8, u32>,
+    /// The stage data lists clip distance outputs (usage 7).
+    pub clip: bool,
+    /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
+    pub per_primitive: bool,
+    pub used: Vec<CsUsed>,
+    /// LDS size in bytes.
+    pub lds_bytes: u32,
+}
+
+/// The first user SGPR of a mesh program: 8 system SGPRs come before the user data.
+pub const MESH_USER_SGPR: u16 = 8;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageIo {
     Vertex(VsIo),
     Pixel(PsIo),
     Compute(CsIo),
+    Mesh(MeshIo),
 }
 
 impl StageIo {
@@ -174,6 +202,7 @@ impl StageIo {
             Self::Vertex(v) => &v.user,
             Self::Pixel(p) => &p.user,
             Self::Compute(c) => &c.user,
+            Self::Mesh(m) => &m.user,
         }
     }
 
@@ -182,17 +211,28 @@ impl StageIo {
             Self::Vertex(v) => &v.tables,
             Self::Pixel(p) => &p.tables,
             Self::Compute(c) => &c.tables,
+            Self::Mesh(m) => &m.tables,
+        }
+    }
+
+    /// The root block's index (`user_data[i]`, `table_base[i]`) of user SGPR `sgpr`: the
+    /// layout's user dword, which a mesh program reads 8 SGPRs higher.
+    pub fn root_index(&self, sgpr: u16) -> u16 {
+        match self {
+            Self::Mesh(_) => sgpr.saturating_sub(MESH_USER_SGPR),
+            _ => sgpr,
         }
     }
 
     /// What the descriptor at byte `offset` of the table in user SGPR `sgpr` is (0 SRV, 3 UAV,
-    /// ...): only a compute program knows, from its used-resource rows.
+    /// ...): only compute and mesh programs know, from their used-resource rows.
     pub fn descriptor_kind(&self, sgpr: u16, offset: u32) -> Option<u8> {
-        let Self::Compute(c) = self else {
-            return None;
+        let used = match self {
+            Self::Compute(c) => &c.used,
+            Self::Mesh(m) => &m.used,
+            _ => return None,
         };
-        c.used
-            .iter()
+        used.iter()
             .find(|u| u.sgpr == sgpr && u.offset == offset)
             .map(|u| u.kind)
     }
@@ -217,7 +257,7 @@ pub struct Link {
     pub attrs: BTreeMap<u8, Option<u32>>,
 }
 
-/// The semantic of each VS parameter export.
+/// The semantic of each vertex or mesh parameter export.
 fn vs_params(outputs: &[VsOutput], sig: Option<&Signature>) -> Vec<(u8, Option<Semantic>)> {
     outputs
         .iter()
@@ -234,16 +274,19 @@ fn ps_semantics(inputs: &[PsInput], sig: Option<&Signature>) -> Vec<(u8, Option<
         .collect()
 }
 
-/// Links a VS and a PS by semantic name and index: the location of a matched pair is the PS
+/// Links a vertex or mesh program and a PS by semantic name and index: the location of a matched pair is the PS
 /// input's attribute number, which both sides use. A VS output nothing reads gets none; a PS
 /// input no VS output feeds reads its default.
 pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
-    let (Some(StageData::Vertex(v)), Some(StageData::Pixel(p))) =
-        (vs.record().map(|r| &r.data), ps.record().map(|r| &r.data))
-    else {
+    let outputs = match vs.record().map(|r| &r.data) {
+        Some(StageData::Vertex(v)) => &v.outputs,
+        Some(StageData::Mesh(m)) => &m.outputs,
+        _ => return Link::default(),
+    };
+    let Some(StageData::Pixel(p)) = ps.record().map(|r| &r.data) else {
         return Link::default();
     };
-    let outs = vs_params(&v.outputs, vs.output_signature.as_ref());
+    let outs = vs_params(outputs, vs.output_signature.as_ref());
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -257,6 +300,18 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         l.attrs.insert(attr, hit.map(|_| u32::from(attr)));
     }
     l
+}
+
+/// `exp param n` → location: the link's, or the parameter's own number without one.
+fn param_locations(outputs: &[VsOutput], link: Option<&Link>) -> BTreeMap<u8, u32> {
+    match link {
+        Some(l) => l.params.clone(),
+        None => outputs
+            .iter()
+            .filter(|o| o.usage == 6)
+            .map(|o| (o.param, u32::from(o.param)))
+            .collect(),
+    }
 }
 
 fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
@@ -278,15 +333,7 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
             }
         })
         .collect();
-    let params = match link {
-        Some(l) => l.params.clone(),
-        None => d
-            .outputs
-            .iter()
-            .filter(|o| o.usage == 6)
-            .map(|o| (o.param, u32::from(o.param)))
-            .collect(),
-    };
+    let params = param_locations(&d.outputs, link);
     Some(VsIo {
         user: ir::user_range(rec),
         tables: table_sgprs(rec),
@@ -374,21 +421,48 @@ fn cs_io(rec: &Record) -> Option<CsIo> {
         group: d.group,
         group_ids,
         thread_ids: d.thread_id_vgprs(),
-        used: rec
-            .used
-            .iter()
-            .filter(|u| u.root_type == 3 && matches!(u.kind, 0 | 3))
-            .map(|u| CsUsed {
-                sgpr: u16::from(u.first_user_dword),
-                offset: u.table_offset.wrapping_mul(4),
-                kind: u.kind,
-            })
-            .collect(),
+        used: used_rows(rec, 0),
         lds_bytes: rec.lds_bytes,
     })
 }
 
-/// The stage's I/O, or `None` for a stage other than vertex, pixel and compute. `link` is the
+/// The used table rows (SRV, UAV); `first` is the SGPR of user dword 0 where the layout
+/// counts from it.
+fn used_rows(rec: &Record, first: u16) -> Vec<CsUsed> {
+    rec.used
+        .iter()
+        .filter(|u| u.root_type == 3 && matches!(u.kind, 0 | 3))
+        .map(|u| CsUsed {
+            sgpr: first + u16::from(u.first_user_dword),
+            offset: u.table_offset.wrapping_mul(4),
+            kind: u.kind,
+        })
+        .collect()
+}
+
+fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
+    let StageData::Mesh(d) = &rec.data else {
+        return None;
+    };
+    Some(MeshIo {
+        user: MESH_USER_SGPR..MESH_USER_SGPR + u16::from(d.user_sgprs),
+        tables: table_sgprs(rec)
+            .into_iter()
+            .map(|n| MESH_USER_SGPR + n)
+            .collect(),
+        group_lanes: u32::from(d.group_lanes),
+        max_vertices: u32::from(d.max_vertices),
+        max_primitives: u32::from(d.max_primitives),
+        topology: d.topology,
+        params: param_locations(&d.outputs, link),
+        clip: d.outputs.iter().any(|o| o.usage == 7),
+        per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
+        used: used_rows(rec, MESH_USER_SGPR),
+        lds_bytes: rec.lds_bytes,
+    })
+}
+
+/// The stage's I/O, or `None` for a stage other than vertex, pixel, compute and mesh. `link` is the
 /// pair's linking; without it a stage numbers its own parameters (VS `param n`, PS `attr n`).
 pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Option<StageIo> {
     let rec = p.record()?;
@@ -396,7 +470,7 @@ pub fn stage_io(p: &ParsedShader, targets: &[u32], link: Option<&Link>) -> Optio
         StageData::Vertex(_) => vs_io(p, rec, link).map(StageIo::Vertex),
         StageData::Pixel(_) => ps_io(rec, targets, link).map(StageIo::Pixel),
         StageData::Compute(_) => cs_io(rec).map(StageIo::Compute),
-        _ => None,
+        StageData::Mesh(_) => mesh_io(rec, link).map(StageIo::Mesh),
     }
 }
 
@@ -426,7 +500,7 @@ pub fn stage_code(p: &ParsedShader, rec: &Record) -> Vec<u8> {
 /// Why a stage does not translate.
 #[derive(Debug)]
 pub enum StageError {
-    /// Not a vertex or pixel program.
+    /// Not a program with a stage record.
     NotAStage,
     Ir(IrError),
     Structure(StructError),
@@ -436,7 +510,7 @@ pub enum StageError {
 impl fmt::Display for StageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAStage => f.write_str("not a vertex or pixel program"),
+            Self::NotAStage => f.write_str("not a program with a stage record"),
             Self::Ir(e) => write!(f, "IR error: {e}"),
             Self::Structure(e) => write!(f, "structuring: {e}"),
             Self::Spirv(e) => write!(f, "{e}"),
@@ -491,8 +565,8 @@ pub fn refuse_wave(
     }))
 }
 
-/// Translates one vertex, pixel or compute program to its entry point (`Vertex`, `Fragment`,
-/// `GLCompute`). `targets` are the DXGI formats of the render targets (pixel only; float where
+/// Translates one vertex, pixel, compute or mesh program to its entry point (`Vertex`,
+/// `Fragment`, `GLCompute`, `MeshEXT`). `targets` are the DXGI formats of the render targets (pixel only; float where
 /// missing). `subgroup_size` is the host's: see `refuse_wave`.
 pub fn translate_stage(
     p: &ParsedShader,
@@ -511,7 +585,7 @@ pub fn translate_stage(
     spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
 }
 
-/// Translates a VS+PS pair with the locations they share. The static samplers are one list
+/// Translates a VS+PS (or mesh+PS) pair with the locations they share. The static samplers are one list
 /// for the pair (set 1): the VS's keep their bindings, the PS's are deduplicated against them
 /// and renumbered after them; both results carry the whole list.
 pub fn translate_pair(

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+mod mesh;
 mod resource;
 mod stage;
 
@@ -755,7 +756,11 @@ fn build<'a>(
     let tv = t.g.t_void();
     let fnty = t.g.m.global(Op::TypeFunction, None, &[tv]);
     let main = t.g.m.id();
-    let mut words = inst(Op::Function, &[tv, main, 0, fnty]);
+    // a mesh program's own code is a function the entry point calls, so that the outputs are
+    // written after every invocation has returned from it (uniform control flow)
+    let mesh = matches!(t.stage.as_ref().map(|s| s.io()), Some(StageIo::Mesh(_)));
+    let code = if mesh { t.g.m.id() } else { main };
+    let mut words = inst(Op::Function, &[tv, code, 0, fnty]);
     words.extend(std::mem::take(&mut t.g.body));
     // the local variables go right after the entry label
     let lab_len = 2;
@@ -763,6 +768,18 @@ fn build<'a>(
     words.splice(5 + lab_len..5 + lab_len, locals);
     words.extend(inst(Op::FunctionEnd, &[]));
     t.g.m.add_function(&words);
+    if mesh {
+        let lab = t.g.m.id();
+        t.g.label(lab);
+        let call = t.g.op(Op::FunctionCall, tv, &[code]);
+        t.g.m.name(call, "ran");
+        t.mesh_epilogue()?;
+        t.g.term(Op::Return, &[]);
+        let mut words = inst(Op::Function, &[tv, main, 0, fnty]);
+        words.extend(std::mem::take(&mut t.g.body));
+        words.extend(inst(Op::FunctionEnd, &[]));
+        t.g.m.add_function(&words);
+    }
     let mut samplers = Vec::new();
     let mut flags = (false, false, false);
     iface.extend(std::mem::take(&mut t.extra_iface));

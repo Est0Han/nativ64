@@ -12,7 +12,7 @@
 //! is in PATH, listing the others by first unsupported op; `--spirv --alu-stats` counts the
 //! programs whose every ALU instruction translates; `--spirv <blob> -o out.spv` writes one
 //! module (the real entry point of a vertex or pixel blob, the probe of the others);
-//! `--spirv --pair <vs> <ps> -o out` writes both stages with their locations linked by
+//! `--spirv --pair <vs or mesh> <ps> -o out` writes both stages with their locations linked by
 //! semantic. Exit status 1 if any blob is refused or any code fails to decode.
 
 use nativ64_gpu::shader::{self, gfx10};
@@ -807,6 +807,7 @@ fn write_words(words: &[u32], out: &str, io: &shader::io::StageIo) -> ExitCode {
         shader::io::StageIo::Vertex(_) => "Vertex",
         shader::io::StageIo::Pixel(_) => "Fragment",
         shader::io::StageIo::Compute(_) => "GLCompute",
+        shader::io::StageIo::Mesh(_) => "MeshEXT",
     };
     println!("{out}: {stage} entry, {} words", words.len());
     ExitCode::SUCCESS
@@ -837,7 +838,11 @@ fn spirv_pair(vs: &str, ps: &str, out: &str) -> ExitCode {
             ) else {
                 return ExitCode::FAILURE;
             };
-            let r = write_words(&v.words, &format!("{out}.vert.spv"), &a);
+            let first = match a {
+                shader::io::StageIo::Mesh(_) => "mesh",
+                _ => "vert",
+            };
+            let r = write_words(&v.words, &format!("{out}.{first}.spv"), &a);
             if r != ExitCode::SUCCESS {
                 return r;
             }
@@ -899,7 +904,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             continue;
         };
         for (name, rec) in p.native.records() {
-            // a vertex or pixel program of the blob's own stage gets its real entry point
+            // a program of the blob's own stage gets its real entry point
             let own = p.record().is_some_and(|r| std::ptr::eq(r, rec));
             let io = if own && !alu_only {
                 shader::io::stage_io(&p, &[], None)

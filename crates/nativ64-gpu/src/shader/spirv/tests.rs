@@ -3623,11 +3623,164 @@ pub(crate) mod stage {
     fn a_barrier_outside_compute_or_under_a_lane_branch_is_refused() {
         let vs = vs_with(&["s_barrier"], |_| {});
         let (_, op) = refused_cs(&vs);
-        assert!(op.contains("outside a compute"), "{op}");
+        assert!(op.contains("outside a compute or mesh"), "{op}");
         let c = CsSpec::new(4 << 1, [64, 1, 1]);
         let lines = ["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 1", "s_barrier"];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("per-lane branch"), "{op}");
+    }
+
+    // ---- Mesh (chunk 9b): synthetic mesh blobs, never game bytes ----
+
+    const MESH_AT: usize = 0x1600;
+
+    /// A mesh record: a 128-lane group of 64 vertices and 64 triangles with 11 user SGPRs, a
+    /// descriptor table at user dword 9 (s17), params 0 and 1 (rows 1 and 2) and, with
+    /// `clip`, a clip distance output. `tweak` edits the payload (stage data at `e`).
+    fn mesh_blob(lines: &[&str], clip: bool, tweak: impl FnOnce(&mut [u8], usize)) -> ParsedShader {
+        let code = prog(lines);
+        let mut p = crate::shader::native::tests::payload_all(false, false, false, true);
+        p[CODE_AT..CODE_AT + code.len()].copy_from_slice(&code);
+        p[MESH_AT..MESH_AT + 8].copy_from_slice(&(CODE_AT as u64).to_le_bytes());
+        p[MESH_AT + 8..MESH_AT + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        let e = MESH_AT + STAGE;
+        let mut outputs = vec![[6u8, 1, 0, 0, 0, 0], [6, 2, 1, 0, 0, 0]];
+        if clip {
+            outputs.push([7, 0, 2, 0, 0, 0]);
+        }
+        for (k, o) in outputs.iter().enumerate() {
+            p[e + 0xc8 + 6 * k..e + 0xc8 + 6 * k + 6].copy_from_slice(o);
+        }
+        put32(&mut p, e + 0x188, outputs.len() as u32);
+        p[e + 0x448..e + 0x450].copy_from_slice(&[128, 0, 64, 0, 64, 0, 11, 2]);
+        put32(&mut p, 0x210, 3); // a descriptor table
+        put32(&mut p, 0x218, 1);
+        p[0x220] = 9;
+        p[0x221] = 1;
+        tweak(&mut p, e);
+        let entries = [
+            (0x12, vec![0; 16]),
+            (XDAT_NATIVE, xbch(&p)),
+            (0x07, vec![0; 28]),
+        ];
+        parse(&container(&[
+            (b"SFI0", vec![0; 8]),
+            (b"ISG1", sig(&[])),
+            (b"OSG1", sigs()),
+            (b"PSV0", vec![0; 20]),
+            (b"DXIL", dxil(13, &entries)),
+            (b"PRIV", vec![0; 12]),
+        ]))
+        .unwrap()
+    }
+
+    /// The shape of a title mesh program: the thread index from the wave info, a buffer read
+    /// through the table, the allocation asked by thread 0, a barrier, then the exports.
+    const MESH_CODE: [&str; 16] = [
+        "s_bfe_u32 s3, s3, 0x40018",
+        "v_mbcnt_lo_u32_b32 v0, -1, 0",
+        "v_mbcnt_hi_u32_b32 v0, -1, v0",
+        "v_lshl_add_u32 v0, s3, 6, v0",
+        "v_readfirstlane_b32 s2, v5",
+        "s_mov_b32 s19, 0",
+        "s_load_dwordx4 s[8:11], s[18:19], 0x20",
+        "s_buffer_load_dword s6, s[8:11], null",
+        "s_mov_b32 m0, 0x1003",
+        "[w64] v_cmpx_eq_u32 0, v0",
+        "s_cbranch_execz 1",
+        "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+        "s_mov_b64 exec, -1",
+        "s_barrier",
+        "v_cvt_f32_u32 v1, v0",
+        "v_mov_b32 v4, 0x200400",
+    ];
+
+    const MESH_EXPORTS: [&str; 4] = [
+        "exp prim, v4, off, off, off done",
+        "exp pos0, v1, v1, v1, v1 done",
+        "exp param0, v3, v2, v1, off",
+        "exp param1, v1, v1, v1, v1",
+    ];
+
+    fn mesh_lines(extra: &[&'static str]) -> Vec<&'static str> {
+        let mut l = MESH_CODE.to_vec();
+        l.extend(["v_mov_b32 v3, s6", "v_mov_b32 v2, s2"]);
+        l.extend(MESH_EXPORTS);
+        l.extend(extra);
+        l
+    }
+
+    const OP_SET_MESH_OUTPUTS: u32 = 5295;
+    const OP_FUNCTION_CALL: u32 = 57;
+    const PRIMITIVE_PER_TRIANGLE: u32 = 5296;
+
+    #[test]
+    fn mesh_entry_allocates_once_and_writes_its_vertex_and_primitive() {
+        let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
+        let t = translate_full(&p, None);
+        let w = &t.words;
+        assert_eq!(entry_model(w), 5365); // MeshEXT
+        let mode = |m: u32, args: &[u32]| {
+            insts(w)
+                .iter()
+                .any(|(op, o)| *op == 16 && o[1] == m && o[2..] == *args)
+        };
+        assert!(mode(17, &[128, 1, 1])); // LocalSize
+        assert!(mode(26, &[64])); // OutputVertices
+        assert!(mode(5270, &[64])); // OutputPrimitivesEXT
+        assert!(mode(5298, &[])); // OutputTrianglesEXT
+        assert_eq!(count_op(w, OP_SET_MESH_OUTPUTS), 1);
+        assert_eq!(count_op(w, OP_FUNCTION_CALL), 1);
+        // the program's barrier and the one before the counts are read
+        assert_eq!(count_op(w, OP_CONTROL_BARRIER), 2);
+        assert_eq!(count(w, BUILT_IN, &[0]), 1); // Position
+        assert_eq!(count(w, BUILT_IN, &[PRIMITIVE_PER_TRIANGLE]), 1);
+        assert_eq!(count(w, BUILT_IN, &[24]), 1); // NumWorkgroups
+        assert_eq!(count(w, LOCATION, &[0]), 1);
+        assert_eq!(count(w, LOCATION, &[1]), 1);
+        assert_eq!(count(w, BUILT_IN, &[3]), 0); // no clip distance
+    }
+
+    #[test]
+    fn mesh_clip_distances_and_the_link_with_a_pixel_shader() {
+        let lines = mesh_lines(&["exp pos1, v1, off, off, off"]);
+        let p = mesh_blob(&lines, true, |_, _| {});
+        let t = translate_full(&p, None);
+        assert_eq!(count(&t.words, BUILT_IN, &[3]), 1); // ClipDistance
+                                                        // the pixel shader reads TEXCOORD0 (attr 0) and COLOR0 (attr 1): both are the
+                                                        // mesh program's rows 1 and 2, so the pair shares locations 0 and 1
+        let ps = ps_blob(0x2, &PS_CODE);
+        let l = io::link(&p, &ps);
+        assert_eq!(l.params, BTreeMap::from([(0, 0), (1, 1)]));
+        let (m, f) = io::translate_pair(&p, &ps, &[], 64).unwrap();
+        validate(&m.words);
+        validate(&f.words);
+        assert_eq!(count(&m.words, LOCATION, &[0]), 1);
+        assert_eq!(count(&m.words, LOCATION, &[1]), 1);
+    }
+
+    #[test]
+    fn mesh_programs_the_translation_does_not_provide_are_refused() {
+        let refused = |p: ParsedShader| refused_cs(&p).1;
+        let lines = mesh_lines(&[]);
+        let op = refused(mesh_blob(&lines, false, |p, e| p[e + 0x44f] = 1));
+        assert!(op.contains("topology"), "{op}");
+        let op = refused(mesh_blob(&lines, false, |p, e| p[e + 0xca] = 0x80));
+        assert!(op.contains("per-primitive"), "{op}");
+        let op = refused(mesh_blob(&lines, false, |p, e| p[e + 0x448] = 32));
+        assert!(op.contains("mesh group"), "{op}");
+        let mut other = lines.clone();
+        other.insert(0, "s_bfe_u32 s4, s3, 0x70000");
+        let op = refused(mesh_blob(&other, false, |_, _| {}));
+        assert!(op.contains("wave info"), "{op}");
+        let mut other = lines.clone();
+        other[11] = "s_sendmsg sendmsg(MSG_INTERRUPT)";
+        let op = refused(mesh_blob(&other, false, |_, _| {}));
+        assert!(op.contains("s_sendmsg"), "{op}");
+        let mut other = lines;
+        other.retain(|l| !l.starts_with("s_sendmsg") && !l.starts_with("s_cbranch"));
+        let op = refused(mesh_blob(&other, false, |_, _| {}));
+        assert!(op.contains("allocates no output"), "{op}");
     }
 
     // ---- On a device (`NATIV64_SPIRV_RUN=1`) ----

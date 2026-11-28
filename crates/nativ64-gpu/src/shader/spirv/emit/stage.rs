@@ -1,4 +1,4 @@
-//! The real entry points of the vertex and pixel stages (chunk 8, `docs/shaders.md`, Inputs
+//! The real entry points of the vertex, pixel, compute and mesh (`mesh.rs`) stages (chunk 8, `docs/shaders.md`, Inputs
 //! and outputs): the entry registers from the root block and the built-ins, the vertex fetch
 //! call as `Input` variables, `v_interp` raised to `Input` variables, exports written to
 //! `Output` variables, and the pixel discard as a demote.
@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use spirv::{BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
 
+use super::mesh::MeshState;
 use super::resource::{self, Res};
 use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{Enc, Operand, Slot};
@@ -21,7 +22,7 @@ type Mode = (bool, bool, bool, bool);
 pub(super) struct Stage<'a> {
     io: &'a StageIo,
     /// Every `Input`, `Output` and push constant variable (the entry point's interface).
-    vars: Vec<u32>,
+    pub(super) vars: Vec<u32>,
     builtins: HashMap<u32, u32>,
     attrs: HashMap<u32, u32>,
     outputs: HashMap<(u32, Class), u32>,
@@ -33,6 +34,8 @@ pub(super) struct Stage<'a> {
     interps: BTreeMap<u8, (Mode, u32)>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
+    /// A mesh program's outputs (chunk 9b).
+    pub(super) mesh: MeshState,
 }
 
 impl<'a> Stage<'a> {
@@ -50,7 +53,12 @@ impl<'a> Stage<'a> {
             mask_out: None,
             interps: BTreeMap::new(),
             res: Res::new(analysis),
+            mesh: MeshState::default(),
         }
+    }
+
+    pub(super) fn io(&self) -> &'a StageIo {
+        self.io
     }
 
     pub(super) fn interface(&self) -> Vec<u32> {
@@ -62,10 +70,14 @@ impl<'a> Stage<'a> {
             StageIo::Vertex(_) => ExecutionModel::Vertex,
             StageIo::Pixel(_) => ExecutionModel::Fragment,
             StageIo::Compute(_) => ExecutionModel::GLCompute,
+            StageIo::Mesh(_) => ExecutionModel::MeshEXT,
         }
     }
 
     pub(super) fn exec_modes(&self, m: &mut super::Module, main: u32) {
+        if let StageIo::Mesh(mesh) = self.io {
+            super::mesh::exec_modes(mesh, m, main);
+        }
         if let StageIo::Compute(c) = self.io {
             m.exec_mode(main, ExecutionMode::LocalSize, &c.group);
         }
@@ -189,7 +201,7 @@ impl<'a> Tr<'a> {
         v
     }
 
-    fn load_builtin(&mut self, b: BuiltIn, ty: u32) -> u32 {
+    pub(super) fn load_builtin(&mut self, b: BuiltIn, ty: u32) -> u32 {
         let v = self.builtin_in(b, ty);
         self.g.load(ty, v)
     }
@@ -208,7 +220,7 @@ impl<'a> Tr<'a> {
                     Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
                 }
             },
-            Some(StageIo::Compute(_)) => {
+            Some(StageIo::Compute(_) | StageIo::Mesh(_)) => {
                 let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
                 let mask = self.g.k(if wave32 { 31 } else { 63 });
                 Ok(Some(self.g.op(Op::BitwiseAnd, tu, &[i, mask])))
@@ -300,6 +312,9 @@ impl<'a> Tr<'a> {
         let io = self.io();
         let tu = self.g.t_u32();
         self.check_barycentrics()?;
+        if let StageIo::Mesh(m) = io {
+            self.check_mesh(m)?;
+        }
         // the root block's address is read once, in the entry block, where it dominates
         // every use
         let root = self.root_pointer();
@@ -310,10 +325,11 @@ impl<'a> Tr<'a> {
                 Reg::ExecLo | Reg::ExecHi => Opd::B(self.g.kb(true)),
                 Reg::VccLo | Reg::VccHi | Reg::M0 | Reg::Scc | Reg::T(_) => Opd::V(self.g.k(0)),
                 Reg::S(n) if io.user().contains(&n) => {
-                    if n >= 32 {
+                    let k = io.root_index(n);
+                    if k >= 32 {
                         return unsupported(&format!("user data s{n}"));
                     }
-                    Opd::V(self.user_dword(root, u32::from(n)))
+                    Opd::V(self.user_dword(root, u32::from(k)))
                 }
                 Reg::S(n) if matches!(io, StageIo::Compute(_)) => {
                     let StageIo::Compute(c) = io else {
@@ -326,13 +342,14 @@ impl<'a> Tr<'a> {
                     let id = self.load_builtin(BuiltIn::WorkgroupId, v3);
                     Opd::V(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(axis)]))
                 }
+                Reg::S(3) if matches!(io, StageIo::Mesh(_)) => Opd::V(self.mesh_wave_info()),
                 Reg::S(n) => {
                     // below the user SGPRs: the VS fetch routine's address (s4, s5); above:
                     // the PS primitive mask and ordered-section id, only read for m0
                     let ok = match io {
                         StageIo::Vertex(_) => n == 4 || n == 5,
                         StageIo::Pixel(p) => n >= p.user.end && n < p.user.end + 2,
-                        StageIo::Compute(_) => false,
+                        StageIo::Compute(_) | StageIo::Mesh(_) => false,
                     };
                     if !ok {
                         return unsupported(&format!("entry {reg}"));
@@ -412,6 +429,12 @@ impl<'a> Tr<'a> {
                 let v3 = self.g.m.global(Op::TypeVector, None, &[tu, 3]);
                 let id = self.load_builtin(BuiltIn::LocalInvocationId, v3);
                 Ok(self.g.op(Op::CompositeExtract, tu, &[id, u32::from(n)]))
+            }
+            StageIo::Mesh(m) => {
+                if n != 5 {
+                    return unsupported(&format!("entry v{n}"));
+                }
+                Ok(self.mesh_first_vertex(m))
             }
             StageIo::Pixel(p) => match p.vgprs.get(&n).copied() {
                 Some(PsVgpr::Bary { .. }) => Ok(self.g.k(0)),
@@ -539,6 +562,9 @@ impl<'a> Tr<'a> {
         let name = i.name();
         if name == "s_barrier" {
             return self.barrier().map(|()| Some(Vec::new()));
+        }
+        if name.starts_with("s_sendmsg") && matches!(self.io(), StageIo::Mesh(_)) {
+            return self.mesh_message(c).map(|()| Some(Vec::new()));
         }
         if name == "s_swappc_b64" {
             return self.fetch(c).map(Some);
@@ -786,6 +812,7 @@ impl<'a> Tr<'a> {
         let io = self.io();
         match (e.target, io) {
             (9, _) => Ok(()),
+            (_, StageIo::Mesh(m)) => self.mesh_export(c, m, e.target, &chans),
             (12, StageIo::Vertex(_)) => {
                 let v4 = self.vec4(Class::Float);
                 let var = match self.st().position {
