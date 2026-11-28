@@ -216,6 +216,12 @@ impl TexState {
     }
 }
 
+/// The hash recorded for a range made only of pool holes (`len` zero bytes, never read): a
+/// marker, not `hash64` of the zeros, so that telling it costs nothing.
+fn holes_hash(len: usize) -> u64 {
+    0x6e61_7469_7636_3448 ^ (len as u64).rotate_left(17)
+}
+
 /// A 64-bit hash of `b` (four multiplicative lanes, 32 bytes a round).
 fn hash64(b: &[u8]) -> u64 {
     const K: [u64; 4] = [
@@ -559,26 +565,45 @@ fn upload(
         profile::count(Count::Skipped, 1);
         return false;
     }
+    // Only pool pages the title never wrote: the range reads as zeros, and stays zeros until
+    // a write gives one of its slots data (aliased pool pages are never "unchanged" for the
+    // watch, so this is the check that spares hashing them at each submission).
+    let holes = crate::xmem::all_holes(at, size);
+    if holes && t.uploaded == Some(holes_hash(size)) {
+        drop(tw);
+        stats.hole_skips += 1;
+        profile::count(Count::Skipped, 1);
+        return false;
+    }
     drop(tw);
     let _step = profile::step(profile::Step::Upload);
     let th = profile::start();
     let t0 = std::time::Instant::now();
-    super::replay::ABSENT_HASHED.fetch_add(
-        super::replay::absent_bytes(at, size),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    // Pages of the title's pool it never wrote are taken as zeros, not read: a read would make
-    // the pool allocate them (a render target or a texture not streamed in yet).
-    // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
-    let gathered = unsafe { crate::xmem::copy_skipping_holes(at, size) };
+    let (gathered, hash) = if holes {
+        (Some(vec![0u8; size]), holes_hash(size))
+    } else {
+        super::replay::ABSENT_HASHED.fetch_add(
+            super::replay::absent_bytes(at, size),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // Pages of the title's pool it never wrote are taken as zeros, not read: a read would
+        // make the pool allocate them (a render target or a texture not streamed in yet).
+        // SAFETY: the range lies in committed, readable pages of the memory table, pinned so.
+        let gathered = unsafe { crate::xmem::copy_skipping_holes(at, size) };
+        // SAFETY: as above.
+        let data = gathered
+            .as_deref()
+            .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
+        let hash = hash64(data);
+        stats.hashed += size as u64;
+        profile::count(Count::Hashed, size as u64);
+        (gathered, hash)
+    };
     // SAFETY: as above.
     let data = gathered
         .as_deref()
         .unwrap_or_else(|| unsafe { std::slice::from_raw_parts(at as *const u8, size) });
-    let hash = hash64(data);
-    stats.hashed += size as u64;
     profile::stop(Phase::Hash, th);
-    profile::count(Count::Hashed, size as u64);
     if t.uploaded == Some(hash) {
         profile::exec_since(Exec::UploadNs, t0);
         return false;
@@ -1543,6 +1568,70 @@ mod tests {
         b.execute(&[list]);
         assert_eq!(uploads_of(&b, tex), 2);
         assert!(b.read_back(t0).unwrap().bytes.contains(&0xee));
+    }
+
+    #[test]
+    fn a_texture_over_unwritten_pool_pages_is_not_hashed_again_until_written() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        use crate::xmem::*;
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(64, 64, 1, 28, 0, 0);
+        let size = Layout::new(&d).unwrap().size as usize;
+        let n = size.div_ceil(1 << 16);
+        let mut count = n;
+        let mut pages = vec![0usize; n];
+        // SAFETY: the console calls on a fresh reservation and pages of the pool.
+        let addr = unsafe {
+            let base = XMemVirtualAlloc(std::ptr::null_mut(), n << 16, 0x2000, 3, 0x04);
+            assert_eq!(
+                XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+                1
+            );
+            assert_eq!(XMemMapPhysicalPages(base, n, pages.as_ptr()), base);
+            base as u64
+        };
+        // a second view of the pages: the write watch cannot answer for them
+        // SAFETY: a fresh reservation.
+        let alias =
+            unsafe { XMemVirtualAlloc(std::ptr::null_mut(), n << 16, 0x2000, 3, 0x04) } as usize;
+        let src: Vec<usize> = (0..n).map(|i| addr as usize + (i << 16)).collect();
+        assert!(alias_pages(alias, &src));
+        let tex = resource_at(addr, d);
+        let target = texture(64, 64, 28, TARGET);
+        let copy = Command::CopyTextureRegion {
+            dst: CopyLocation::Subresource {
+                resource: target,
+                index: 0,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: tex,
+                index: 0,
+            },
+            source_box: None,
+            flags: 0,
+        };
+        let list = vec![copy];
+        b.execute(std::slice::from_ref(&list));
+        assert_eq!(uploads_of(&b, tex), 1);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 0, 0]));
+        assert!(all_holes(addr as usize, size), "the upload read no page");
+        // still holes: neither hashed nor uploaded
+        let (hashed, skips) = (b.stats.hashed, b.stats.hole_skips);
+        b.execute(std::slice::from_ref(&list));
+        assert_eq!(uploads_of(&b, tex), 1);
+        assert_eq!((b.stats.hashed, b.stats.hole_skips), (hashed, skips + 1));
+        // written through the other view: hashed and uploaded again
+        // SAFETY: committed, writable pool memory of the texture.
+        unsafe { std::ptr::write_bytes(alias as *mut u8, 0xee, size) };
+        b.execute(&[list]);
+        assert_eq!(uploads_of(&b, tex), 2);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0xee; 4]));
+        // SAFETY: the pages mapped above.
+        unsafe { XMemFreePhysicalPages(n, pages.as_ptr()) };
     }
 
     #[test]

@@ -357,6 +357,60 @@ pub fn is_pool_backed(address: usize) -> bool {
     p.views.contains_key(&(address & !(PHYSICAL_PAGE - 1)))
 }
 
+/// For each 64 KiB page of `at..end`: whether it views a pool slot with no data (`SEEK_DATA`).
+/// Pages that view consecutive slots take one `lseek` for the run. None without a pool.
+fn hole_pages(at: usize, end: usize) -> Option<Vec<bool>> {
+    let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+    let fd = p.fd?;
+    if p.views.is_empty() || end <= at {
+        return None;
+    }
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let slots: Vec<Option<usize>> = (first..end)
+        .step_by(PHYSICAL_PAGE)
+        .map(|a| p.views.get(&a).copied())
+        .collect();
+    let mut holes = vec![false; slots.len()];
+    let mut i = 0;
+    while i < slots.len() {
+        let Some(slot) = slots[i] else {
+            i += 1;
+            continue;
+        };
+        // the run of pages viewing slot, slot + 1, ...
+        let mut n = 1;
+        while slots.get(i + n) == Some(&Some(slot + n)) {
+            n += 1;
+        }
+        let to = ((slot + n) * PHYSICAL_PAGE) as libc::off_t;
+        // each data page found is not a hole; the search goes on after it
+        let mut j = 0;
+        while j < n {
+            let from = ((slot + j) * PHYSICAL_PAGE) as libc::off_t;
+            // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read or
+            // written through its offset).
+            let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
+            let stop = if data < 0 || data >= to {
+                n
+            } else {
+                data as usize / PHYSICAL_PAGE - slot
+            };
+            holes[i + j..i + stop].fill(true);
+            j = stop + 1;
+        }
+        i += n;
+    }
+    Some(holes)
+}
+
+/// True when every 64 KiB page of `at..at + len` views a pool slot the title never wrote: the
+/// range reads as zeros, and stays so until a write fills a slot (no page is read here).
+pub fn all_holes(at: usize, len: usize) -> bool {
+    at.checked_add(len)
+        .and_then(|end| hole_pages(at, end))
+        .is_some_and(|h| h.iter().all(|&x| x))
+}
+
 /// Bytes `copy_skipping_holes` gave as zeros instead of reading them (since the start).
 pub static HOLES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -369,25 +423,7 @@ pub static HOLES_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// The pages of `at..at + len` that are not holes are readable.
 pub unsafe fn copy_skipping_holes(at: usize, len: usize) -> Option<Vec<u8>> {
     let end = at.checked_add(len)?;
-    let holes: Vec<bool> = {
-        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
-        let fd = p.fd?;
-        if p.views.is_empty() {
-            return None;
-        }
-        (at & !(PHYSICAL_PAGE - 1)..end)
-            .step_by(PHYSICAL_PAGE)
-            .map(|a| {
-                p.views.get(&a).is_some_and(|&slot| {
-                    let from = (slot * PHYSICAL_PAGE) as libc::off_t;
-                    // SAFETY: plain lseek on the pool's own descriptor (only mapped, never read
-                    // or written through its offset).
-                    let data = unsafe { libc::lseek(fd, from, libc::SEEK_DATA) };
-                    data < 0 || data >= from + PHYSICAL_PAGE as libc::off_t
-                })
-            })
-            .collect()
-    };
+    let holes = hole_pages(at, end)?;
     if !holes.contains(&true) {
         return None;
     }
@@ -1003,6 +1039,26 @@ mod tests {
             // no hole: the memory is read as it is
             assert!(copy_skipping_holes(base + PHYSICAL_PAGE, PHYSICAL_PAGE).is_none());
             XMemFreePhysicalPages(3, pages.as_ptr());
+        }
+    }
+
+    #[test]
+    fn all_holes_tells_ranges_of_unwritten_slots_with_one_seek_per_run() {
+        unsafe {
+            let (base, pages) = region_with_pages(4, 4);
+            assert!(all_holes(base, 4 * PHYSICAL_PAGE));
+            assert!(all_holes(base + 100, 10));
+            // data in the third page of the run: the pages after it are still holes
+            std::ptr::write_bytes((base + 2 * PHYSICAL_PAGE + 8) as *mut u8, 1, 1);
+            let end = base + 4 * PHYSICAL_PAGE;
+            assert_eq!(hole_pages(base, end).unwrap(), [true, true, false, true]);
+            assert!(!all_holes(base, 4 * PHYSICAL_PAGE));
+            assert!(all_holes(base, 2 * PHYSICAL_PAGE));
+            assert!(all_holes(base + 3 * PHYSICAL_PAGE, PHYSICAL_PAGE));
+            XMemFreePhysicalPages(4, pages.as_ptr());
+            // memory that is not the pool is never "holes"
+            let plain = [0u8; 16];
+            assert!(!all_holes(plain.as_ptr() as usize, plain.len()));
         }
     }
 

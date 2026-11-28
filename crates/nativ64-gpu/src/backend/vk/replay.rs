@@ -214,6 +214,8 @@ pub struct ReplayStats {
     pub hashed: u64,
     /// Textures not hashed because the write watch saw none of their pages written.
     pub watch_skips: u64,
+    /// Looks skipped because the texture's range is still only pool holes (zeros).
+    pub hole_skips: u64,
     pub uploads: u64,
     /// Images and bytes of device memory alive for resources, and for placed views.
     pub images: u64,
@@ -887,10 +889,14 @@ impl<'g> VkBackend<'g> {
             self.draw.image_view_count(),
         );
         let absent = format!(
-            "absent before hash {} MiB, before import {} MiB, pool holes not read {} MiB",
+            "absent before hash {} MiB, before import {} MiB, pool holes not read {} MiB, \
+             hashed {} MiB, hole skips {}, watch skips {}",
             ABSENT_HASHED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
             ABSENT_IMPORTED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
-            crate::xmem::HOLES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) >> 20
+            crate::xmem::HOLES_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) >> 20,
+            self.stats.hashed >> 20,
+            self.stats.hole_skips,
+            self.stats.watch_skips
         );
         let keys = self.tex.placed_keys();
         let addresses = keys.iter().map(|k| k.0).collect::<HashSet<_>>().len();
