@@ -3305,10 +3305,6 @@ pub(crate) mod stage {
     #[test]
     fn chunk_9b_operations_stay_unsupported_by_name() {
         for (line, name) in [
-            (
-                "buffer_load_format_x v4, v1, s[0:3], 0 offen",
-                "buffer_load_format_x",
-            ),
             ("global_load_dword v4, v[2:3], off", "global_load_dword"),
             (
                 "image_sample_b v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -3661,6 +3657,69 @@ pub(crate) mod stage {
         let lines = ["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 1", "s_barrier"];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("per-lane branch"), "{op}");
+    }
+
+    // ---- Typed buffers (chunk 9b) ----
+
+    /// Stores the dword `0x8000ff00` at byte 256 of the root buffer, converts it as 8888 unorm
+    /// and 16_16 snorm (MTBUF) and as the format of a V# (8888 unorm), and stores the results
+    /// at dwords 0, 4 and 8.
+    fn cs_typed_loads() -> ParsedShader {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v2, 0x8000ff00",
+            "buffer_store_dword v2, off, s[12:15], 0 offset:256",
+            "tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offset:256",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0",
+            "tbuffer_load_format_xy v[8:9], off, s[12:15], 0 format:[BUF_FMT_16_16_SNORM] offset:256",
+            "buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:16",
+            "s_mov_b32 s15, 0x38fac",
+            "buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256",
+            "s_mov_b32 s15, 0x11014fac",
+            "buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32",
+        ]);
+        cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1]))
+    }
+
+    #[test]
+    fn typed_loads_translate_for_built_and_loaded_buffers() {
+        translate_full(&cs_typed_loads(), None);
+        // a view of a table slot: the record holds the decoding
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "buffer_load_format_x v4, v0, s[4:7], 0 idxen",
+            "exp pos0, v4, v4, v4, v4 done",
+        ]);
+        translate_full(&vs_with(&lines, one_table), None);
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.push(
+            "tbuffer_load_format_x v4, off, s[12:15], 0 format:[BUF_FMT_10_10_10_2_UNORM] offset:256",
+        );
+        let (chunk, op) = refused_cs(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("of format"), "{op}");
+    }
+
+    #[test]
+    fn typed_loads_convert_on_a_device() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_typed_loads(), None);
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 80).unwrap();
+        let near = |k: usize, want: f32| {
+            let got = f32::from_bits(out[k]);
+            assert!((got - want).abs() < 1e-5, "dword {k}: {got} != {want}");
+        };
+        // bytes 00 ff 00 80
+        for base in [0, 8] {
+            for (k, want) in [0.0, 1.0, 0.0, 128.0 / 255.0].into_iter().enumerate() {
+                near(base + k, want);
+            }
+        }
+        // halves -256 and -32768 over 32767, clamped to -1
+        near(4, -256.0 / 32767.0);
+        near(5, -1.0);
     }
 
     // ---- Mesh (chunk 9b): synthetic mesh blobs, never game bytes ----

@@ -71,6 +71,103 @@ impl SamplerDesc {
     }
 }
 
+/// The element of a typed buffer as the shader decodes it (`buffer_load_format`, MTBUF): the
+/// number of components in bits 0-2, the log2 of their bytes in bits 3-4 and their numeric
+/// type in bits 5-7 (0 unorm, 1 snorm, 2 uint, 3 sint, 4 float). 0: a format with no
+/// decoding (packed components, scaled types), which reads as 0.
+pub fn typed_code(components: u32, log2_bytes: u32, numeric: u32) -> u32 {
+    components | log2_bytes << 3 | numeric << 5
+}
+
+/// The bytes of an element of [`typed_code`] (0 for none).
+pub fn typed_bytes(code: u32) -> u32 {
+    (code & 7) << (code >> 3 & 3)
+}
+
+/// A format name's tail, `<bits>_<bits>..._<NUMERIC>`, as a [`typed_code`]: components of one
+/// width (8, 16 or 32 bits).
+fn typed_name(name: &str) -> u32 {
+    let mut parts: Vec<&str> = name.split('_').collect();
+    let numeric = match parts.pop() {
+        Some("UNORM") => 0,
+        Some("SNORM") => 1,
+        Some("UINT") => 2,
+        Some("SINT") => 3,
+        Some("FLOAT") => 4,
+        _ => return 0,
+    };
+    let log2 = match parts.first() {
+        Some(&"8") => 0,
+        Some(&"16") => 1,
+        Some(&"32") => 2,
+        _ => return 0,
+    };
+    if parts.len() > 4 || parts.iter().any(|p| *p != parts[0]) {
+        return 0;
+    }
+    typed_code(parts.len() as u32, log2, numeric)
+}
+
+/// The [`typed_code`] of a unified RDNA2 buffer format (V# word 3 bits 12-18, the MTBUF
+/// format field).
+pub fn unified_typed(format: u8) -> u32 {
+    match super::gfx10::UFMT.get(usize::from(format)) {
+        // value 1, which LLVM does not print
+        Some(&"") => typed_code(1, 0, 0),
+        Some(name) => typed_name(name.strip_prefix("BUF_FMT_").unwrap_or("")),
+        None => 0,
+    }
+}
+
+/// The [`typed_code`] of a DXGI format (typed buffer views).
+pub fn dxgi_typed(format: u32) -> u32 {
+    // (first format of a family, components, log2 bytes)
+    const FLOAT: u32 = 4;
+    let (n, log2, numeric) = match format {
+        2 => (4, 2, FLOAT),
+        3 => (4, 2, 2),
+        4 => (4, 2, 3),
+        6 => (3, 2, FLOAT),
+        7 => (3, 2, 2),
+        8 => (3, 2, 3),
+        10 => (4, 1, FLOAT),
+        11 => (4, 1, 0),
+        12 => (4, 1, 2),
+        13 => (4, 1, 1),
+        14 => (4, 1, 3),
+        16 => (2, 2, FLOAT),
+        17 => (2, 2, 2),
+        18 => (2, 2, 3),
+        28 => (4, 0, 0),
+        30 => (4, 0, 2),
+        31 => (4, 0, 1),
+        32 => (4, 0, 3),
+        34 => (2, 1, FLOAT),
+        35 => (2, 1, 0),
+        36 => (2, 1, 2),
+        37 => (2, 1, 1),
+        38 => (2, 1, 3),
+        41 => (1, 2, FLOAT),
+        42 => (1, 2, 2),
+        43 => (1, 2, 3),
+        49 => (2, 0, 0),
+        50 => (2, 0, 2),
+        51 => (2, 0, 1),
+        52 => (2, 0, 3),
+        54 => (1, 1, FLOAT),
+        56 => (1, 1, 0),
+        57 => (1, 1, 2),
+        58 => (1, 1, 1),
+        59 => (1, 1, 3),
+        61 => (1, 0, 0),
+        62 => (1, 0, 2),
+        63 => (1, 0, 1),
+        64 => (1, 0, 3),
+        _ => return 0,
+    };
+    typed_code(n, log2, numeric)
+}
+
 /// A translated stage: the module and the static samplers it declares, `samplers[k]` being
 /// set 1, binding k.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +200,22 @@ mod tests {
         assert_eq!((d.min_lod, d.max_lod), (0, 0xc00));
         assert_eq!(d.max_lod_f32(), 12.0);
         assert_eq!((d.lod_bias, d.border, d.reduction), (0, 0, 0));
+    }
+
+    #[test]
+    fn typed_formats_of_both_numberings_agree() {
+        // (unified, DXGI): 8888 unorm, 16_16 snorm, r32 uint, rgb32 float, r16 uint
+        for (unified, dxgi, bytes) in [(56, 28, 4), (24, 37, 4), (20, 42, 4), (74, 6, 12)] {
+            assert_eq!(unified_typed(unified), dxgi_typed(dxgi), "{unified}");
+            assert_eq!(typed_bytes(dxgi_typed(dxgi)), bytes);
+        }
+        assert_eq!(unified_typed(11), dxgi_typed(57));
+        assert_eq!(unified_typed(1), dxgi_typed(61)); // the default format, 8 unorm
+                                                      // packed, scaled, invalid
+        for unified in [0, 3, 30, 50, 127] {
+            assert_eq!(unified_typed(unified), 0, "{unified}");
+        }
+        assert_eq!(dxgi_typed(24), 0);
     }
 
     #[test]

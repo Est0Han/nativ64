@@ -8,7 +8,8 @@
 //!   and adds, per list of static samplers a pipeline pair uses, a set 1 of immutable samplers
 //!   and the pipeline layout with it (`Bindless::layouts`).
 //! * `ViewTable`: one 32-byte record per descriptor-registry index (`descriptor::VIEWS`),
-//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 0, u32 0}`, in a
+//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 element, u32 0}`
+//!   (`element`: the typed decoding of the format, `shader::resource::typed_code`), in a
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
 //!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
 //!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
@@ -27,7 +28,7 @@ use super::textures::placed_desc;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
-use crate::shader::resource::SamplerDesc;
+use crate::shader::resource::{dxgi_typed, typed_bytes, SamplerDesc};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -445,6 +446,7 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
                 let size = u32::try_from(size).unwrap_or(u32::MAX);
                 r[16..20].copy_from_slice(&size.to_le_bytes());
                 r[20..24].copy_from_slice(&stride.to_le_bytes());
+                r[24..28].copy_from_slice(&dxgi_typed(format).to_le_bytes());
                 Rec::Buffer(r, (address, address.saturating_add(len)))
             }
         },
@@ -507,6 +509,19 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
 
+/// `(element size in bytes, stride the record carries)` of a buffer view: raw views count
+/// dwords, structured ones their stride, typed ones their format's size.
+fn element(format: u32, stride: u32, raw: bool) -> (u64, u32) {
+    if raw {
+        return (4, 0);
+    }
+    let stride = match stride {
+        0 => typed_bytes(dxgi_typed(format)),
+        s => s,
+    };
+    (u64::from(stride.max(1)), stride)
+}
+
 /// `(dxgi format, title address, size in bytes, stride)` of a view of a buffer.
 fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
     Some(match view {
@@ -529,13 +544,8 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                         w[6],
                         w[7] & 1 != 0,
                     );
-                    let elem = if raw { 4 } else { u64::from(stride.max(1)) };
-                    (
-                        w[0],
-                        base + first * elem,
-                        u64::from(count) * elem,
-                        if raw { 0 } else { stride },
-                    )
+                    let (elem, stride) = element(w[0], stride, raw);
+                    (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
                 Some(_) => return None,
                 None => (0, base, rd.width, 0),
@@ -555,13 +565,8 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                         w[5],
                         w[8] & 1 != 0,
                     );
-                    let elem = if raw { 4 } else { u64::from(stride.max(1)) };
-                    (
-                        w[0],
-                        base + first * elem,
-                        u64::from(count) * elem,
-                        if raw { 0 } else { stride },
-                    )
+                    let (elem, stride) = element(w[0], stride, raw);
+                    (w[0], base + first * elem, u64::from(count) * elem, stride)
                 }
                 Some(_) => return None,
                 None => (0, base, rd.width, 0),
@@ -581,14 +586,9 @@ fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
                 vd[6],
                 vd[7] & 1 != 0,
             );
-            let elem = if raw { 4 } else { u64::from(stride.max(1)) };
+            let (elem, stride) = element(vd[0], stride, raw);
             let skip = first.saturating_mul(elem).min(width);
-            (
-                vd[0],
-                address + skip,
-                width - skip,
-                if raw { 0 } else { stride },
-            )
+            (vd[0], address + skip, width - skip, stride)
         }
         _ => return None,
     })
@@ -823,6 +823,15 @@ mod tests {
                 flags: 0,
             },
         )
+    }
+
+    #[test]
+    fn typed_buffer_views_count_elements_of_their_format() {
+        assert_eq!(element(57, 0, false), (2, 2)); // r16 uint
+        assert_eq!(element(42, 0, false), (4, 4)); // r32 uint
+        assert_eq!(element(0, 48, false), (48, 48)); // structured
+        assert_eq!(element(39, 0, true), (4, 0)); // raw
+        assert_eq!(element(24, 0, false), (1, 0)); // no decoding
     }
 
     #[test]

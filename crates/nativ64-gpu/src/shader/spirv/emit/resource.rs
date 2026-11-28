@@ -10,13 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use spirv::GlslStd450Op as GL;
 use spirv::{Capability, Decoration, Op, StorageClass};
 
 use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::Enc;
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
-use crate::shader::resource::SamplerDesc;
+use crate::shader::resource::{unified_typed, SamplerDesc};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
 
@@ -103,7 +104,9 @@ fn reads_memory_addresses(
                     }
                 }
                 Enc::Smem if name.starts_with("s_buffer_load") => i.srcs.first().map(Vec::as_slice),
-                Enc::Mubuf => i.srcs.len().checked_sub(2).map(|n| i.srcs[n].as_slice()),
+                Enc::Mubuf | Enc::Mtbuf => {
+                    i.srcs.len().checked_sub(2).map(|n| i.srcs[n].as_slice())
+                }
                 _ => None,
             };
             let Some(w) = words else { continue };
@@ -263,7 +266,7 @@ fn is_copy(i: &Inst) -> bool {
 fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
     match i.instr.enc {
         Enc::Smem => i.instr.name().starts_with("s_buffer_load") && j == 0,
-        Enc::Mubuf => j + 2 == n,
+        Enc::Mubuf | Enc::Mtbuf => j + 2 == n,
         Enc::Mimg => j + 2 >= n,
         _ => false,
     }
@@ -468,6 +471,8 @@ pub(in crate::shader::spirv) struct Res {
     /// Static samplers: set 1, binding k = `samplers[k]`.
     pub(super) samplers: Vec<SamplerDesc>,
     static_vars: Vec<u32>,
+    /// The constant array of the unified formats' element decodings.
+    formats: Option<u32>,
     /// A `Function` variable the guarded loads write their result to.
     tmp: Option<u32>,
 }
@@ -494,6 +499,7 @@ impl Res {
             sampler_array: None,
             images: BTreeMap::new(),
             lds: None,
+            formats: None,
             samplers: Vec::new(),
             static_vars: Vec::new(),
             tmp: None,
@@ -722,6 +728,134 @@ impl<'a> Tr<'a> {
         Ok(self.built_buf(w))
     }
 
+    /// The element decoding (`typed_code`) of the buffer a descriptor operand names: the view
+    /// record's for a loaded one, else from the format of the V#'s word 3.
+    fn resource_format(&mut self, rsrc: &[Src], vals: &[Opd<Gen>]) -> R<u32> {
+        let loaded =
+            matches!(rsrc.first(), Some(Src::Val(v)) if self.res().analysis.loaded.contains(v));
+        if loaded {
+            let index = self.bits_of(vals[0]);
+            let rec = self.record(index);
+            let at = self.add_k64(rec, 24);
+            return Ok(self.bda_u32(at));
+        }
+        let Some(&w3) = vals.get(3) else {
+            return bad("a buffer resource of fewer than four dwords");
+        };
+        let w3 = self.bits_of(w3);
+        let tu = self.g.t_u32();
+        let table = self.format_table();
+        let (twelve, mask) = (self.g.k(12), self.g.k(0x7f));
+        let x = self.g.op(Op::ShiftRightLogical, tu, &[w3, twelve]);
+        let format = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
+        let p = self.g.t_ptr(StorageClass::Private, tu);
+        let a = self.g.op(Op::AccessChain, p, &[table, format]);
+        Ok(self.g.load(tu, a))
+    }
+
+    /// The element decoding of every unified format, a constant array.
+    fn format_table(&mut self) -> u32 {
+        if let Some(v) = self.res().formats {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let n = self.g.k(128);
+        let arr = self.g.m.global(Op::TypeArray, None, &[tu, n]);
+        let codes: Vec<u32> = (0..128).map(|f| self.g.k(unified_typed(f))).collect();
+        let init = self.g.m.global(Op::ConstantComposite, Some(arr), &codes);
+        let p = self.g.t_ptr(StorageClass::Private, arr);
+        let var = self.g.m.global_var(p, StorageClass::Private, Some(init));
+        self.g.m.name(var, "buffer_formats");
+        self.st().vars.push(var);
+        self.res().formats = Some(var);
+        var
+    }
+
+    /// Component `j` of the element of decoding `format` at byte `off` of `buf` (address
+    /// `at`), as the register's bits: converted from its numeric type; a component the format
+    /// has not is 0, or 1 for the fourth; one outside the buffer reads as 0 bytes.
+    fn typed_load(
+        &mut self,
+        buf: &Buf,
+        off: u32,
+        at: u32,
+        format: u32,
+        j: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
+        let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
+        let field = |t: &mut Self, shift: u32, mask: u32| {
+            let (s, m) = (t.g.k(shift), t.g.k(mask));
+            let x = t.g.op(Op::ShiftRightLogical, tu, &[format, s]);
+            t.g.op(Op::BitwiseAnd, tu, &[x, m])
+        };
+        let count = field(self, 0, 7);
+        let log2 = field(self, 3, 3);
+        let numeric = field(self, 5, 7);
+        let (one, jj) = (self.g.k(1), self.g.k(j));
+        let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
+        let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+        let skip = self.g.op(Op::IMul, tu, &[jj, size]);
+        let skip64 = self.zext(skip);
+        let from = self.add64(off, skip64);
+        let size64 = self.zext(size);
+        let end = self.add64(from, size64);
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+        let ok = self.g.op(Op::LogicalAnd, tb, &[present, inside]);
+        let ok = self.and(ok, active);
+        // the aligned dword that holds the component
+        let at = self.add64(at, skip64);
+        let mask = self.k64(!3);
+        let aligned = self.g.op(Op::BitwiseAnd, t64, &[at, mask]);
+        let word = self.guarded_load(aligned, ok)?;
+        let low = self.g.op(Op::UConvert, tu, &[at]);
+        let (three, eight, all) = (self.g.k(3), self.g.k(8), self.g.k(u32::MAX));
+        let byte = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
+        let shift = self.g.op(Op::IMul, tu, &[byte, eight]);
+        let x = self.g.op(Op::ShiftRightLogical, tu, &[word, shift]);
+        let bits = self.g.op(Op::ShiftLeftLogical, tu, &[eight, log2]);
+        let word_bits = self.g.k(32);
+        let unused = self.g.op(Op::ISub, tu, &[word_bits, bits]);
+        let ones = self.g.op(Op::ShiftRightLogical, tu, &[all, unused]);
+        let raw = self.g.op(Op::BitwiseAnd, tu, &[x, ones]);
+        let zero = self.g.k(0);
+        let signed = self.g.op(Op::BitFieldSExtract, tu, &[raw, zero, bits]);
+        // the conversions
+        let max = self.g.op(Op::ConvertUToF, tf, &[ones]);
+        let f = self.g.op(Op::ConvertUToF, tf, &[raw]);
+        let unorm = self.g.op(Op::FDiv, tf, &[f, max]);
+        let unorm = self.g.as_bits(unorm);
+        let half_max = self.g.op(Op::ShiftRightLogical, tu, &[ones, one]);
+        let half_max = self.g.op(Op::ConvertUToF, tf, &[half_max]);
+        let f = self.g.op(Op::ConvertSToF, tf, &[signed]);
+        let snorm = self.g.op(Op::FDiv, tf, &[f, half_max]);
+        let low = self.g.fconst(-1.0);
+        let snorm = self.g.ext(tf, GL::FMax, &[snorm, low]);
+        let snorm = self.g.as_bits(snorm);
+        let half = self.g.unpack_half(raw);
+        let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
+        let float = self.g.select(is_half, half, raw);
+        let mut value = raw; // uint
+        for (kind, v) in [(0, unorm), (1, snorm), (3, signed), (4, float)] {
+            let k = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
+            value = self.g.select(is, v, value);
+        }
+        // the default of a component the format has not
+        let missing = if j == 3 {
+            // uint (2) and sint (3) are the numeric types whose half is 1
+            let half = self.g.op(Op::ShiftRightLogical, tu, &[numeric, one]);
+            let integer = self.g.op(Op::IEqual, tb, &[half, one]);
+            let float_one = self.g.k(1.0f32.to_bits());
+            let v = self.g.select(integer, one, float_one);
+            let any = self.g.op(Op::INotEqual, tb, &[count, zero]);
+            self.g.select(any, v, zero)
+        } else {
+            zero
+        };
+        Ok(self.g.select(present, value, missing))
+    }
+
     /// Whether the dword at byte `off + 4 * k` of `buf` is inside it.
     fn in_range(&mut self, buf: &Buf, off: u32, k: u64) -> u32 {
         let tb = self.g.t_bool();
@@ -754,7 +888,7 @@ impl<'a> Tr<'a> {
     ) -> R<Option<Vec<Opd<Gen>>>> {
         match c.inst.instr.enc {
             Enc::Smem => self.smem(c, b, k),
-            Enc::Mubuf => self.mubuf(c),
+            Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
             Enc::Mimg => self.image_sample(c),
@@ -858,7 +992,14 @@ impl<'a> Tr<'a> {
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
+        // `[t]buffer_load_format_x..xyzw`: the components converted from a format
+        let typed = name
+            .strip_prefix('t')
+            .unwrap_or(name)
+            .strip_prefix("buffer_load_format_")
+            .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
         let (load, n) = match name {
+            _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
             "buffer_load_dword" => (true, 1),
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
@@ -908,6 +1049,23 @@ impl<'a> Tr<'a> {
         }
         let base = self.add64(buf.base, off);
         let mut out = Vec::new();
+        if typed.is_some() {
+            let format = if i.enc == Enc::Mtbuf {
+                // the instruction's format overrides the resource's
+                let code = unified_typed(m.format);
+                if code == 0 {
+                    return refuse(&format!("{name} of format {}", m.format));
+                }
+                self.g.k(code)
+            } else {
+                self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+            };
+            for j in 0..n {
+                let v = self.typed_load(&buf, off, base, format, j as u32, c.active)?;
+                out.push(self.lane_result(c, j, v));
+            }
+            return Ok(Some(out));
+        }
         for j in 0..n {
             let valid = self.in_range(&buf, off, j as u64);
             let a = self.add_k64(base, 4 * j as u64);

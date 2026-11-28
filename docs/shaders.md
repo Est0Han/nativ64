@@ -1121,6 +1121,20 @@ it says otherwise.
    record of another kind); dword 0 stays the registry index. Words 0 and 4 to 7, and the
    words of a 4-dword descriptor, used as numbers are still refused. Unordered texture views
    have no such record yet.
+   **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
+   `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
+   with the addressing and bounds of MUBUF. The element decoding is one dword (components,
+   log2 of their bytes, numeric type): from the instruction's format for MTBUF, from V# word 3
+   bits 12-18 (a constant table of the unified formats) for a built buffer, from the view
+   record's new dword 6 for a loaded one (the backend decodes the view's DXGI format; a typed
+   view's record now has its element size as stride, 0 before). Components are converted at
+   run time (unorm, snorm, uint, sint, float of 8, 16, 32 bits, from aligned dwords); a
+   missing fourth component is 1, the others 0; a component past the end reads 0 bytes.
+   Assumed **[unverified]**: the identity destination swizzle (`DST_SEL` of word 3 is not
+   read), components aligned to their size. Not decoded (a built or loaded buffer reads 0, an
+   MTBUF is refused): packed formats (10_11_11, 10_10_10_2...), scaled and BGRA formats.
+   The `d16` forms and typed stores are still refused. Tests: conversions run on a device
+   (`NATIV64_SPIRV_RUN=1`), translation for loaded buffers, records in the backend.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

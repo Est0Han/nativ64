@@ -535,3 +535,16 @@ cf0800f804050604	exp pos0, v4, v5, v6, v4 done
 80038abe	s_mov_b32 s10, 0
 80038bbe	s_mov_b32 s11, 0
 80038cbe	s_mov_b32 s12, 0
+ff02047e00ff0080	v_mov_b32 v2, 0x8000ff00
+000170e000020380	buffer_store_dword v2, off, s[12:15], 0 offset:256
+0001c3e900040380	tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UNORM] offset:256
+000078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0
+0001c1e800080380	tbuffer_load_format_xy v[8:9], off, s[12:15], 0 format:[BUF_FMT_16_16_SNORM] offset:256
+100074e000080380	buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:16
+ff038fbeac8f0300	s_mov_b32 s15, 0x38fac
+00010ce0000a0380	buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256
+200078e0000a0380	buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32
+002000e000040180	buffer_load_format_x v4, v0, s[4:7], 0 idxen
+000160e900040380	tbuffer_load_format_x v4, off, s[12:15], 0 format:[BUF_FMT_10_10_10_2_UNORM] offset:256
+040108f4000000fa	s_load_dwordx4 s[4:7], s[8:9], 0x0
+cf0800f804040404	exp pos0, v4, v4, v4, v4 done
