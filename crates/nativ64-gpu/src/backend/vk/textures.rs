@@ -147,7 +147,7 @@ pub(super) struct TexState {
 /// The most a pass of texture uploads stages before it is submitted and the staging freed: the
 /// staging buffers are host memory the driver pins, and a scene change can upload gigabytes
 /// of textures at once.
-pub(super) const UPLOAD_CAP: u64 = 256 << 20;
+pub(super) const UPLOAD_CAP: u64 = 64 << 20;
 
 impl TexState {
     /// Entries classified so far (one per registry index seen).
@@ -723,7 +723,10 @@ impl<'g> VkBackend<'g> {
             }
         }
         let ok = made.is_some();
-        self.placed.insert(key, made);
+        // no room in this submission: made again when a later one reads it
+        if ok || self.full_at != Some(submission) {
+            self.placed.insert(key, made);
+        }
         ok
     }
 
@@ -1140,6 +1143,21 @@ impl<'g> VkBackend<'g> {
         resources.dedup();
         placed.sort_unstable();
         placed.dedup();
+        // The images this submission reads are not evicted to make room for one another: a
+        // set larger than the budget would evict, make and upload again the same textures in
+        // every pass (least recently used order over a cycle). What finds no room has no image
+        // (the hole) this time.
+        let now = self.tex.submission;
+        for r in &resources {
+            if let Some(Some(t)) = self.images.get_mut(r) {
+                t.touched = now;
+            }
+        }
+        for k in &placed {
+            if let Some(Some(t)) = self.placed.get_mut(k) {
+                t.touched = now;
+            }
+        }
         drop(prep);
         let th = profile::start();
         for res in resources {
@@ -1876,8 +1894,10 @@ mod tests {
             // everything left is protected: the next one gets no image
             assert!(b.image(d, cb, texture(8, 8, 28, 0)).is_none());
             assert_eq!(b.stats.evictions, 1);
-            // the evicted resource is made again once the budget allows
+            // the evicted resource is made again once the budget allows (a later submission:
+            // this one ran out of room)
             b.budget = None;
+            b.tex.submission = 4;
             assert!(b.image(d, cb, old).is_some());
         });
         r.unwrap();
@@ -1968,6 +1988,63 @@ mod tests {
         b.execute(&[textured_draw(pipe, rtv(target), ta)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
         assert!(b.images.contains_key(&a) && !b.images.contains_key(&c));
+    }
+
+    #[test]
+    fn textures_read_together_beyond_the_budget_do_not_evict_one_another() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (x, y) = (flat([0, 0, 255, 255]), flat([255, 255, 0, 255]));
+        // the sync visits resources in address order: `late` is visited after `early`, so
+        // without protection `early` would evict it, then be evicted for it in turn
+        let (early, late) = (x.min(y), x.max(y));
+        let pipe = sampling_pipeline(SAMPLING());
+        let (te, tl) = (table(), table());
+        srv(early, None, te + 0x20);
+        srv(late, None, tl + 0x20);
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        b.execute(&[textured_draw(pipe, handle, tl)]);
+        let live = |b: &VkBackend| -> u64 {
+            b.images
+                .values()
+                .chain(b.placed.values())
+                .flatten()
+                .map(|t| t.size)
+                .sum()
+        };
+        assert_eq!(b.image_live, live(&b));
+        // room for what is there, not for one more texture
+        b.budget = Some(b.image_live);
+        let both = [
+            textured_draw(pipe, handle, te),
+            textured_draw(pipe, handle, tl),
+        ];
+        for _ in 0..3 {
+            b.execute(&both);
+            assert_eq!(
+                b.stats.evictions, 0,
+                "a texture read by the submission stays"
+            );
+            assert!(b.images[&late].is_some());
+            assert!(
+                !matches!(b.images.get(&early), Some(Some(_))),
+                "no room: the hole"
+            );
+            assert_eq!(uploads_of(&b, late), 1);
+        }
+        assert_eq!(b.image_live, live(&b));
+        // read alone, the other one is evicted for it
+        b.execute(&[textured_draw(pipe, handle, te)]);
+        let colour = if early == x {
+            [0, 0, 255, 255]
+        } else {
+            [255, 255, 0, 255]
+        };
+        assert!(all_pixels(&b.read_back(target).unwrap(), colour));
+        assert_eq!(b.stats.evictions, 1);
+        assert_eq!(b.image_live, live(&b));
     }
 
     #[test]

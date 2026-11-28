@@ -256,6 +256,15 @@ pub struct VkBackend<'g> {
     pub(super) evicted_at: HashSet<u64>,
     /// When the last `NATIV64_MEM_REPORT` line was printed.
     mem_report: Option<std::time::Instant>,
+    /// Device bytes of the images alive (`images` and `placed`), kept up to date.
+    pub(super) image_live: u64,
+    /// The most `image_live` may reach, read at the start of each execute
+    /// (`Gpu::image_budget`).
+    alloc_budget: u64,
+    /// The submission in which an image found no room (nothing left to evict): no other image
+    /// is made in it, so that a wanted set larger than the budget costs one failure, not one
+    /// eviction scan per image.
+    pub(super) full_at: Option<u64>,
     /// Tests: the most device memory the images may hold (a failing allocation beyond it).
     #[cfg(test)]
     pub(super) budget: Option<u64>,
@@ -396,6 +405,9 @@ impl<'g> VkBackend<'g> {
             dd: Default::default(),
             evicted_at: HashSet::new(),
             mem_report: None,
+            image_live: 0,
+            alloc_budget: u64::MAX,
+            full_at: None,
             #[cfg(test)]
             budget: None,
             heap: ImageHeap::default(),
@@ -427,6 +439,14 @@ impl<'g> VkBackend<'g> {
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
         self.tex.submission += 1;
+        #[cfg(test)]
+        {
+            self.alloc_budget = self.budget.unwrap_or(u64::MAX);
+        }
+        #[cfg(not(test))]
+        {
+            self.alloc_budget = gpu.image_budget();
+        }
         super::profile::count(super::profile::Count::Submissions, 1);
         let ts = super::profile::start();
         let t_sync = std::time::Instant::now();
@@ -671,6 +691,10 @@ impl<'g> VkBackend<'g> {
                 }
             };
             let req = d.get_image_memory_requirements(image);
+            if self.full_at == Some(self.tex.submission) {
+                d.destroy_image(image, None);
+                return None;
+            }
             let mut mem = self.allocate_image_memory(d, &req);
             if mem.is_none() {
                 let _t = super::profile::exec_timer(super::profile::Exec::EvictNs);
@@ -686,6 +710,7 @@ impl<'g> VkBackend<'g> {
             }
             let Some(memory) = mem else {
                 log_once(format!("no memory for an image of {desc:?}"));
+                self.full_at = Some(self.tex.submission);
                 d.destroy_image(image, None);
                 return None;
             };
@@ -726,6 +751,7 @@ impl<'g> VkBackend<'g> {
                     None
                 }
             };
+            self.image_live += req.size;
             Some(TitleImage {
                 image,
                 memory,
@@ -747,8 +773,8 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// Device-local memory for an image, None when the device has none (or, in tests, when the
-    /// budget is spent).
+    /// Device-local memory for an image, None when the device has none or the images would
+    /// pass the budget (`alloc_budget`; in tests, `budget`).
     fn allocate_image_memory(
         &mut self,
         d: &Device,
@@ -756,17 +782,11 @@ impl<'g> VkBackend<'g> {
     ) -> Option<ImageMem> {
         let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
         #[cfg(test)]
-        if let Some(budget) = self.budget {
-            let live: u64 = self
-                .images
-                .values()
-                .chain(self.placed.values())
-                .flatten()
-                .map(|t| t.size)
-                .sum();
-            if live + req.size > budget {
-                return None;
-            }
+        let budget = self.budget.unwrap_or(u64::MAX);
+        #[cfg(not(test))]
+        let budget = self.alloc_budget;
+        if self.image_live.saturating_add(req.size) > budget {
+            return None;
         }
         let Some(ty) = self
             .gpu
@@ -898,6 +918,7 @@ impl<'g> VkBackend<'g> {
             self.gpu.device.destroy_image_view(*v, None);
         }
         self.gpu.device.destroy_image(t.image, None);
+        self.image_live = self.image_live.saturating_sub(t.size);
         self.heap.free(&self.gpu.device, t.memory);
     }
 
