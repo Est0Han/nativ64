@@ -3221,6 +3221,39 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn size_words_of_a_loaded_texture_come_from_its_view_record() {
+        let program = |used: &[&'static str]| {
+            let mut then = vec!["s_mov_b32 s9, 0", "s_load_dwordx8 s[0:7], s[8:9], 0x0"];
+            then.extend(used);
+            then.extend([
+                "v_mov_b32 v4, s10",
+                "v_mov_b32 v5, s11",
+                "v_mov_b32 v6, s12",
+                "exp pos0, v4, v5, v6, v4 done",
+            ]);
+            vs_with(&vs_lines(&then), one_table)
+        };
+        let used = [
+            "s_lshr_b32 s10, s1, 30",
+            "s_lshl_b32 s11, s2, 2",
+            "s_bfe_u32 s12, s3, 0x4000c",
+        ];
+        let loads = |p: &ParsedShader| count_op(&translate_full(p, None).words, 61);
+        // the index, then the record's kind and words 1 to 3
+        let none = ["s_mov_b32 s10, 0", "s_mov_b32 s11, 0", "s_mov_b32 s12, 0"];
+        assert!(loads(&program(&used)) >= loads(&program(&none)) + 4);
+        // word 4 of the descriptor is not provided
+        let (chunk, op) = refused(&program(&[
+            "s_and_b32 s5, s4, 0xff",
+            "s_mov_b32 s10, 0",
+            "s_mov_b32 s11, 0",
+            "s_mov_b32 s12, 0",
+        ]));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
     fn implicit_lod_sampling_is_refused_in_a_vertex_stage() {
         let mut lines = TEX_CONST_SAMPLER.to_vec();
         lines.extend(VREGS);

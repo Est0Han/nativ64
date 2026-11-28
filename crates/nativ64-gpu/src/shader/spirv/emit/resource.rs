@@ -41,6 +41,12 @@ pub(in crate::shader::spirv) struct Analysis {
     /// Every value that holds a dword of a loaded descriptor (the loads' results, and copies
     /// and phis of them).
     loaded: HashSet<Val>,
+    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load): the
+    /// program may compute with them (a texture's size).
+    numeric: HashSet<Val>,
+    /// The table loads whose words 1 to 3 the program computes with: they are read from the
+    /// view table.
+    numeric_loads: HashSet<(usize, usize)>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
@@ -271,6 +277,8 @@ pub(in crate::shader::spirv) fn analyze(
         table_loads: HashMap::new(),
         origin: HashMap::new(),
         loaded: HashSet::new(),
+        numeric: HashSet::new(),
+        numeric_loads: HashSet::new(),
         memory_addresses: false,
     };
     for (b, blk) in f.blocks.iter().enumerate() {
@@ -290,6 +298,9 @@ pub(in crate::shader::spirv) fn analyze(
             }
             a.table_loads.insert((b, k), n);
             a.loaded.extend(i.dsts.iter().map(|d| d.1));
+            if name == "s_load_dwordx8" {
+                a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
+            }
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
             let soff = match i.srcs.get(1).and_then(|s| s.first()) {
@@ -311,7 +322,7 @@ pub(in crate::shader::spirv) fn analyze(
     }
     // copies and phis of loaded dwords are loaded dwords
     loop {
-        let before = (a.loaded.len(), a.origin.len());
+        let before = (a.loaded.len(), a.origin.len(), a.numeric.len());
         for blk in &f.blocks {
             for p in &blk.phis {
                 if !p.args.is_empty()
@@ -320,6 +331,12 @@ pub(in crate::shader::spirv) fn analyze(
                         .all(|(_, s)| matches!(s, Src::Val(v) if a.loaded.contains(v)))
                 {
                     a.loaded.insert(p.dst);
+                    if p.args
+                        .iter()
+                        .all(|(_, s)| matches!(s, Src::Val(v) if a.numeric.contains(v)))
+                    {
+                        a.numeric.insert(p.dst);
+                    }
                     let mut from = p.args.iter().filter_map(|(_, s)| match s {
                         Src::Val(v) if *v != p.dst => Some(a.origin.get(v).copied()),
                         _ => None,
@@ -338,6 +355,9 @@ pub(in crate::shader::spirv) fn analyze(
                     {
                         a.loaded.insert(*val);
                         if let Some(Src::Val(v)) = from {
+                            if a.numeric.contains(v) {
+                                a.numeric.insert(*val);
+                            }
                             if let Some(&o) = a.origin.get(v) {
                                 a.origin.insert(*val, o);
                             }
@@ -346,12 +366,14 @@ pub(in crate::shader::spirv) fn analyze(
                 }
             }
         }
-        if (a.loaded.len(), a.origin.len()) == before {
+        if (a.loaded.len(), a.origin.len(), a.numeric.len()) == before {
             break;
         }
     }
     let used_as_number = || refuse("the words of a loaded descriptor used as numbers");
-    let is_loaded = |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v));
+    // a loaded word that only a descriptor operand may hold
+    let is_loaded =
+        |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v));
     for blk in &f.blocks {
         for p in &blk.phis {
             if !a.loaded.contains(&p.dst) && p.args.iter().any(|(_, s)| is_loaded(s)) {
@@ -369,6 +391,58 @@ pub(in crate::shader::spirv) fn analyze(
         if let Term::Branch { cond, .. } = &blk.term {
             if cond.iter().any(|(_, s)| is_loaded(s)) {
                 return used_as_number();
+            }
+        }
+    }
+    // the loads whose numeric words something other than a descriptor operand or a copy reads
+    let mut read: HashSet<Val> = HashSet::new();
+    let numeric = |s: &Src| match s {
+        Src::Val(v) if a.numeric.contains(v) => Some(*v),
+        _ => None,
+    };
+    for blk in &f.blocks {
+        let phis = blk.phis.iter().filter(|p| !a.numeric.contains(&p.dst));
+        read.extend(phis.flat_map(|p| p.args.iter().filter_map(|(_, s)| numeric(s))));
+        for i in blk.insts.iter().filter(|i| !is_copy(i)) {
+            let n = i.srcs.len();
+            for (j, s) in i.srcs.iter().enumerate() {
+                if !descriptor_operand(i, j, n) {
+                    read.extend(s.iter().filter_map(numeric));
+                }
+            }
+        }
+        if let Term::Branch { cond, .. } = &blk.term {
+            read.extend(cond.iter().filter_map(|(_, s)| numeric(s)));
+        }
+    }
+    // back through the copies and phis to the loads
+    let mut seen = read.clone();
+    let mut stack: Vec<Val> = read.into_iter().collect();
+    while let Some(v) = stack.pop() {
+        let from: Vec<Src> = match f.vals[v.0 as usize].def {
+            ValDef::Phi { block, index } => f.blocks[block].phis[index]
+                .args
+                .iter()
+                .map(|a| a.1)
+                .collect(),
+            ValDef::Inst { block, index } => {
+                if a.table_loads.contains_key(&(block, index)) {
+                    a.numeric_loads.insert((block, index));
+                    continue;
+                }
+                let i = &f.blocks[block].insts[index];
+                let k = i.dsts.iter().position(|d| d.1 == v);
+                k.and_then(|k| i.srcs.first()?.get(k).copied())
+                    .into_iter()
+                    .collect()
+            }
+            ValDef::Arg => Vec::new(),
+        };
+        for s in from {
+            if let Src::Val(u) = s {
+                if seen.insert(u) {
+                    stack.push(u);
+                }
             }
         }
     }
@@ -560,11 +634,7 @@ impl<'a> Tr<'a> {
     /// size, stride, 0, 0}`, 32 bytes). A record of another kind is an empty buffer.
     fn loaded_buf(&mut self, index: u32) -> Buf {
         let (tb, t64) = (self.g.t_bool(), self.t64());
-        let table = self.view_table();
-        let i64 = self.zext(index);
-        let five = self.g.k(5);
-        let off = self.g.op(Op::ShiftLeftLogical, t64, &[i64, five]);
-        let rec = self.add64(table, off);
+        let rec = self.record(index);
         let at = |t: &mut Self, o: u64| {
             let a = t.add_k64(rec, o);
             t.bda_u32(a)
@@ -584,6 +654,33 @@ impl<'a> Tr<'a> {
         let none = self.k64(0);
         let size = self.g.op(Op::Select, t64, &[is_buf, size, none]);
         Buf { base, size, stride }
+    }
+
+    /// Words 1 to 3 of the image descriptor of the texture registry index `index` names, from
+    /// its view record (kind 2); 0 for a record of another kind.
+    fn texture_words(&mut self, index: u32) -> [u32; 3] {
+        let rec = self.record(index);
+        let tb = self.g.t_bool();
+        let tu = self.g.t_u32();
+        let kind = self.bda_u32(rec);
+        let two = self.g.k(2);
+        let is_texture = self.g.op(Op::IEqual, tb, &[kind, two]);
+        [8, 12, 16].map(|o| {
+            let a = self.add_k64(rec, o);
+            let w = self.bda_u32(a);
+            let zero = self.g.k(0);
+            self.g.op(Op::Select, tu, &[is_texture, w, zero])
+        })
+    }
+
+    /// The address of view record `index`.
+    fn record(&mut self, index: u32) -> u32 {
+        let t64 = self.t64();
+        let table = self.view_table();
+        let i64 = self.zext(index);
+        let five = self.g.k(5);
+        let off = self.g.op(Op::ShiftLeftLogical, t64, &[i64, five]);
+        self.add64(table, off)
     }
 
     /// A buffer built by the program: its four words are an RDNA2 V# (base in word 0 and
@@ -722,7 +819,10 @@ impl<'a> Tr<'a> {
             let at = self.add_k64(slot, 4);
             let index = self.bda_u32(at);
             out.push(Opd::V(index));
-            for _ in 1..n {
+            if self.res().analysis.numeric_loads.contains(&(b, k)) {
+                out.extend(self.texture_words(index).map(Opd::V));
+            }
+            while out.len() < n {
                 out.push(Opd::V(self.g.k(0)));
             }
             return Ok(Some(out));

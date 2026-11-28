@@ -525,3 +525,13 @@ d10000f801000000	exp pos1, v1, off, off, off
 070200f803020100	exp param0, v3, v2, v1, off
 1f0200f801010101	exp param1, v1, v1, v1, v1
 0f0800f801010101	exp mrt0, v1, v1, v1, v1 done
+04000cf4000000fa	s_load_dwordx8 s[0:7], s[8:9], 0x0
+019e0a90	s_lshr_b32 s10, s1, 30
+02820b8f	s_lshl_b32 s11, s2, 2
+03ff8c930c000400	s_bfe_u32 s12, s3, 0x4000c
+0c020c7e	v_mov_b32 v6, s12
+cf0800f804050604	exp pos0, v4, v5, v6, v4 done
+04ff0587ff000000	s_and_b32 s5, s4, 0xff
+80038abe	s_mov_b32 s10, 0
+80038bbe	s_mov_b32 s11, 0
+80038cbe	s_mov_b32 s12, 0

@@ -1108,6 +1108,19 @@ it says otherwise.
      pipeline yet (chunk 10d: `DispatchMesh`, `ExecuteIndirect`; device needs
      `VK_EXT_mesh_shader`, 128-invocation mesh groups and subgroup operations in the mesh
      stage).
+   **As built (chunk 9b, texture size words)** (`spirv/emit/resource.rs`,
+   `backend/vk/bindless.rs`). The design's fallback for descriptor words used as numbers,
+   as far as the corpus needs it **[seen]** (a sample of 1 blob in 8: of 267 programs that
+   compute with loaded words, 259 read only words 1 to 3 of an `s_load_dwordx8`, the size of
+   a texture). A sampled view of a 2D, 3D or cube texture now has a view record of kind 2,
+   `{2, format, word1, word2, word3, 0, 0, 0}`: width - 1 (word 1 bits 30-31, word 2 bits
+   0-11), height - 1 (word 2 bits 14-27), base and last level (word 3 bits 12-19) and type
+   (bits 28-31); format, swizzle, tiling and depth bits are 0 (**[unverified]**: the public
+   `SQ_IMG_RSRC_WORD*` layout, matching the shifts the programs apply to words 1 to 3). A
+   table load whose words 1 to 3 are computed with reads them from the record (0 for a
+   record of another kind); dword 0 stays the registry index. Words 0 and 4 to 7, and the
+   words of a 4-dword descriptor, used as numbers are still refused. Unordered texture views
+   have no such record yet.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

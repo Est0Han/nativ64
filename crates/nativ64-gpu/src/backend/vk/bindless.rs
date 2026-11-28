@@ -10,7 +10,10 @@
 //! * `ViewTable`: one 32-byte record per descriptor-registry index (`descriptor::VIEWS`),
 //!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 0, u32 0}`, in a
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
-//!   address already translated to the device); kind 0 is anything else (10b fills images).
+//!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
+//!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
+//!   console would hold (size, mip range, type), for programs that compute with them. Kind 0 is
+//!   anything else.
 //! * `HostBuf`: a persistently mapped, device-addressable buffer (the table and the arena).
 //!
 //! shortcuts: the view table is host-visible memory only (no staging into device-local
@@ -18,7 +21,9 @@
 //! next submission.
 
 use super::gpumem::GpuMemory;
+use super::replay::mip_count;
 use super::sampler::{SamplerCache, Spec};
+use super::textures::placed_desc;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
@@ -411,7 +416,9 @@ enum Rec {
     /// A buffer view whose memory translated: the record.
     /// With the title address span it points into.
     Buffer([u8; RECORD], (u64, u64)),
-    /// Kind 0: not a buffer (10b handles images and samplers).
+    /// A sampled texture view: the record.
+    Texture([u8; RECORD]),
+    /// Kind 0: neither (unordered texture views and samplers).
     None,
     /// A buffer view whose memory does not translate (yet).
     Retry,
@@ -420,7 +427,13 @@ enum Rec {
 /// The record of one registry view: a buffer view of memory that translates is kind 1.
 fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
     match buffer_view(view) {
-        None => Rec::None,
+        None => texture_words(view).map_or(Rec::None, |(format, words)| {
+            let mut r = [0u8; RECORD];
+            for (k, w) in [2, format].into_iter().chain(words).enumerate() {
+                r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            Rec::Texture(r)
+        }),
         Some((format, address, size, stride)) => match mem.translate(address, size.max(1)) {
             None => Rec::Retry,
             Some(m) => {
@@ -437,6 +450,62 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
         },
     }
 }
+
+/// `(dxgi format, image descriptor words 1 to 3)` of a sampled view of a 2D, 3D or cube
+/// texture: word 1 bits 30-31 and word 2 bits 0-11 are the width - 1, word 2 bits 14-27 the
+/// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (9 2D,
+/// 10 3D, 11 cube, 13 2D array) **[unverified]**: the public `SQ_IMG_RSRC_WORD*` layout; the
+/// other bits (format, swizzle, tiling) are 0.
+fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
+    let (rd, desc) = match view {
+        View::Shader(res, desc) => (info_of_checked(*res as *mut _)?.0, *desc),
+        View::Placed(false, rd, vd) => {
+            let mut w = [0u32; 10];
+            w.copy_from_slice(&vd[..10]);
+            (placed_desc(rd), (w[1] != 0).then_some(w))
+        }
+        _ => return None,
+    };
+    if rd.dimension != TEXTURE2D && rd.dimension != TEXTURE3D {
+        return None;
+    }
+    let mips = mip_count(&rd).max(1);
+    let (format, ty, base, levels) = match desc {
+        None => {
+            let ty = match (rd.dimension, rd.depth_or_array_size) {
+                (TEXTURE3D, _) => 10,
+                (_, 0 | 1) => 9,
+                _ => 13,
+            };
+            (rd.format, ty, 0, mips)
+        }
+        // `{format, view dimension, mapping, most detailed mip, mip levels, ...}`
+        Some(w) => {
+            let ty = match w[1] {
+                4 => 9,
+                5 => 13,
+                8 => 10,
+                9 | 10 => 11,
+                _ => return None,
+            };
+            (w[0], ty, w[3].min(mips - 1), w[4])
+        }
+    };
+    let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
+    let width = (rd.width.max(1) - 1) as u32;
+    let height = rd.height.max(1) - 1;
+    Some((
+        format,
+        [
+            (width & 3) << 30,
+            (width >> 2 & 0xfff) | (height & 0x3fff) << 14,
+            (base & 0xf) << 12 | (last & 0xf) << 16 | ty << 28,
+        ],
+    ))
+}
+
+const TEXTURE2D: u32 = 3;
+const TEXTURE3D: u32 = 4;
 
 /// `(dxgi format, title address, size in bytes, stride)` of a view of a buffer.
 fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
@@ -608,6 +677,7 @@ impl<'g> ViewTable<'g> {
                 self.buf.write(index * RECORD, &r);
                 self.spans[index] = span;
             }
+            Rec::Texture(r) => self.buf.write(index * RECORD, &r),
             Rec::Retry => {
                 self.retry.push(index);
                 self.buf.write(index * RECORD, &[0u8; RECORD]);
@@ -660,7 +730,7 @@ impl<'g> ViewTable<'g> {
 #[cfg(test)]
 mod tests {
     use super::super::draw::tests::title_memory;
-    use super::super::replay::tests::{buffer, texture};
+    use super::super::replay::tests::{buffer, resource_at, texture};
     use super::super::tests::gpu_or_skip;
     use super::*;
     use crate::d3d12::descriptor::{create_constant_buffer_view, create_shader_resource_view};
@@ -719,6 +789,40 @@ mod tests {
         let mut none = vd;
         (none[10], none[11]) = (0, 0);
         assert_eq!(buffer_view(&View::Placed(false, rd, none)), None);
+    }
+
+    #[test]
+    fn a_texture_view_gives_the_size_words_of_its_image_descriptor() {
+        // a 1920x1080 2D texture of 11 mips, viewed from mip 2 on
+        let res = texture_with(1920, 1080, 11);
+        let view = View::Shader(res, Some([28, 4, 0x1688, 2, u32::MAX, 0, 0, 0, 0, 0]));
+        let (format, w) = texture_words(&view).unwrap();
+        assert_eq!(format, 28);
+        let width = (w[0] >> 30 | (w[1] & 0xfff) << 2) + 1;
+        let height = (w[1] >> 14 & 0x3fff) + 1;
+        assert_eq!((width, height), (1920, 1080));
+        assert_eq!((w[2] >> 12 & 0xf, w[2] >> 16 & 0xf, w[2] >> 28), (2, 10, 9));
+        // a buffer is not a texture
+        assert_eq!(texture_words(&View::Constant(0x1000, 16)), None);
+    }
+
+    fn texture_with(width: u64, height: u32, mips: u16) -> usize {
+        resource_at(
+            0x1000,
+            crate::d3d12::resource::ResourceDesc {
+                dimension: TEXTURE2D,
+                alignment: 0,
+                width,
+                height,
+                depth_or_array_size: 1,
+                mip_levels: mips,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+        )
     }
 
     #[test]
@@ -786,11 +890,16 @@ mod tests {
         );
         // read by vec4 index (`idxen`): the record's stride is 16
         assert_eq!(u32_at(&r, 20), 16);
-        // memory that is not GPU memory and a texture stay kind 0; only the first is retried
-        for slot in [&*lost, &*tex] {
-            let r = table.buf.read(index_of(slot) * RECORD, RECORD);
-            assert_eq!(u32_at(&r, 0), 0);
-        }
+        // a texture: its size words (4x4, one mip, 2D)
+        let r = table.buf.read(index_of(tex) * RECORD, RECORD);
+        assert_eq!((u32_at(&r, 0), u32_at(&r, 4)), (2, 28));
+        assert_eq!(
+            [u32_at(&r, 8), u32_at(&r, 12), u32_at(&r, 16)],
+            [3 << 30, 3 << 14, 9 << 28]
+        );
+        // memory that is not GPU memory stays kind 0 and is retried
+        let r = table.buf.read(index_of(lost) * RECORD, RECORD);
+        assert_eq!(u32_at(&r, 0), 0);
         // (the registry is global: other tests' views may be in the list too)
         assert!(table.retry.contains(&index_of(lost)));
         assert!(!table.retry.contains(&index_of(tex)));

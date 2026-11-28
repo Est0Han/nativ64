@@ -640,7 +640,7 @@ fn upload(
     true
 }
 
-fn placed_desc(words: &[u32; 14]) -> ResourceDesc {
+pub(super) fn placed_desc(words: &[u32; 14]) -> ResourceDesc {
     // SAFETY: `ResourceDesc` is 56 bytes of integers (the words are its console form).
     unsafe { std::ptr::read_unaligned(words.as_ptr().cast::<ResourceDesc>()) }
 }
