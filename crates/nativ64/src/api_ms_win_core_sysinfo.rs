@@ -408,7 +408,7 @@ mod tests {
                     GetLogicalProcessorInformationEx(ok, one.as_mut_ptr(), &mut l),
                     1
                 );
-                assert_eq!(&one[..4], &(ok as u32).to_le_bytes());
+                assert_eq!(&one[..4], &ok.to_le_bytes());
             }
             for bad in [8, 0xfffe] {
                 assert_eq!(
