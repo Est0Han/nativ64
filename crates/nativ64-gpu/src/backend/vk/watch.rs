@@ -14,10 +14,10 @@
 //!
 //! Write protection is per mapping: pages of the physical pool that the title maps at a second
 //! address (`xmem::alias_pages`, a second map) are written through that other address without
-//! the watch seeing it. Enumerating and watching every alias (and the ones made later) would
-//! need a registry per run and a re-registration at each remap; instead a range with a page
-//! that is aliased anywhere is never answered "unchanged" (`xmem::is_aliased`, a lookup per
-//! 64 KiB page in a table bounded by the pool): the caller hashes it, as it did before the watch.
+//! the watch of the first seeing it. A look at a range therefore also watches and scans the
+//! other views of its pool pages (`xmem::alias_views`, from the pool's table of the addresses
+//! viewing each slot); a view watched for the first time answers "written", since the writes
+//! made through it before are unknown.
 //!
 //! Where the kernel refuses (no `userfaultfd`, no `PAGEMAP_SCAN`, a run that was unmapped and
 //! mapped again) the answer is None: the caller treats it as written and keeps its old path.
@@ -176,6 +176,20 @@ fn with<T>(f: impl FnOnce(&mut Watch) -> T) -> Option<T> {
 }
 
 impl Watch {
+    /// The run holding `start..end` was unmapped or mapped again: registers what it is now.
+    fn rewatch(&mut self, start: usize, end: usize) {
+        let run = self
+            .runs
+            .range(..=start)
+            .next_back()
+            .map(|(s, e)| (*s, *e))
+            .unwrap_or((start, end));
+        self.forget(run.0, run.1);
+        if self.register(run.0, run.1).is_err() {
+            log_once(format!("cannot watch {:#x}..{:#x} again", run.0, run.1));
+        }
+    }
+
     fn register(&mut self, start: usize, end: usize) -> Result<(), String> {
         let mut reg = UffdioRegister {
             range: UffdioRange {
@@ -297,46 +311,65 @@ pub(super) fn is_watched(range: (usize, usize)) -> bool {
 
 /// Whether a page of `range` was written since this `cursor` last looked (a write by the
 /// process or by the kernel on its behalf), then moves the cursor. The first look of a cursor
-/// says written. None when it cannot tell (not watched, or the memory was mapped again, in
-/// which case it is watched again): take it as written.
+/// says written. Pool pages the range shares with other views (`xmem::alias_views`) are
+/// watched and scanned through those views too, since a write through one mapping does not
+/// show in the others; a view watched for the first time says written (what was written
+/// through it before is unknown). None when it cannot tell (not watched, or the memory was
+/// mapped again, in which case it is watched again): take it as written.
 pub(super) fn written(range: (usize, usize), cursor: &mut Cursor) -> Option<bool> {
     let t = profile::start();
+    let answer = look(range, cursor);
+    profile::stop(Phase::Watch, t);
+    answer
+}
+
+fn look(range: (usize, usize), cursor: &mut Cursor) -> Option<bool> {
     let (start, end) = (range.0 & !(PAGE - 1), range.1.next_multiple_of(PAGE));
-    let answer = with(|w| {
-        if !w.covered(start, end) || {
-            let _t = profile::exec_timer(profile::Exec::AliasNs);
-            crate::xmem::is_aliased(start, end)
-        } {
+    let others = {
+        let _t = profile::exec_timer(profile::Exec::AliasNs);
+        runs_of_pages(&crate::xmem::alias_views(start, end), 64 << 10)
+    };
+    let mut fresh = false;
+    for &(a, e) in &others {
+        if !is_watched((a, e)) {
+            fresh = true;
+            if !nativ64::api_ms_win_core_memory::committed_run(a).is_some_and(watch) {
+                return None;
+            }
+        }
+    }
+    with(|w| {
+        if !w.covered(start, end) {
             return None;
         }
         w.epoch += 1;
         let epoch = w.epoch;
-        match w.scan(start, end) {
-            Ok(found) => w.log.extend(found.into_iter().map(|(s, e)| (epoch, s, e))),
-            Err(()) => {
-                // the run was unmapped or mapped again: register what it is now
-                let run = w
-                    .runs
-                    .range(..=start)
-                    .next_back()
-                    .map(|(s, e)| (*s, *e))
-                    .unwrap_or((start, end));
-                w.forget(run.0, run.1);
-                if w.register(run.0, run.1).is_err() {
-                    log_once(format!("cannot watch {:#x}..{:#x} again", run.0, run.1));
+        for &(s, e) in std::iter::once(&(start, end)).chain(&others) {
+            match w.scan(s, e) {
+                Ok(found) => w
+                    .log
+                    .extend(found.into_iter().map(|(fs, fe)| (epoch, fs, fe))),
+                Err(()) => {
+                    w.rewatch(s, e);
+                    *cursor = Cursor(w.epoch);
+                    profile::count(Count::ScanNone, 1);
+                    return None;
                 }
-                *cursor = Cursor(w.epoch);
-                profile::count(Count::ScanNone, 1);
-                return None;
             }
         }
         let seen = cursor.0;
         *cursor = Cursor(epoch);
+        if fresh {
+            return None;
+        }
         let hit = seen < w.floor
             || seen == 0
-            || w.log
-                .iter()
-                .any(|&(at, s, e)| at > seen && s < end && start < e);
+            || w.log.iter().any(|&(at, s, e)| {
+                at > seen
+                    && std::iter::once(&(start, end))
+                        .chain(&others)
+                        .any(|&(rs, re)| s < re && rs < e)
+            });
         profile::count_max(Count::LogMax, w.log.len() as u64);
         if w.log.len() > LOG_MAX {
             profile::count(Count::LogDrops, 1);
@@ -345,9 +378,19 @@ pub(super) fn written(range: (usize, usize), cursor: &mut Cursor) -> Option<bool
         }
         Some(hit)
     })
-    .flatten();
-    profile::stop(Phase::Watch, t);
-    answer
+    .flatten()
+}
+
+/// Sorted page addresses (`page` bytes each) as runs of touching pages.
+fn runs_of_pages(pages: &[usize], page: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &a in pages {
+        match out.last_mut() {
+            Some(last) if last.1 == a => last.1 = a + page,
+            _ => out.push((a, a + page)),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -447,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_aliased_elsewhere_are_never_unchanged() {
+    fn writes_through_another_view_of_the_pages_are_seen() {
         use crate::xmem::*;
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         const PP: usize = 64 << 10;
@@ -474,14 +517,26 @@ mod tests {
             assert_eq!(written(run, &mut c), Some(true));
             assert_eq!(written(run, &mut c), Some(false));
             assert!(alias_pages(dst, &[pool]));
-            // a write through the alias is invisible to the watch of `pool`
+            // a view watched for the first time: what went through it is unknown
+            assert_eq!(written(run, &mut c), None);
+            assert_eq!(written(run, &mut c), Some(false));
+            // a write through the alias, then through the range itself
             (dst as *mut u8).write(5);
-            assert_ne!(written(run, &mut c), Some(false));
-            assert_ne!(written(run, &mut c), Some(false));
+            assert_eq!(written(run, &mut c), Some(true));
+            assert_eq!(written(run, &mut c), Some(false));
+            (pool as *mut u8).add(8).write(6);
+            assert_eq!(written(run, &mut c), Some(true));
+            // another looker of the same range sees the alias write too
+            let mut c2 = Cursor::default();
+            assert_eq!(written(run, &mut c2), Some(true));
+            (dst as *mut u8).add(16).write(7);
+            assert_eq!(written(run, &mut c2), Some(true));
+            assert_eq!(written(run, &mut c), Some(true));
             assert!(unmap_pages(dst, 1));
             let _ = written(run, &mut c);
             assert_eq!(written(run, &mut c), Some(false));
             let _ = with(|w| w.forget(pool, pool + PP));
+            let _ = with(|w| w.forget(dst, dst + PP));
             XMemFreePhysicalPages(1, pages.as_ptr());
         }
     }

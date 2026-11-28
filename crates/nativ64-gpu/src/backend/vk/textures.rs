@@ -1619,11 +1619,12 @@ mod tests {
         assert_eq!(uploads_of(&b, tex), 1);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 0, 0]));
         assert!(all_holes(addr as usize, size), "the upload read no page");
-        // still holes: neither hashed nor uploaded
-        let (hashed, skips) = (b.stats.hashed, b.stats.hole_skips);
+        // still holes: neither hashed nor uploaded (the write watch may answer first)
+        let skips = |b: &VkBackend| b.stats.hole_skips + b.stats.watch_skips;
+        let (hashed, before) = (b.stats.hashed, skips(&b));
         b.execute(std::slice::from_ref(&list));
         assert_eq!(uploads_of(&b, tex), 1);
-        assert_eq!((b.stats.hashed, b.stats.hole_skips), (hashed, skips + 1));
+        assert_eq!((b.stats.hashed, skips(&b)), (hashed, before + 1));
         // written through the other view: hashed and uploaded again
         // SAFETY: committed, writable pool memory of the texture.
         unsafe { std::ptr::write_bytes(alias as *mut u8, 0xee, size) };
