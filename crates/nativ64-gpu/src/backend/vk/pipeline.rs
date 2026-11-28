@@ -100,7 +100,9 @@ impl<'g> Pipelines<'g> {
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = std::time::Instant::now();
+            trace::begin(pd, rect, formats);
             let built = build(gpu, bindless, samplers, pd, rect, formats);
+            trace::end(pd, t0.elapsed());
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
             match built {
@@ -134,6 +136,70 @@ impl Drop for Pipelines<'_> {
                 // SAFETY: built by us; the queue is idle when the backend drops.
                 unsafe { self.gpu.device.destroy_pipeline(b.pipeline, None) };
             }
+        }
+    }
+}
+
+/// What a pipeline creation is doing, for one that never returns: `NATIV64_PIPELINE_TRACE=<dir>`
+/// keeps `<dir>/pending.txt` naming the pipeline being built (serial, stage blob hashes as
+/// `NATIV64_DUMP_SHADERS` names them, phase) and writes each module handed to the driver as
+/// `<dir>/<serial>-<stage>.spv`. A creation over a second is logged whatever the switch.
+mod trace {
+    use super::PipelineData;
+    use crate::shader::fnv1a64;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn dir() -> Option<PathBuf> {
+        std::env::var_os("NATIV64_PIPELINE_TRACE").map(PathBuf::from)
+    }
+
+    fn note(line: &str, append: bool) {
+        let Some(dir) = dir() else { return };
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pending.txt");
+        let _ = if append {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| f.write_all(line.as_bytes()))
+        } else {
+            std::fs::write(&file, line)
+        };
+    }
+
+    pub fn begin(pd: &PipelineData, rect: bool, formats: &[u32]) {
+        if dir().is_none() {
+            return;
+        }
+        let mut line = format!("pipeline {} rect {rect} formats {formats:?}", pd.serial);
+        for s in &pd.stages {
+            let _ = write!(line, " {} {:016x}", s.name, fnv1a64(&s.bytes));
+        }
+        line.push_str("\nphase translate\n");
+        note(&line, false);
+    }
+
+    /// Writes the modules about to be handed to the driver.
+    pub fn driver(pd: &PipelineData, modules: &[(&str, &[u32])]) {
+        let Some(dir) = dir() else { return };
+        for (what, words) in modules {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = std::fs::write(dir.join(format!("{}-{what}.spv", pd.serial)), bytes);
+        }
+        note("phase driver\n", true);
+    }
+
+    pub fn end(pd: &PipelineData, took: Duration) {
+        note(&format!("phase done in {} ms\n", took.as_millis()), true);
+        if took >= Duration::from_secs(1) {
+            eprintln!(
+                "nativ64-gpu: slow pipeline {}: {} ms",
+                pd.serial,
+                took.as_millis()
+            );
         }
     }
 }
@@ -547,6 +613,16 @@ fn build(
     if let Some(w) = &gs {
         validate(w, "rectangle");
     }
+    {
+        let mut modules: Vec<(&str, &[u32])> = vec![("vertex", &tv.words)];
+        if let Some(t) = &tp {
+            modules.push(("pixel", &t.words));
+        }
+        if let Some(w) = &gs {
+            modules.push(("rectangle", w));
+        }
+        trace::driver(pd, &modules);
+    }
     // SAFETY: every object made here is destroyed before returning (modules) or owned by the
     // returned `Built`.
     unsafe {
@@ -756,6 +832,7 @@ fn build_compute(
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
     let layouts = bindless.layouts(&static_samplers, samplers)?;
     validate(&words, "compute");
+    trace::driver(pd, &[("compute", &words)]);
     let d = &gpu.device;
     // SAFETY: the module is destroyed before returning; the pipeline is owned by the `Built`.
     unsafe {
