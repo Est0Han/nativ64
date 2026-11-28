@@ -77,6 +77,53 @@ fn say_host_location(rip: u64) {
     }
 }
 
+/// For a fatal fault in our binary: candidate return addresses into it found in the first two
+/// pages of the stack, as `<- file+0xOFF` (data pointers into the binary show up too; addr2line
+/// tells them apart). The faulting rip alone often lands in a shared helper (a copy, a hash).
+fn say_host_frames(rip: u64, rsp: u64) {
+    let base_of = |v: u64| {
+        // SAFETY: as in `say_host_location`.
+        let mut di: libc::Dl_info = unsafe { std::mem::zeroed() };
+        (unsafe { libc::dladdr(v as *const libc::c_void, &mut di) } != 0)
+            .then_some(di.dli_fbase as u64)
+    };
+    let Some(ours) = base_of(say_host_frames as fn(u64, u64) as usize as u64) else {
+        return;
+    };
+    if base_of(rip) != Some(ours) {
+        return;
+    }
+    let mut addr = rsp & !7;
+    let mut found = 0;
+    let mut buf = [0u64; 512];
+    'pages: for _ in 0..2 {
+        let len = 4096 - (addr & 0xfff) as usize;
+        let local = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: len,
+        };
+        let remote = libc::iovec {
+            iov_base: addr as *mut libc::c_void,
+            iov_len: len,
+        };
+        // SAFETY: reads our own memory into `buf`; an unmapped page fails instead of faulting.
+        let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        if n != len as isize {
+            break;
+        }
+        for &v in &buf[..len / 8] {
+            if v > ours && base_of(v) == Some(ours) {
+                say(format_args!(" <- {:#x}", v - ours));
+                found += 1;
+                if found == 16 {
+                    break 'pages;
+                }
+            }
+        }
+        addr += len as u64;
+    }
+}
+
 /// The report of an exception nobody handled (`nativ64::seh`'s fatal hook): same shape as a
 /// fault in host code, then ends the process.
 fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
@@ -225,6 +272,8 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
     ));
     say_location(rip);
     say_host_location(rip);
+    let rsp = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64 };
+    say_host_frames(rip, rsp);
     say(format_args!("\n"));
     unsafe { libc::_exit(139) }
 }
