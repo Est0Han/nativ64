@@ -88,6 +88,43 @@ fn coalesce(mut needs: Vec<Need>, cap: usize) -> Vec<(usize, usize)> {
     out.into_iter().map(|n| (n.start, n.end)).collect()
 }
 
+/// The part of the window `lo..hi` an import of the access `at..end` pins: the access, grown
+/// on each side while the pages are resident (`mincore`), aligned outwards to `align` within
+/// the window. Pinning a page the title never touched makes the kernel give it real memory
+/// (anonymous memory reads the shared zero page until then), so the pages past the ones the
+/// title wrote stay out until an access reaches them. The whole window when the kernel cannot
+/// tell.
+fn resident_extent(window: (usize, usize), access: (usize, usize), align: usize) -> (usize, usize) {
+    const PAGE: usize = 4096;
+    let (lo, hi) = window;
+    let base = lo & !(PAGE - 1);
+    let mut v = vec![0u8; (hi - base).div_ceil(PAGE)];
+    // SAFETY: `v` holds one byte per page of the page-aligned range.
+    if unsafe { libc::mincore(base as *mut libc::c_void, hi - base, v.as_mut_ptr()) } != 0 {
+        return window;
+    }
+    let resident: Vec<bool> = v.iter().map(|b| b & 1 != 0).collect();
+    let (first, last) = grow_resident(
+        &resident,
+        (access.0 - base) / PAGE,
+        (access.1 - 1 - base) / PAGE,
+    );
+    let start = (base + first * PAGE) / align * align;
+    let end = (base + (last + 1) * PAGE).next_multiple_of(align);
+    (start.max(lo), end.min(hi))
+}
+
+/// `first..=last` (page indices) grown on each side over the pages `resident` says are.
+fn grow_resident(resident: &[bool], mut first: usize, mut last: usize) -> (usize, usize) {
+    while first > 0 && resident[first - 1] {
+        first -= 1;
+    }
+    while last + 1 < resident.len() && resident[last + 1] {
+        last += 1;
+    }
+    (first, last)
+}
+
 struct Import<'g> {
     end: usize,
     buffer: HostBuffer<'g>,
@@ -305,8 +342,16 @@ impl<'g> GpuMemory<'g> {
         }
         .next_multiple_of(align);
         let run = (start, run_end);
-        let start = start + (at - start) / window * window;
-        let end = run_end.min((start + window).max(end.next_multiple_of(align)));
+        let lo = start + (at - start) / window * window;
+        let hi = run_end.min((lo + window).max(end.next_multiple_of(align)));
+        if crate::xmem::is_pool_backed(at) {
+            return Some(Need {
+                start: lo,
+                end: hi,
+                run,
+            });
+        }
+        let (start, end) = resident_extent((lo, hi), (at, end), align);
         Some(Need { start, end, run })
     }
 
@@ -399,6 +444,7 @@ mod tests {
         let Some(g) = gpu_or_skip() else { return };
         let mut m = GpuMemory::new(&g);
         let a = table::alloc(0, 0x40000, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x40000);
         let first = m.translate(a as u64 + 0x100, 16).unwrap();
         assert_eq!(m.imports(), 1);
         // the same run again, further in: the same buffer
@@ -429,12 +475,14 @@ mod tests {
         let mut m = GpuMemory::new(&g);
         let a = table::alloc(0, 0x100000, RESERVE, RW, None).unwrap();
         table::alloc(a, 0x40000, COMMIT, RW, None).unwrap();
+        touch(a, 0x40000);
         let first = m.translate(a as u64 + 0x100, 16).unwrap();
         // not committed yet
         assert!(m.translate(a as u64 + 0x50000, 4).is_none());
         assert_eq!(m.imports(), 1);
         // more pages are committed next to the run (no change is recorded)
         table::alloc(a + 0x40000, 0x40000, COMMIT, RW, None).unwrap();
+        touch(a + 0x40000, 0x40000);
         m.sync();
         assert_eq!(m.imports(), 1);
         let grown = m.translate(a as u64 + 0x50000, 4).unwrap();
@@ -459,6 +507,7 @@ mod tests {
         let mut m = GpuMemory::new(&g);
         let run = 4 * WINDOW;
         let a = table::alloc(0, run, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, run);
         let first = m.translate(a as u64 + 0x100, 16).unwrap();
         assert_eq!(m.imports(), 1);
         // an address in another window imports that window only
@@ -479,6 +528,7 @@ mod tests {
         let Some(g) = gpu_or_skip() else { return };
         let mut m = GpuMemory::new(&g);
         let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
         for w in 0..4 {
             m.translate((a + w * WINDOW + 8) as u64, 4).unwrap();
         }
@@ -499,6 +549,56 @@ mod tests {
         assert_eq!(m.imports(), 1);
         table::release(a).unwrap();
         m.sync();
+    }
+
+    /// Writes every page of `a..a + len` (committed title memory): the title used it.
+    fn touch(a: usize, len: usize) {
+        // SAFETY: committed, writable memory of the table.
+        unsafe { std::ptr::write_bytes(a as *mut u8, 1, len) };
+    }
+
+    #[test]
+    fn an_import_leaves_out_the_pages_the_title_never_touched() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x10000);
+        m.translate(a as u64 + 0x100, 16).unwrap();
+        // (transparent huge pages make the touched part up to 2 MiB: what lies 2 MiB or more
+        // away from both ends of the window is never populated by the title)
+        let (mid, mid_len) = (a + (2 << 20), 3 << 20);
+        let untouched = || super::super::replay::absent_bytes(mid, mid_len);
+        assert!(m.imported_bytes() < WINDOW);
+        assert_eq!(
+            untouched(),
+            mid_len as u64,
+            "the import populated untouched pages"
+        );
+        // the title writes further: an access there translates from one import that holds
+        // the earlier pages too
+        touch(a + 0x10000, 0x10000);
+        let further = m.translate(a as u64 + 0x18000, 4).unwrap();
+        let again = m.translate(a as u64 + 0x100, 16).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(again.buffer, further.buffer);
+        assert_eq!(further.address - again.address, 0x18000 - 0x100);
+        // an access to a page never written pins the pages around it only
+        m.translate((a + WINDOW - 0x1000) as u64, 4).unwrap();
+        assert_eq!(m.imports(), 2);
+        assert_eq!(untouched(), mid_len as u64);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn the_resident_pages_around_an_access_are_its_extent() {
+        let r = [false, true, true, false, true, true, true, false];
+        assert_eq!(grow_resident(&r, 5, 5), (4, 6));
+        assert_eq!(grow_resident(&r, 3, 3), (1, 6));
+        assert_eq!(grow_resident(&r, 0, 0), (0, 2));
+        assert_eq!(grow_resident(&r, 7, 7), (4, 7));
+        assert_eq!(grow_resident(&[false], 0, 0), (0, 0));
     }
 
     #[test]

@@ -147,9 +147,17 @@ fn host_memory_note() -> String {
     unsafe { libc::malloc_trim(0) };
     let after = status_mib("RssAnon:");
     let (held, file) = crate::xmem::pool_usage();
+    // malloc's share of the anon (ours, the driver's and the title's CRT heap all use it): in
+    // use (of which mmapped chunks), and held free in the arenas
+    // SAFETY: plain glibc call.
+    let m = unsafe { libc::mallinfo2() };
     format!(
-        "host: anon {after} MiB (trim freed {} MiB), shmem {} MiB, xmem pages {} MiB, xmem file {} MiB",
+        "host: anon {after} MiB (trim freed {} MiB; malloc in use {} MiB, of it mmapped {} MiB, \
+         free {} MiB), shmem {} MiB, xmem pages {} MiB, xmem file {} MiB",
         before.saturating_sub(after),
+        m.uordblks.saturating_add(m.hblkhd) >> 20,
+        m.hblkhd >> 20,
+        m.fordblks >> 20,
         status_mib("RssShmem:"),
         held >> 20,
         file >> 20
