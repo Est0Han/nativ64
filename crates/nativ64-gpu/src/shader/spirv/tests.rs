@@ -3823,8 +3823,9 @@ pub(crate) mod stage {
         assert!(mode(5298, &[])); // OutputTrianglesEXT
         assert_eq!(count_op(w, OP_SET_MESH_OUTPUTS), 1);
         assert_eq!(count_op(w, OP_FUNCTION_CALL), 1);
-        // the program's barrier and the one before the counts are read
-        assert_eq!(count_op(w, OP_CONTROL_BARRIER), 2);
+        // the program's barrier only orders its exports: the one left is before the counts
+        // are read
+        assert_eq!(count_op(w, OP_CONTROL_BARRIER), 1);
         assert_eq!(count(w, BUILT_IN, &[0]), 1); // Position
         assert_eq!(count(w, BUILT_IN, &[PRIMITIVE_PER_TRIANGLE]), 1);
         assert_eq!(count(w, BUILT_IN, &[24]), 1); // NumWorkgroups
@@ -3849,6 +3850,24 @@ pub(crate) mod stage {
         validate(&f.words);
         assert_eq!(count(&m.words, LOCATION, &[0]), 1);
         assert_eq!(count(&m.words, LOCATION, &[1]), 1);
+    }
+
+    #[test]
+    fn mesh_barriers_stay_only_where_memory_is_shared() {
+        let mut lines = mesh_lines(&[]);
+        let at = lines.iter().position(|l| *l == "s_barrier").unwrap();
+        // the barrier under thread 0's branch, as the dummy allocation path has it
+        lines.remove(at);
+        let send = lines
+            .iter()
+            .position(|l| l.starts_with("s_sendmsg"))
+            .unwrap();
+        lines[send - 1] = "s_cbranch_execz 2";
+        lines.insert(send + 1, "s_barrier");
+        translate_full(&mesh_blob(&lines, false, |_, _| {}), None);
+        lines.push("buffer_store_dword v0, off, s[8:11], 0");
+        let (_, op) = refused_cs(&mesh_blob(&lines, false, |_, _| {}));
+        assert!(op.contains("per-lane branch"), "{op}");
     }
 
     #[test]

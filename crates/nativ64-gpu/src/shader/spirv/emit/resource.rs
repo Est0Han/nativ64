@@ -1626,11 +1626,25 @@ impl<'a> Tr<'a> {
         Ok(Some(out))
     }
 
+    /// Whether the program has workgroup memory accesses or memory writes, which a barrier
+    /// may order between threads.
+    fn shares_memory(&self) -> bool {
+        self.f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let n = i.instr.name();
+            i.instr.enc == Enc::Ds || ["_store", "_atomic"].iter().any(|p| n.contains(p))
+        })
+    }
+
     /// `s_barrier`: every invocation of the group meets here, so the group's memory is
     /// consistent. Refused outside a compute or mesh program and under a per-lane branch.
     pub(super) fn barrier(&mut self) -> R<()> {
         if !matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) {
             return refuse("s_barrier outside a compute or mesh program");
+        }
+        // A mesh program that shares no memory between its threads has barriers only to
+        // order its allocation and exports, which the entry point does itself.
+        if matches!(self.io(), StageIo::Mesh(_)) && !self.shares_memory() {
+            return Ok(());
         }
         if self.lane_ifs > 0 {
             return refuse("s_barrier under a per-lane branch");

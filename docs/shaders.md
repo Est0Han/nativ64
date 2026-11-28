@@ -1097,8 +1097,12 @@ it says otherwise.
      exported) if `i < vertices` and triangle `i` if `i < primitives`: indices are the
      9-bit fields at bits 0, 10, 20 of the `exp prim` dword, bit 31 (null primitive) gives
      the degenerate triangle (0, 0, 0).
-   * **Resources** as in 9a; also `image_load` (the used rows give the kind), LDS and
-     `s_barrier`; `image_sample` with implicit derivatives is refused.
+   * **Resources** as in 9a; also `image_load` (the used rows give the kind) and LDS;
+     `image_sample` with implicit derivatives is refused.
+   * **Barriers.** A program with no `ds_*`, store or atomic shares nothing between its
+     threads: its `s_barrier`s (one sits under thread 0's branch, on the empty-group path)
+     only order the allocation and the exports, and are dropped. With shared memory they are
+     kept, and refused under a per-lane branch.
    * **Linking.** `translate_pair` accepts mesh + PS: locations by semantic as for VS + PS.
    * Refused by name: topologies other than triangles, per-primitive outputs (none seen;
      they would need `PerPrimitiveEXT` on both stages), more vertices or primitives than
