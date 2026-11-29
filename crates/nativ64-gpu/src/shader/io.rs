@@ -353,6 +353,41 @@ fn ps_semantics(inputs: &[PsInput], sig: Option<&Signature>) -> Vec<(u8, Option<
         .collect()
 }
 
+/// The signature row whose halves ride in the upper half of each packed fp16 export, by the
+/// export's own row. Export records do not name it (their second row repeats the first):
+/// the compiler gives each packed export, in row order, the next generic signature row that
+/// no export record names. This held for every real VS/mesh and PS pair of the corpus.
+fn packed_uppers(outputs: &[VsOutput], sig: Option<&Signature>) -> BTreeMap<u8, u8> {
+    let Some(sig) = sig else {
+        return BTreeMap::new();
+    };
+    let named: BTreeSet<u8> = outputs
+        .iter()
+        .filter(|o| o.usage == 6)
+        .map(|o| o.row)
+        .collect();
+    let mut free: BTreeSet<u8> = sig
+        .elements
+        .iter()
+        .filter(|e| e.system_value == 0)
+        .filter_map(|e| u8::try_from(e.register).ok())
+        .filter(|r| !named.contains(r))
+        .collect();
+    let packed: BTreeSet<u8> = outputs
+        .iter()
+        .filter(|o| o.usage == 6 && o.flags & 2 != 0)
+        .map(|o| o.row)
+        .collect();
+    let mut uppers = BTreeMap::new();
+    for row in packed {
+        if let Some(&upper) = free.range(row + 1..).next() {
+            free.remove(&upper);
+            uppers.insert(row, upper);
+        }
+    }
+    uppers
+}
+
 /// Links a vertex or mesh program and a PS by semantic name and index: the location of a matched pair is the PS
 /// input's attribute number, which both sides use. A VS output nothing reads gets none; a PS
 /// input no VS output feeds reads its default.
@@ -366,6 +401,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         return Link::default();
     };
     let outs = vs_params(outputs, vs.output_signature.as_ref());
+    let uppers = packed_uppers(outputs, vs.output_signature.as_ref());
     let mut l = Link::default();
     for (attr, sem) in ps_semantics(&p.inputs, ps.input_signature.as_ref()) {
         let hit = sem.as_ref().and_then(|s| {
@@ -428,9 +464,14 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
             );
             continue;
         }
-        if i.flags & 0x10 != 0 {
+        // A packed input whose second row repeats the first reads no upper semantic: it links
+        // like an unpaired one, and a high-half read of it stays refused.
+        let paired = i.flags & 0x10 != 0 && i.row2 != i.row;
+        if paired {
             let upper_in = half_element(ps.input_signature.as_ref(), i.row2);
-            let upper_out = half_element(vs.output_signature.as_ref(), o.row2);
+            let upper_out = uppers
+                .get(&o.row)
+                .and_then(|&r| half_element(vs.output_signature.as_ref(), r));
             if !agrees(upper_in, upper_out) || upper_in.map(semantic) == lower_in.map(semantic) {
                 refuse(
                     &mut l,
@@ -442,7 +483,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         let half = if i.flags & 1 != 0 {
             HalfInput::Flat
         } else {
-            let high = (i.flags & 0x10 != 0).then(|| {
+            let high = paired.then(|| {
                 let loc = next;
                 next += 1;
                 loc
@@ -548,7 +589,8 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
                     flat: i.flags & 1 != 0,
                     linear: i.flags & 2 != 0,
                     fp16: i.flags & 8 != 0,
-                    pack2: i.flags & 0x10 != 0,
+                    // A second row repeating the first names no upper semantic (see `link`).
+                    pack2: i.flags & 0x10 != 0 && i.row2 != i.row,
                     half: location.and_then(|loc| link?.halves.get(&loc).copied()),
                 },
             )

@@ -879,9 +879,11 @@ fn synthetic_exporter(ps: &shader::ParsedShader) -> Result<shader::ParsedShader,
             usage: 6,
             row: i.row,
             param: n as u8,
-            row2: i.row2,
+            // As compiled exports: the record repeats its row, and a packed export (flags 3)
+            // carries the next signature row no record names, which is the PS's second row.
+            row2: i.row,
             slot: i.param_slot,
-            flags: 0,
+            flags: if i.flags & 0x10 != 0 { 3 } else { 0 },
         })
         .collect();
     let mut payload = vec![0; gfx10::ENTRY];

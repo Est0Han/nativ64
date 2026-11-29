@@ -3240,7 +3240,9 @@ pub(crate) mod stage {
             sigs(),
             |p, e| {
                 p[e + 0x24..e + 0x29].copy_from_slice(&[1, 1, 3, 4, 1]);
-                p[e + 0xc8..e + 0xce].copy_from_slice(&[6, 1, 0, 2, 0, 0]);
+                // Packed fp16 export of row 1: the record repeats its row, the upper half is
+                // the next unnamed signature row (2, COLOR0).
+                p[e + 0xc8..e + 0xce].copy_from_slice(&[6, 1, 0, 1, 0, 3]);
                 put32(p, e + 0x188, 1);
             },
         );
@@ -3437,6 +3439,69 @@ pub(crate) mod stage {
             io::translate_pair(&wrong, &ps, &[], 64),
             Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
         ));
+    }
+
+    #[test]
+    fn packed_exports_take_the_next_unnamed_row_as_their_upper_half() {
+        // The VS also exports row 2 alone, so its packed row 1 carries row 3 (NORMAL0).
+        let (mut vs, mut ps) = half_pair(false, true, true, true);
+        let StageData::Vertex(data) = &mut vs.native.vs.as_mut().unwrap().data else {
+            unreachable!();
+        };
+        data.outputs.push(crate::shader::native::VsOutput {
+            usage: 6,
+            row: 2,
+            param: 1,
+            row2: 2,
+            slot: 0,
+            flags: 0,
+        });
+        let link = io::link(&vs, &ps);
+        assert_eq!(
+            link.refusal.as_deref(),
+            Some("a packed pixel input with mismatched upper-half semantics")
+        );
+        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+            unreachable!();
+        };
+        data.inputs[0].row2 = 3;
+        let link = io::link(&vs, &ps);
+        assert_eq!(link.refusal, None);
+        assert!(matches!(
+            link.halves[&0],
+            io::HalfInput::Interpolated { high: Some(_) }
+        ));
+        let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+        validate(&v.words);
+        validate(&p.words);
+    }
+
+    #[test]
+    fn a_packed_input_repeating_its_row_links_without_an_upper_half() {
+        for (flat, high) in [(false, false), (true, false), (false, true)] {
+            let (vs, mut ps) = half_pair(flat, true, high, false);
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs[0].row2 = data.inputs[0].row;
+            let link = io::link(&vs, &ps);
+            assert_eq!(link.refusal, None);
+            let pair = io::translate_pair(&vs, &ps, &[], 64);
+            if high {
+                // A high-half read has no upper semantic to read.
+                assert!(matches!(
+                    pair,
+                    Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
+                ));
+                continue;
+            }
+            let (v, p) = pair.unwrap();
+            validate(&v.words);
+            validate(&p.words);
+            if !flat {
+                assert_eq!(link.halves[&0], io::HalfInput::Interpolated { high: None });
+            }
+        }
     }
 
     #[test]
@@ -4751,7 +4816,9 @@ pub(crate) mod stage {
         for flat in [false, true] {
             let (_, ps) = half_pair(flat, true, true, true);
             let mesh = mesh_blob(&mesh_lines(&[]), false, |p, e| {
-                p[e + 0xcb] = 2;
+                // Row 1 packed (flags 3) with the unnamed row 2; the second export moves to row 3.
+                p[e + 0xcd] = 3;
+                p[e + 0xcf] = 3;
             });
             let (m, p) = io::translate_pair(&mesh, &ps, &[], 64).unwrap();
             validate(&m.words);

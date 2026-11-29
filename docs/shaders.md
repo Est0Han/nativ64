@@ -613,7 +613,12 @@ this translation does not request denormal preservation.
 
 The link requires a unique float signature row (FLOAT32=3 or FLOAT16=6) for the lower
 semantic, producer coverage of its declared components, and matching second-row semantics
-for a packed pair. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
+for a packed pair. A packed export record (flags 3) repeats its own row as its second row:
+the upper half it carries is the next generic signature row, after its own, that no export
+record names, assigned to packed exports in row order. Every real VS/mesh and PS pair of
+the corpus (11065 packed inputs) follows this rule. A packed PS input whose second row
+repeats the first names no upper semantic: it links as unpaired, and a high-half read of it
+is refused. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
 precision 0. The native PS input byte called `mask` is not an xyzw component mask for fp16:
 inputs with byte 0x3 read all four physical parameter channels. Signature masks describe
 logical semantic rows, not a restriction on native interpolation operands. Missing exports are refused only when read, so unused
