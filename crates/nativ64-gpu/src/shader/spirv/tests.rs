@@ -3794,6 +3794,38 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_pixel_image_load_without_an_origin_is_refused_when_images_are_written() {
+        let pre = [
+            "v_mov_b32 v0, 0",
+            "s_mov_b32 s9, 0",
+            "s_lshl_b32 s10, s8, 5",
+            "s_add_u32 s8, s8, s10",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+        ];
+        let load = "image_load v[8:11], v[0:1], s[0:7] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        // no write in the program: the load is an SRV fetch
+        let t = translate_full(
+            &ps_tables(&ps_after(&[], &[&pre[..], &[load]].concat())),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        // a write somewhere: the slot may be the UAV
+        let mut with_store = pre.to_vec();
+        with_store.extend([
+            "s_add_u32 s2, s8, s10",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+        ]);
+        let store =
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm";
+        let (_, op) = refused(&ps_tables(&ps_after(
+            &[],
+            &[&with_store[..], &[load, store]].concat(),
+        )));
+        assert!(op.contains("without an origin"), "{op}");
+    }
+
+    #[test]
     fn image_sample_with_a_loaded_texture_and_a_constant_sampler() {
         let t = translate_full(
             &ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[SAMPLE_2D])),

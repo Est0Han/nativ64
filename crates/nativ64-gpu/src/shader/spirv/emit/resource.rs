@@ -52,6 +52,10 @@ pub(in crate::shader::spirv) struct Analysis {
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
     memory_addresses: bool,
+    /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
+    /// carries no used-resource rows, an image load through a descriptor without an origin
+    /// might then read a UAV.
+    image_writes: bool,
 }
 
 /// Whether `s` is computed from user data and constants only (scalar arithmetic, copies and
@@ -283,6 +287,12 @@ pub(in crate::shader::spirv) fn analyze(
         numeric: HashSet::new(),
         numeric_loads: HashSet::new(),
         memory_addresses: false,
+        image_writes: f.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|i| {
+                let n = i.instr.name();
+                n.starts_with("image_store") || n.starts_with("image_atomic")
+            })
+        }),
     };
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
@@ -1552,7 +1562,18 @@ impl<'a> Tr<'a> {
             }),
             // a slot the program indexes at run time: a read is an SRV's when no row of the
             // program is a UAV (the rows do not say which slot is which)
-            None => (!store && !self.io().has_uav_rows()).then_some(0),
+            None => {
+                let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
+                // a graphics stage has no rows to say the slot is an SRV: with an image write in
+                // the program it may be the UAV that is written, which a fetch would misread
+                if !store && graphics && self.res().analysis.image_writes {
+                    return refuse(
+                        "an image load through a descriptor without an origin in a vertex or \
+                         pixel program that writes images",
+                    );
+                }
+                (!store && !self.io().has_uav_rows()).then_some(0)
+            }
         };
         let Some(kind) = kind else {
             return refuse("an image whose table slot no used-resource row names");
@@ -1622,7 +1643,11 @@ impl<'a> Tr<'a> {
             self.g.op(Op::ImageRead, v4, &[image, coord])
         };
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
-        let ndst = if m.d16 { chans.len().div_ceil(2) } else { chans.len() };
+        let ndst = if m.d16 {
+            chans.len().div_ceil(2)
+        } else {
+            chans.len()
+        };
         if ndst != c.inst.dsts.len() {
             return bad("an image load whose results do not match its dmask");
         }

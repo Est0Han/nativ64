@@ -575,3 +575,6 @@ ff038fbeac8f0301	s_mov_b32 s15, 0x1038fac
 080f88f002046000	image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
 280f88f001046000	image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
 000f88f002046000	image_sample_d v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+8002007e	v_mov_b32 v0, 0
+08850a8f	s_lshl_b32 s10, s8, 5
+080a0280	s_add_u32 s2, s8, s10
