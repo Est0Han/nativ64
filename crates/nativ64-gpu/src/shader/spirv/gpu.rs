@@ -41,7 +41,10 @@ impl Gpu {
     /// The first device whose name contains `want`.
     pub fn named(want: &str) -> Result<Self, String> {
         let e = |x: vk::Result| format!("{x:?}");
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| e.to_string())?;
+        // The backend's loader lock and never-unloaded entry: creating or destroying an
+        // instance beside another thread's `vk::Gpu` made a loader call a null entry point.
+        let _loader = crate::backend::vk::loader_lock();
+        let entry = crate::backend::vk::entry().map_err(|e| e.to_string())?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = unsafe {
             entry.create_instance(
@@ -694,6 +697,7 @@ impl Run<'_> {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        let _loader = crate::backend::vk::loader_lock();
         unsafe {
             self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);

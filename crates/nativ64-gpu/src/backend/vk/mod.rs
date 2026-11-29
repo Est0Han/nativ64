@@ -35,6 +35,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub use compute::DispatchSkips;
 pub use device::Gpu;
+#[cfg(test)]
+pub(crate) use device::{entry, loader_lock};
 pub use draw::DrawSkips;
 pub use memory::{AlignedBuf, HostBuffer};
 pub use present::Window;

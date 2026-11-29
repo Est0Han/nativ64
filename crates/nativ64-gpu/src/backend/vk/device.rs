@@ -555,14 +555,14 @@ impl Drop for Gpu {
 /// Held while an instance and its device are created or destroyed. The Vulkan loader loads
 /// and unloads the drivers and implicit layers there, and doing so on two threads at once
 /// (parallel tests opening and dropping `Gpu`s) made one call a null entry point.
-fn loader_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn loader_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The process's libvulkan.so.1, loaded once and never unloaded: a `Gpu` dropped on one
 /// thread no longer unloads the loader under another thread that is opening one.
-fn entry() -> Result<Entry> {
+pub(crate) fn entry() -> Result<Entry> {
     static ENTRY: std::sync::OnceLock<std::result::Result<Entry, String>> =
         std::sync::OnceLock::new();
     // SAFETY: loads libvulkan.so.1; the static keeps it loaded for the whole process.
