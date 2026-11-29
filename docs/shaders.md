@@ -1084,7 +1084,10 @@ it says otherwise.
    * Sources, decided by tracing the descriptor operand's first dword through SSA: **Loaded**
      = SMEM load whose base low dword is a table user SGPR `n` (high dword folded to 0):
      slot address = `table_base[n] + offset (+ one dynamic value)`; registry index = u32 at
-     slot + 4. **Built** = anything else (words computed by the program from user data or
+     slot + 4 when the u32 at the slot is `"nVEW"`, else `NULL_VIEW` (index 0, which the
+     registry never hands out: an empty record, the hole image, the default sampler). A slot
+     the title never filled, or filled itself, holds any number there, and an index past the
+     view table and the descriptor arrays faults the GPU (NVIDIA Xid 13). **Built** = anything else (words computed by the program from user data or
      constants, e.g. a root SRV address ORed into a V#): decoded at run time as an RDNA2 V#
      (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29, num_records = w2). S# that
      fold to constants (static samplers written by the code: `s_movk_i32 s0, 0x400`...) are

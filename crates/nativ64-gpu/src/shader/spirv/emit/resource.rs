@@ -995,9 +995,18 @@ impl<'a> Tr<'a> {
             let slot = self.table_base(index);
             let slot = self.add64(slot, delta);
             let slot = self.add64(slot, off);
-            // our slots hold `"nVEW"` and the registry index
+            // our slots hold `"nVEW"` and the registry index; any other slot (never written,
+            // a null descriptor, bytes the title wrote itself) names the null view, index 0:
+            // its index would be any number, and the view table and descriptor arrays are only
+            // as long as the registry
+            let tag = self.bda_u32(slot);
             let at = self.add_k64(slot, 4);
-            let index = self.bda_u32(at);
+            let raw = self.bda_u32(at);
+            let tb = self.g.t_bool();
+            let ours = self.g.k(crate::d3d12::descriptor::VIEW_TAG);
+            let tagged = self.g.op(Op::IEqual, tb, &[tag, ours]);
+            let null = self.g.k(crate::d3d12::descriptor::NULL_VIEW);
+            let index = self.g.select(tagged, raw, null);
             out.push(Opd::V(index));
             if self.res().analysis.numeric_loads.contains(&(b, k)) {
                 out.extend(self.texture_words(index).map(Opd::V));

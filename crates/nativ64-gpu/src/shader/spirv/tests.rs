@@ -4884,6 +4884,46 @@ pub(crate) mod stage {
         // the second slice is untouched
         assert!(back[1][64..].iter().all(|&v| v == -1.0));
     }
+
+    #[test]
+    fn a_slot_without_our_tag_names_the_null_view() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&cs_image_copy(&[]), None);
+        // the SRV slot holds no tag and a second word far past every array: index 0 is read
+        let magic = u32::from_le_bytes(*b"nVEW");
+        let mut table = vec![0u32; 16];
+        table[1] = 0x7fff_fff0;
+        table[8] = magic;
+        table[9] = 3;
+        let null: Vec<f32> = (0..16).map(|k| k as f32 / 32.0).collect();
+        let images = [
+            StageImage {
+                index: crate::d3d12::descriptor::NULL_VIEW,
+                storage: false,
+                three_d: false,
+                extent: [2, 2, 1],
+                texels: null.clone(),
+            },
+            StageImage {
+                index: 3,
+                storage: true,
+                three_d: true,
+                extent: [4, 4, 2],
+                texels: vec![-1.0; 4 * 4 * 4 * 2],
+            },
+        ];
+        let (_, back) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[(5, table)], &images, 1)
+            .unwrap();
+        for texel in 0..16 {
+            assert_eq!(
+                &back[1][4 * texel..4 * texel + 4],
+                &null[12..16],
+                "texel {texel}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------

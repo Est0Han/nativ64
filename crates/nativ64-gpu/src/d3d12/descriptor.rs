@@ -242,7 +242,11 @@ pub enum View {
 /// Tag of a view or sampler descriptor: ours, in the descriptor's first word; the second word
 /// indexes [`VIEWS`]. The rest of the slot stays as it was, so a title that copies descriptors
 /// as bytes copies the view.
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"nVEW");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"nVEW");
+/// The registry index no view ever gets: translated shaders read a slot without our tag as
+/// this index, which the backend writes as an empty record, the hole image and the default
+/// sampler (an untagged slot's second word could be any number).
+pub(crate) const NULL_VIEW: u32 = 0;
 /// Tags of render target and depth views, which hold their record whole (128-byte slots).
 const RTV_TAG: u32 = u32::from_le_bytes(*b"nRTV");
 const DSV_TAG: u32 = u32::from_le_bytes(*b"nDSV");
@@ -419,6 +423,14 @@ impl Registry {
                 return (i as usize, false);
             }
             i = self.next[i as usize];
+        }
+        if self.views.is_empty() {
+            // `NULL_VIEW`: never handed out nor freed; consumers read it as no view
+            self.views.push(None);
+            self.hashes.push(0);
+            self.next.push(NONE);
+            self.in_use.push(0);
+            self.note(NULL_VIEW as usize);
         }
         let index = match self.free.pop() {
             Some(std::cmp::Reverse(i)) => i as usize,
@@ -1417,16 +1429,17 @@ mod tests {
     fn registry_dedups_and_keeps_indices() {
         let mut r = Registry::new();
         let placed = |n: u32| View::Placed(n.is_multiple_of(2), [n; 14], [n.wrapping_mul(7); 16]);
+        // index 0 is `NULL_VIEW`, never handed out
         let first: Vec<usize> = (0..5000).map(|n| r.index(placed(n)).0).collect();
-        assert_eq!(first, (0..5000).collect::<Vec<_>>());
+        assert_eq!(first, (1..5001).collect::<Vec<_>>());
         for n in (0..5000).rev() {
-            assert_eq!(r.index(placed(n)), (n as usize, false));
+            assert_eq!(r.index(placed(n)), (n as usize + 1, false));
         }
-        assert_eq!(r.index(View::Constant(1, 2)), (5000, true));
-        assert_eq!(r.index(View::Constant(1, 3)), (5001, true));
-        assert_eq!(r.index(View::Constant(1, 2)), (5000, false));
-        assert_eq!(r.views.len(), 5002);
-        assert_eq!(r.views[17], Some(placed(17)));
+        assert_eq!(r.index(View::Constant(1, 2)), (5001, true));
+        assert_eq!(r.index(View::Constant(1, 3)), (5002, true));
+        assert_eq!(r.index(View::Constant(1, 2)), (5001, false));
+        assert_eq!(r.views.len(), 5003);
+        assert_eq!(r.views[18], Some(placed(17)));
     }
 
     #[test]
@@ -1797,7 +1810,7 @@ mod tests {
         }
         V.record(s + 32, constant(40));
         V.record(s + 96, constant(41));
-        assert_eq!((index_in(s + 32), index_in(s + 96)), (5, 6));
+        assert_eq!((index_in(s + 32), index_in(s + 96)), (6, 7));
         V.sweep(true);
         assert_eq!(V.sweep(true).unwrap().freed, 2);
         let next: Vec<usize> = (8..11)
@@ -1806,7 +1819,7 @@ mod tests {
                 index_in(s + 32 * n)
             })
             .collect();
-        assert_eq!(next, [1, 3, 7]);
+        assert_eq!(next, [2, 4, 8]);
         table::release(s as usize).unwrap();
     }
 
@@ -1817,41 +1830,41 @@ mod tests {
         V.record(s, constant(60));
         V.record(s + 32, constant(61));
         let c = Consumer::of(&V);
-        // every index at the first call
+        // every index at the first call, `NULL_VIEW` as no view
         assert_eq!(
             c.changes(),
-            [(0, Some(constant(60))), (1, Some(constant(61)))]
+            [(0, None), (1, Some(constant(60))), (2, Some(constant(61)))]
         );
         assert!(c.changes().is_empty());
         let d = Consumer::of(&V);
-        assert_eq!(d.changes().len(), 2);
+        assert_eq!(d.changes().len(), 3);
         V.record(s + 64, constant(62));
         V.record(s + 64, constant(62));
         V.record(s + 32, constant(63));
         assert_eq!(
             c.changes(),
-            [(2, Some(constant(62))), (3, Some(constant(63)))]
+            [(3, Some(constant(62))), (4, Some(constant(63)))]
         );
         V.sweep(true);
         V.sweep(true);
-        assert_eq!(c.changes(), [(1, None)]);
+        assert_eq!(c.changes(), [(2, None)]);
         // the other reads it all once, lowest first
         assert_eq!(
             d.changes(),
-            [(1, None), (2, Some(constant(62))), (3, Some(constant(63)))]
+            [(2, None), (3, Some(constant(62))), (4, Some(constant(63)))]
         );
         assert!(V.reg().log.is_empty(), "trimmed once both read it");
         V.record(s + 96, constant(64));
         drop(d);
         assert_eq!(V.reg().log.len(), 1, "kept for the other");
-        assert_eq!(c.changes(), [(1, Some(constant(64)))]);
+        assert_eq!(c.changes(), [(2, Some(constant(64)))]);
         assert!(V.reg().log.is_empty());
         drop(c);
         V.record(s + 128, constant(65));
         assert!(V.reg().log.is_empty(), "no reader: nothing logged");
         // a reader that comes later reads every index
         let e = Consumer::of(&V);
-        assert_eq!(e.changes().len(), 5);
+        assert_eq!(e.changes().len(), 6);
         table::release(s as usize).unwrap();
     }
 
