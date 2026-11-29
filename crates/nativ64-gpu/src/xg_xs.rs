@@ -15,6 +15,7 @@ use crate::d3d12::resource::ResourceDesc;
 use crate::texture::layout::{MetaKind, PlaneKind};
 use crate::texture::{detile, format_info, suggest_mode, tile, Addresser, Layout, TileError};
 use crate::xobj::{add_ref, release, Iface, SlotTable, XObject, HRESULT, S_OK};
+use nativ64::api_ms_win_core_memory::pin_copy;
 use nativ64::com::{E_FAIL, E_NOTIMPL};
 
 /// `0x100 | mode` in a description's layout field: an explicit swizzle mode.
@@ -444,6 +445,22 @@ unsafe extern "win64" fn copy_into(
     let Some(len) = linear_len(l, plane, subresource, row_pitch, slice_pitch) else {
         return E_INVALIDARG;
     };
+    // A copy from memory the title freed or never committed would fault in the host.
+    let Some(_linear) = pin_copy(linear as usize, len, false) else {
+        refused(
+            "CopyIntoSubresource",
+            "linear",
+            linear as usize,
+            len,
+            l,
+            plane,
+            subresource,
+        );
+        return E_INVALIDARG;
+    };
+    // Held against a concurrent free when the whole resource is there; a partly committed one
+    // is written as before (only the subresource's pages are touched).
+    let _tiled = pin_copy(tiled as usize, l.size as usize, true);
     let tiled = std::slice::from_raw_parts_mut(tiled, l.size as usize);
     let linear = std::slice::from_raw_parts(linear, len);
     match tile(
@@ -479,15 +496,34 @@ unsafe extern "win64" fn copy_from(
     let Some(len) = linear_len(l, plane, subresource, row_pitch, slice_pitch) else {
         return E_INVALIDARG;
     };
-    if nativ64::api_ms_win_core_memory::has_uncommitted_page(tiled as usize, l.size as usize) {
-        // Reading it would fault in the host: refuse, like a failed copy.
-        eprintln!(
-            "nativ64-gpu: CopyFromSubresource: tiled memory {:#x} (+{:#x}) has uncommitted pages \
-             (plane {plane}, subresource {subresource}, {}x{}x{}, {} mips, mode {:?})",
-            tiled as usize, l.size, l.width, l.height, l.depth_or_array, l.mip_levels, l.mode
+    // Both ranges are checked, and held until the copy is over: a title thread decommitting
+    // or freeing them meanwhile waits. Reading or writing them otherwise would fault in the
+    // host, so the copy is refused, like a failed one.
+    let size = l.size as usize;
+    let Some(_tiled) = pin_copy(tiled as usize, size, false) else {
+        refused(
+            "CopyFromSubresource",
+            "tiled",
+            tiled as usize,
+            size,
+            l,
+            plane,
+            subresource,
         );
         return E_INVALIDARG;
-    }
+    };
+    let Some(_linear) = pin_copy(linear as usize, len, true) else {
+        refused(
+            "CopyFromSubresource",
+            "linear",
+            linear as usize,
+            len,
+            l,
+            plane,
+            subresource,
+        );
+        return E_INVALIDARG;
+    };
     let tiled = std::slice::from_raw_parts(tiled, l.size as usize);
     let linear = std::slice::from_raw_parts_mut(linear, len);
     match detile(
@@ -502,6 +538,23 @@ unsafe extern "win64" fn copy_from(
         Ok(()) => S_OK,
         Err(e) => tile_hresult(e),
     }
+}
+
+/// The stderr line of a copy refused because `at..at + len` is not accessible.
+fn refused(
+    call: &str,
+    side: &str,
+    at: usize,
+    len: usize,
+    l: &Layout,
+    plane: u32,
+    subresource: u32,
+) {
+    eprintln!(
+        "nativ64-gpu: {call}: {side} memory {at:#x} (+{len:#x}) is not accessible \
+         (plane {plane}, subresource {subresource}, {}x{}x{}, {} mips, mode {:?})",
+        l.width, l.height, l.depth_or_array, l.mip_levels, l.mode
+    );
 }
 
 /// How many bytes of the title's linear memory a copy of the subresource touches.
@@ -658,6 +711,45 @@ mod tests {
         let mut d = desc(100, 50, 1, 4, 28, 0, 0);
         d.layout = suggested(&d);
         make(&d);
+    }
+
+    #[test]
+    fn copies_refuse_memory_that_is_not_accessible() {
+        use nativ64::api_ms_win_core_memory::{alloc, free, release};
+        const RESERVE: u32 = 0x2000;
+        const COMMIT: u32 = 0x1000;
+        const DECOMMIT: u32 = 0x4000;
+        const READ_ONLY: u32 = 0x02;
+        const READ_WRITE: u32 = 0x04;
+        type Copy = unsafe extern "win64" fn(This, *mut u8, u32, u32, *mut u8, u32, u32) -> HRESULT;
+        let c = make(&desc(64, 64, 1, 1, 28, 0x105, 0));
+        let new = || alloc(0, 0x20000, RESERVE | COMMIT, READ_WRITE, None).unwrap();
+        let (tiled, linear) = (new(), new());
+        unsafe {
+            let into: Copy = method(c, slot::COPY_INTO);
+            let from: Copy = method(c, slot::COPY_FROM);
+            // CopyFrom takes (linear, .., tiled); CopyInto (tiled, .., linear)
+            let from = |l: usize, t: usize| from(c, l as *mut u8, 0, 0, t as *mut u8, 256, 0);
+            let into = |t: usize, l: usize| into(c, t as *mut u8, 0, 0, l as *mut u8, 256, 0);
+            assert_eq!(from(linear, tiled), S_OK);
+            assert_eq!(into(tiled, linear), S_OK);
+            // destination read-only, partly decommitted, released
+            alloc(linear + 0x1000, 0x1000, COMMIT, READ_ONLY, None).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            assert_eq!(into(tiled, linear), S_OK);
+            free(linear + 0x1000, 0x1000, DECOMMIT).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            assert_eq!(into(tiled, linear), E_INVALIDARG);
+            release(linear).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            // source decommitted, then released
+            let linear = new();
+            free(tiled + 0x1000, 0x1000, DECOMMIT).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            release(tiled).unwrap();
+            assert_eq!(from(linear, tiled), E_INVALIDARG);
+            release(linear).unwrap();
+        }
     }
 
     #[test]

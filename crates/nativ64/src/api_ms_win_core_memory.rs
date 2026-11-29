@@ -167,8 +167,16 @@ struct Table {
     regions: BTreeMap<usize, Region>,
     /// Where the next address search of each `Placement::lo` starts.
     cursors: BTreeMap<usize, usize>,
-    /// Ranges a host thread is reading ([`pin_committed`]): `start..end`, one entry per pin.
-    pins: Vec<(usize, usize)>,
+    /// Ranges a host thread is accessing ([`pin_committed`], [`pin_copy`]): one entry per pin.
+    pins: Vec<Pin>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pin {
+    start: usize,
+    end: usize,
+    /// The pages must stay writable too.
+    write: bool,
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table {
@@ -185,29 +193,54 @@ fn table() -> MutexGuard<'static, Table> {
 
 /// Waits, the table unlocked meanwhile, until no pin overlaps `start..end`: what makes pages
 /// unreadable (decommit, release, a placeholder, a protection without read) waits for the
-/// readers that pinned them.
-fn unpinned(
+/// threads that pinned them.
+fn unpinned(t: MutexGuard<'static, Table>, start: usize, end: usize) -> MutexGuard<'static, Table> {
+    wait_for_pins(t, start, end, false)
+}
+
+/// [`unpinned`] for a change of protection to `new`: one that keeps the pages readable waits
+/// only for the writers, and only if it takes write access away.
+fn reprotectable(
+    t: MutexGuard<'static, Table>,
+    start: usize,
+    end: usize,
+    new: u32,
+) -> MutexGuard<'static, Table> {
+    let host = host_prot(new);
+    if host & libc::PROT_READ == 0 {
+        unpinned(t, start, end)
+    } else if host & libc::PROT_WRITE == 0 {
+        wait_for_pins(t, start, end, true)
+    } else {
+        t
+    }
+}
+
+fn wait_for_pins(
     mut t: MutexGuard<'static, Table>,
     start: usize,
     end: usize,
+    writers_only: bool,
 ) -> MutexGuard<'static, Table> {
-    while t.pins.iter().any(|&(s, e)| s < end && start < e) {
+    while t
+        .pins
+        .iter()
+        .any(|p| p.start < end && start < p.end && (p.write || !writers_only))
+    {
         t = UNPINNED.wait(t).unwrap_or_else(|e| e.into_inner());
     }
     t
 }
 
-/// A range of committed, readable pages that stays so while this lives (see [`pin_committed`]).
+/// A range whose pages of the table stay accessible while this lives (see [`pin_committed`]
+/// and [`pin_copy`]).
 #[derive(Debug)]
-pub struct Pinned {
-    start: usize,
-    end: usize,
-}
+pub struct Pinned(Pin);
 
 impl Drop for Pinned {
     fn drop(&mut self) {
         let mut t = table();
-        if let Some(i) = t.pins.iter().position(|&p| p == (self.start, self.end)) {
+        if let Some(i) = t.pins.iter().position(|&p| p == self.0) {
             t.pins.swap_remove(i);
         }
         drop(t);
@@ -227,8 +260,81 @@ pub fn pin_committed(addr: usize, size: usize) -> Option<Pinned> {
     if !committed_in(&t, addr, end) {
         return None;
     }
-    t.pins.push((addr, end));
-    Some(Pinned { start: addr, end })
+    Some(pin(&mut t, addr, end, false))
+}
+
+fn pin(t: &mut Table, start: usize, end: usize, write: bool) -> Pinned {
+    let p = Pin { start, end, write };
+    t.pins.push(p);
+    Pinned(p)
+}
+
+/// For a host copy from (or, with `write`, into) memory the title names: None when a byte of
+/// `addr..addr + size` cannot be accessed that way, else a pin that keeps the title's pages of
+/// it so until dropped (same rules as [`pin_committed`]). The range may cross adjacent
+/// allocations. Parts outside the table (the host's heap, for one) are checked against the
+/// host's mappings but nothing holds them: only the table's pages are pinned.
+pub fn pin_copy(addr: usize, size: usize, write: bool) -> Option<Pinned> {
+    let end = addr.checked_add(size)?;
+    let need = if write {
+        libc::PROT_WRITE
+    } else {
+        libc::PROT_READ
+    };
+    let mut outside = Vec::new();
+    let mut t = table();
+    let mut at = addr;
+    while at < end {
+        if let Some(b) = find(&t, at) {
+            let r = &t.regions[&b];
+            let stop = end.min(b + r.size);
+            let pages = &r.pages[(at - b) / PAGE..(stop - b).div_ceil(PAGE)];
+            if !pages
+                .iter()
+                .all(|&p| usable(p) && host_prot(u32::from(p)) & need != 0)
+            {
+                return None;
+            }
+            at = stop;
+        } else {
+            let next = t.regions.range(at..).next();
+            let stop = next.map_or(end, |(&b, _)| b.min(end));
+            outside.push((at, stop));
+            at = stop;
+        }
+    }
+    let pinned = pin(&mut t, addr, end, write);
+    drop(t);
+    outside
+        .into_iter()
+        .all(|(a, b)| host_accessible(a, b, write))
+        .then_some(pinned)
+}
+
+/// Whether the host's own mappings let `start..end` be read (or written). Faults the pages in.
+fn host_accessible(start: usize, end: usize, write: bool) -> bool {
+    let first = start & !(PAGE - 1);
+    let advice = if write {
+        libc::MADV_POPULATE_WRITE
+    } else {
+        libc::MADV_POPULATE_READ
+    };
+    // SAFETY: populating changes no content; an unmapped or protected range is an error.
+    if unsafe { libc::madvise(first as *mut c_void, end - first, advice) } == 0 {
+        return true;
+    }
+    // EINVAL also stands for mappings that cannot be populated (device memory): ask the maps.
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINVAL) {
+        return false;
+    }
+    let mut at = start;
+    while at < end {
+        match host_mapping(at) {
+            Some((_, e, r, w, _)) if (write && w) || (!write && r) => at = e,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Ranges the GPU backend must forget (see [`take_gpu_changes`]).
@@ -382,6 +488,7 @@ pub fn alloc(
         // Commit inside an existing reservation.
         let start = base & !(PAGE - 1);
         let end = align_up(base + size, PAGE);
+        t = reprotectable(t, start, end, protect);
         let r = find(&t, start).ok_or(ERROR_INVALID_ADDRESS)?;
         let region = t.regions.get_mut(&r).unwrap();
         if end > r + region.size {
@@ -588,25 +695,6 @@ fn committed_in(t: &Table, addr: usize, end: usize) -> bool {
     last <= r.pages.len() && (first == last || r.run_of(first).is_some_and(|(_, e)| last <= e))
 }
 
-/// Whether `addr..addr + size` lies in an allocation of the table but has a page that is
-/// reserved or `PAGE_NOACCESS` (reading it would fault). False for memory the table does not
-/// know (the host's own) and for ranges past the allocation.
-pub fn has_uncommitted_page(addr: usize, size: usize) -> bool {
-    let Some(end) = addr.checked_add(size) else {
-        return false;
-    };
-    let t = table();
-    let Some(b) = find(&t, addr & !(PAGE - 1)) else {
-        return false;
-    };
-    let r = &t.regions[&b];
-    let (first, last) = (
-        (addr - b) / PAGE,
-        (end - b).div_ceil(PAGE).min(r.pages.len()),
-    );
-    first < last && !r.run_of(first).is_some_and(|(_, e)| last <= e)
-}
-
 /// The protection the allocation of the table holding `addr` was made with. Unlike [`query`]
 /// it reads no page state, so its cost does not follow the size of the allocation.
 pub fn allocation_protect(addr: usize) -> Option<u32> {
@@ -648,10 +736,7 @@ pub fn protect(addr: usize, size: usize, new: u32) -> Result<u32, u32> {
         .checked_add(size)
         .map(|e| align_up(e, PAGE))
         .ok_or(ERROR_INVALID_PARAMETER)?;
-    let mut t = table();
-    if host_prot(new) & libc::PROT_READ == 0 {
-        t = unpinned(t, start, end);
-    }
+    let mut t = reprotectable(table(), start, end, new);
     if let Some(b) = find(&t, start) {
         let region = t.regions.get_mut(&b).unwrap();
         if end > b + region.size {
@@ -946,6 +1031,50 @@ mod tests {
     }
 
     #[test]
+    fn copy_pins_check_every_page_and_the_access_asked_for() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let a = alloc(0, 0x20000, MEM_RESERVE, RW, None).unwrap();
+        alloc(a, 0x2000, MEM_COMMIT, RW, None).unwrap();
+        assert!(pin_copy(a, 0x2000, true).is_some());
+        assert!(pin_copy(a + 0x1000, 0x1001, false).is_none());
+        alloc(a, 0x20000, MEM_COMMIT, RW, None).unwrap();
+        assert!(pin_copy(a, 0x20000, false).is_some());
+        protect(a + 0x1000, 0x1000, RO).unwrap();
+        assert!(pin_copy(a, 0x2000, false).is_some());
+        assert!(pin_copy(a, 0x2000, true).is_none());
+        // memory of the host
+        let mut own = vec![0u8; 0x3000];
+        assert!(pin_copy(own.as_mut_ptr() as usize, own.len(), true).is_some());
+        assert!(pin_copy(1, 8, false).is_none());
+        release(a).unwrap();
+        assert!(pin_copy(a, 0x1000, false).is_none());
+
+        // taking write access away waits for a writer, not for a reader
+        let changes: [fn(usize) -> bool; 2] = [
+            |p| protect(p, 0x1000, RO).is_ok(),
+            |p| alloc(p, 0x1000, MEM_COMMIT, RO, None).is_ok(),
+        ];
+        for change in changes {
+            let p = alloc(0, 0x10000, MEM_RESERVE | MEM_COMMIT, RW, None).unwrap();
+            let read = pin_copy(p, 0x1000, false).unwrap();
+            assert!(change(p));
+            protect(p, 0x1000, RW).unwrap();
+            drop(read);
+            let write = pin_copy(p, 0x1000, true).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let t = std::thread::spawn(move || tx.send(change(p)).unwrap());
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            // SAFETY: pinned for writing.
+            unsafe { (p as *mut u8).write_volatile(1) };
+            drop(write);
+            assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            t.join().unwrap();
+            release(p).unwrap();
+        }
+    }
+
+    #[test]
     fn alloc_errors() {
         unsafe {
             assert!(VirtualAlloc(0, 0, MEM_COMMIT, RW).is_null());
@@ -1027,9 +1156,6 @@ mod tests {
         assert!(is_committed(a + 0x1800, 0x2000));
         assert!(!is_committed(a + 0x1800, 0x2900));
         assert!(!is_committed(a, 0x1000));
-        assert!(has_uncommitted_page(a, 0x2000));
-        assert!(!has_uncommitted_page(a + 0x1800, 0x2000));
-        assert!(!has_uncommitted_page(1, 8));
         free(a + 0x2000, 0x1000, MEM_DECOMMIT).unwrap();
         assert_eq!(committed_run(a + 0x1000), Some((a + 0x1000, a + 0x2000)));
         let ch = take_gpu_changes();
@@ -1090,7 +1216,6 @@ mod tests {
         assert_eq!(committed_run(a + 0x8000), None);
         assert_eq!(committed_run(a + 0x9000), Some((a + 0x9000, a + 0x20000)));
         assert!(!is_committed(a + 0x7000, 0x3000));
-        assert!(has_uncommitted_page(a + 0x7000, 0x3000));
         alloc(a + 0x8000, 0x1000, MEM_COMMIT, RO, None).unwrap();
         assert_eq!(committed_run(a + 0x8000), whole);
         // PAGE_NOACCESS ends a run

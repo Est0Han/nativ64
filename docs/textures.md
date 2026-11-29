@@ -121,6 +121,9 @@ into `E_INVALIDARG`/`E_NOTIMPL` at the API, with one stderr line naming what is 
 - Slot 9 `CopyFromSubresource(linear_out, plane, subresource, tiled, row_pitch, slice_pitch)`
   has the same shape as slot 8 (XCL, checked against the console's library). VIctory's extra
   `sample` argument is not used. Unconfirmed at a call site of the title.
+- Both copies pin the title's memory (`pin_copy`) while they run and return `E_INVALIDARG`
+  when it is not accessible: source and destination of `CopyFromSubresource` (a decommit or a
+  free by another thread waits), the linear source of `CopyIntoSubresource`.
 - Both copies take the **whole resource** as the tiled pointer (the plane offset is added by
   the library); `subresource = mip + slice * mips`; a 3D texture has only slice 0.
 - Texel addressing: block `n` of a level is `n * block_bytes` after it, x then y then z; the
