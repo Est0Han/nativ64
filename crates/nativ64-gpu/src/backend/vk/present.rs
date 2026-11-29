@@ -155,12 +155,13 @@ impl<'g> VkBackend<'g> {
                 base_array_layer: 0,
                 layer_count: 1,
             };
-            let off = |x: i32, y: i32| vk::Offset3D { x, y, z: 0 };
+            // A 2D blit spans depth 0..1: a zero-thickness Z range breaks the blit VUIDs.
+            let off = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
             let region = [vk::ImageBlit {
                 src_subresource: layer,
-                src_offsets: [off(r[0], r[1]), off(r[2], r[3])],
+                src_offsets: [off(r[0], r[1], 0), off(r[2], r[3], 1)],
                 dst_subresource: layer,
-                dst_offsets: [off(0, 0), off(extent.width as i32, extent.height as i32)],
+                dst_offsets: [off(0, 0, 0), off(extent.width as i32, extent.height as i32, 1)],
             }];
             // SAFETY: `cb` is recording; the source is in GENERAL, the target in
             // TRANSFER_DST_OPTIMAL; the source image outlives the submission.
