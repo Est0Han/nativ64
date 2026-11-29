@@ -798,12 +798,15 @@ mod tests {
         }
     }
 
-    static RAN: AtomicU32 = AtomicU32::new(0);
+    // Per thread: tests run in parallel, and `count` only runs on the thread of the test that
+    // submitted it (manual dispatch or the immediate port), so a shared counter would also see
+    // the callbacks of the other tests.
+    thread_local!(static RAN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    fn ran() -> u32 {
+        RAN.get()
+    }
     extern "win64" fn count(context: *mut c_void, canceled: bool) {
-        RAN.fetch_add(
-            if canceled { 1000 } else { context as u32 },
-            Ordering::SeqCst,
-        );
+        RAN.set(RAN.get() + if canceled { 1000 } else { context as u32 });
     }
 
     #[test]
@@ -826,7 +829,7 @@ mod tests {
             let mut q = std::ptr::null();
             assert_eq!(create(o, 0, 0, &mut q), S_OK);
             assert_eq!(create(o, 9, 0, &mut q), E_INVALIDARG);
-            let before = RAN.load(Ordering::SeqCst);
+            let before = ran();
             assert_eq!(submit(o, q, 0, 7 as *mut c_void, Some(count)), S_OK);
             assert_eq!(
                 submit(o, q, 5, std::ptr::null_mut(), Some(count)),
@@ -837,7 +840,7 @@ mod tests {
             let mut copy = std::ptr::null();
             assert_eq!(dup(o, q, &mut copy), S_OK);
             assert!(dispatch(o, copy, 0, 0));
-            assert_eq!(RAN.load(Ordering::SeqCst) - before, 7);
+            assert_eq!(ran() - before, 7);
             assert!(!dispatch(o, q, 0, 10), "empty after the timeout");
             close(o, copy);
             close(o, q);
@@ -855,21 +858,21 @@ mod tests {
         assert_eq!(XTaskQueueGetPort(b, COMPLETION, &mut done), S_OK);
         assert_eq!(XTaskQueueGetPort(a, 2, &mut done), E_INVALIDARG);
         assert_eq!(XTaskQueueCreateComposite(work, done, &mut c), S_OK);
-        let before = RAN.load(Ordering::SeqCst);
+        let before = ran();
         // Work submitted to the composite is dispatched from a's work port.
         assert_eq!(
             XTaskQueueSubmitDelayedCallback(c, WORK, 0, 3 as *mut c_void, Some(count)),
             S_OK
         );
         assert!(XTaskQueueDispatch(a, WORK, 0));
-        assert_eq!(RAN.load(Ordering::SeqCst) - before, 3);
+        assert_eq!(ran() - before, 3);
         assert_eq!(
             XTaskQueueSubmitDelayedCallback(c, COMPLETION, 0, 4 as *mut c_void, Some(count)),
             S_OK
         );
         assert!(!XTaskQueueDispatch(a, COMPLETION, 0));
         assert!(XTaskQueueDispatch(b, COMPLETION, 0));
-        assert_eq!(RAN.load(Ordering::SeqCst) - before, 7);
+        assert_eq!(ran() - before, 7);
         assert_eq!(
             XTaskQueueCreateComposite(std::ptr::null(), done, &mut c),
             E_INVALIDARG
@@ -881,14 +884,14 @@ mod tests {
 
     #[test]
     fn immediate_and_thread_pool_ports_run_by_themselves() {
-        let before = RAN.load(Ordering::SeqCst);
+        let before = ran();
         let mut q = std::ptr::null();
         assert_eq!(XTaskQueueCreate(3, 3, &mut q), S_OK);
         assert_eq!(
             XTaskQueueSubmitDelayedCallback(q, 0, 0, 20 as *mut c_void, Some(count)),
             S_OK
         );
-        assert_eq!(RAN.load(Ordering::SeqCst) - before, 20);
+        assert_eq!(ran() - before, 20);
         XTaskQueueCloseHandle(q);
         let done = Arc::new(AtomicU32::new(0));
         let q = Queue::new(Mode::ThreadPool, Mode::Serialized);
