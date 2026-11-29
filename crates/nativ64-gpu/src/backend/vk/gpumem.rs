@@ -136,7 +136,13 @@ struct Import<'g> {
 /// Imports unused for this many submissions are dropped: the driver pins (and populates) the
 /// pages of an import, so an import nobody reads any more only holds host memory.
 const IDLE_SUBMISSIONS: u64 = 300;
-/// Most bytes kept imported across submissions: past it, the least recently used imports go.
+/// An import used in the submission that just finished or the one before it is never dropped
+/// for the cap, and does not count toward it: the next submission translates it again, and
+/// dropping it made every frame import (and rewrite the view records of) what the last one
+/// had imported.
+const PROTECTED_SUBMISSIONS: u64 = 1;
+/// Most bytes kept imported across submissions beyond the protected imports (see
+/// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
 /// An import maps memory the title already has (no copy, no VRAM), but a cap below the working
 /// set of the view records made every submission drop dozens of windows and rewrite thousands
 /// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
@@ -196,8 +202,9 @@ impl<'g> GpuMemory<'g> {
         self.imports.values().map(|i| i.buffer.len).sum()
     }
 
-    /// Drops the imports not used for `IDLE_SUBMISSIONS`, then the least recently used while
-    /// more than `IMPORT_CAP` bytes are imported. True when any went.
+    /// Drops the imports not used for `idle` submissions, then the least recently used while
+    /// more than `cap` bytes are imported, not counting (and never dropping) the imports used in
+    /// the last `PROTECTED_SUBMISSIONS + 1` submissions. True when any went.
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
         let before = self.imports.len();
@@ -209,10 +216,20 @@ impl<'g> GpuMemory<'g> {
             }
             keep
         });
-        let mut bytes: usize = self.imports.values().map(|i| i.buffer.len).sum();
+        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS;
+        let mut bytes: usize = self
+            .imports
+            .values()
+            .filter(|i| !protected(i))
+            .map(|i| i.buffer.len)
+            .sum();
         if bytes > cap {
-            let mut by_age: Vec<(u64, usize)> =
-                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            let mut by_age: Vec<(u64, usize)> = self
+                .imports
+                .iter()
+                .filter(|(_, i)| !protected(i))
+                .map(|(&s, i)| (i.used, s))
+                .collect();
             by_age.sort_unstable();
             for (_, s) in by_age {
                 if bytes <= cap {
@@ -590,7 +607,14 @@ mod tests {
             m.translate((a + w * WINDOW + 8) as u64, 4).unwrap();
         }
         assert_eq!(m.imports(), 4);
-        // over the cap: the least recently used (first translated) go first
+        // over the cap: the least recently used (first translated) go first, once they are
+        // older than the protected submissions
+        m.sync();
+        assert!(
+            !m.retire(u64::MAX, 2 * WINDOW),
+            "used last submission: protected"
+        );
+        assert_eq!(m.imports(), 4);
         m.sync();
         assert!(m.retire(u64::MAX, 2 * WINDOW));
         assert_eq!(m.imports(), 2);
@@ -602,6 +626,36 @@ mod tests {
         for _ in 0..=IDLE_SUBMISSIONS {
             m.sync();
             m.translate(busy, 4).unwrap();
+        }
+        assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn an_import_used_in_the_frame_survives_the_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
+        // a cap of one window, a working set of four: every submission uses all of them
+        for _ in 0..5 {
+            m.sync();
+            assert!(!m.retire(IDLE_SUBMISSIONS, WINDOW));
+            assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
+            for (w, f) in first.iter().enumerate() {
+                assert_eq!(m.translate(at(w), 4).unwrap(), *f);
+            }
+            assert_eq!(m.imports(), 4);
+        }
+        // the working set shrinks to one window: the others go once older than the protection
+        for _ in 0..3 {
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, 0);
+            m.translate(at(0), 4).unwrap();
         }
         assert_eq!(m.imports(), 1);
         table::release(a).unwrap();

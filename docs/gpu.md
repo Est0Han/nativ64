@@ -94,7 +94,7 @@ APIs only (libc as its only dependency).
   the console). `MEM_DECOMMIT`/`MEM_RELEASE` are `mmap(PROT_NONE)`/`munmap`. The CRT heap and the
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
-  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB: a lower cap churned dozens of imports and view records per frame) and
+  (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
   placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
@@ -352,6 +352,42 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   bool` and `unmap_pages(dst, pages)` (unmap = fresh zero anonymous pages, as unmapped tiles
   read zero). A pool page that is not physical memory fails (logged once with the address).
 - Done at once (null backend: nothing in flight). In G3, after the queue's earlier work.
+
+### Residency of guest memory (target design)
+
+Measured on a heavy scene (frame ~7800): one frame took 24 s with the GPU 1 % busy; 14.7 s of
+its 15.5 s record time were ~38 900 host-pointer imports (~0.38 ms each), 5.3 s of begin were
+the view-record rewrites each dropped import causes, 3.2 s of sync were image LRU churn
+(4 800 evictions, 318 MB re-uploaded). Three causes, one pattern: an LRU whose working set is
+larger than its cap evicts in a cycle.
+
+Model: every piece of guest memory the GPU reads has at most one device copy, kept while
+recently used, dropped least recently used first under a budget, never while the submission in
+progress uses it. "Used" comes from the GPU for bindless reads, from the command stream for
+bounded ones. Steps, each measured on a title run before the next:
+
+1. **Imports protected by frame (built).** `GpuMemory::retire` never drops an import used in
+   the last two submissions (`PROTECTED_SUBMISSIONS`) and the cap counts only the others, so a
+   working set above the cap no longer re-imports and invalidates view records every frame.
+   Target: < 100 imports per frame in a steady scene. Pinned memory can now exceed
+   `NATIV64_IMPORT_CAP_MB` by the working set (watch the RSS). Not done yet: imports as aligned
+   windows keyed by window index, so a run that grows imports one new window.
+2. **Surfaces and the LRU.** One surface per (address, shape) with a view per format, in a slab
+   replacing `images` and `placed`; eviction by per-frame buckets down to a low-water mark
+   (`high * 7/8`), counting every device byte of ours; never a surface of the submission in
+   progress; GPU-written surfaces never freed.
+3. **Dirty pages.** One `PAGEMAP_SCAN` per submission over resident host-owned surfaces, an
+   interval index from written page runs to surfaces, per-subresource dirty bits; hashing only
+   for ranges the kernel refuses to watch.
+4. **Feedback.** Each bindless `textures[i]`/`images[i]` access stores 1 to byte `i` of a
+   host-visible feedback buffer; after the fence the bytes set stamp their surfaces. Unbounded
+   table ranges stop marking every index as wanted (199 k today). Costs one frame of pop-in.
+5. **Budget refresh and mip fallback.** Budget read each frame from `VK_EXT_memory_budget`;
+   a set that does not fit drops top mips, largest first.
+
+Success at ~7800 (1080p, RTX 2070): VRAM <= 4 GiB, RAM (RSS + pins) <= 10 GB, no eviction of
+a surface used in the last 2 frames, < 50 evictions and < 32 MB re-uploaded per frame, < 100
+imports per frame, frame < 33 ms.
 
 ### Reclaiming view registry indices
 
