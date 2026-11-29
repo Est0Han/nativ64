@@ -12,12 +12,17 @@
 
 use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
-use ash::{ext::external_memory_host, ext::memory_budget, khr, vk, Device, Entry, Instance};
+use ash::{
+    ext::external_memory_host, ext::memory_budget, ext::mesh_shader, khr, vk, Device, Entry,
+    Instance,
+};
 use std::sync::Mutex;
 
 pub struct Gpu {
     pub(super) device: Device,
     pub(super) ext_host: external_memory_host::Device,
+    /// Enabled EXT entry points and the limits used before pipeline creation and dispatch.
+    pub(super) mesh: Option<(mesh_shader::Device, super::mesh::Support)>,
     pub(super) queue: Mutex<vk::Queue>,
     pub(super) queue_family: u32,
     pub(super) mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -237,7 +242,10 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
                 let subgroups = Subgroups::query(&instance, phys);
+                let mesh = super::mesh::Support::query(&instance, phys)
+                    .map(|support| (mesh_shader::Device::new(&instance, &device), support));
                 Ok(Gpu {
+                    mesh,
                     caps,
                     subgroups,
                     memory_budget,
@@ -344,6 +352,9 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0);
+        let core = core.vertex_pipeline_stores_and_atomics(
+            have_f.core.vertex_pipeline_stores_and_atomics != 0,
+        );
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_float16(have_f.f12.shader_float16 != 0)
@@ -369,6 +380,13 @@ impl Gpu {
             .iter()
             .any(|e| e.extension_name_as_c_str() == Ok(khr::swapchain::NAME));
         let mut exts: Vec<*const std::ffi::c_char> = vec![external_memory_host::NAME.as_ptr()];
+        let mesh = super::mesh::Support::query(instance, phys);
+        let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+            .mesh_shader(mesh.is_some())
+            .task_shader(mesh.is_some_and(|m| m.task));
+        if mesh.is_some() {
+            exts.push(mesh_shader::NAME.as_ptr());
+        }
         if swapchain {
             exts.push(khr::swapchain::NAME.as_ptr());
         }
@@ -400,6 +418,9 @@ impl Gpu {
         if reconverge {
             info = info.push_next(&mut mr);
         }
+        if mesh.is_some() {
+            info = info.push_next(&mut mesh_features);
+        }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {
             instance.create_device(phys, &info, None)
@@ -410,6 +431,18 @@ impl Gpu {
     /// Name of the chosen physical device.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Every update covers the whole shared push range, including enabled mesh/task stages.
+    pub(super) fn push_stages(&self) -> vk::ShaderStageFlags {
+        let mut stages = super::bindless::PUSH_STAGES;
+        if let Some((_, support)) = &self.mesh {
+            stages |= vk::ShaderStageFlags::MESH_EXT;
+            if support.task {
+                stages |= vk::ShaderStageFlags::TASK_EXT;
+            }
+        }
+        stages
     }
 
     /// `minImportedHostPointerAlignment`: required alignment of imported pointers and lengths.

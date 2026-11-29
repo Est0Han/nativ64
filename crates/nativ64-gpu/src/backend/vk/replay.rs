@@ -1,8 +1,8 @@
 //! Replay of the title's recorded command streams (G3): render targets and textures as
 //! device-local images made on first use, clears, copies and barriers executed, draws replayed
 //! when they can be (`draw.rs`, chunk 10a), compute dispatches likewise (`compute.rs`, chunk
-//! 10c), mesh dispatches and indirect draws counted and skipped. Images are always in `GENERAL`
-//! layout, so a title barrier is one conservative global memory barrier, never a layout change.
+//! 10c), mesh dispatches likewise (`draw.rs`); indirect draws counted and skipped.
+//! Images are always in `GENERAL` layout, so a title barrier is one conservative global memory barrier, never a layout change.
 //!
 //! Buffers are the title's own memory, so buffer copies are plain CPU copies at record time,
 //! in order with the staging of uploads (an upload reads its source bytes while recording).
@@ -217,6 +217,10 @@ pub struct ReplayStats {
     /// Compute dispatches recorded into Vulkan (the rest are in `dispatch_skips`, or mesh).
     pub dispatched: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
+    /// Mesh commands seen (also included in `dispatches`), replayed and skipped.
+    pub mesh_dispatches: u64,
+    pub mesh_replayed: u64,
+    pub mesh_skips: super::draw::DrawSkips,
     pub skipped: u64,
     /// Bytes of host texture memory hashed, and textures uploaded because the hash changed.
     pub hashed: u64,
@@ -443,7 +447,11 @@ impl<'g> VkBackend<'g> {
             .filter(|c| {
                 matches!(
                     c,
-                    Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. }
+                    Command::Draw { .. }
+                        | Command::DrawIndexed { .. }
+                        | Command::Dispatch { .. }
+                        | Command::DispatchMesh { .. }
+                        | Command::DispatchMeshX { .. }
                 )
             })
             .count();
@@ -517,6 +525,12 @@ impl<'g> VkBackend<'g> {
                     self.snap_after(d, cb, c);
                     if matches!(c, Command::Dispatch { .. }) {
                         super::profile::stop(super::profile::Phase::Disp, tc);
+                    }
+                    if matches!(
+                        c,
+                        Command::DispatchMesh { .. } | Command::DispatchMeshX { .. }
+                    ) {
+                        super::profile::stop(super::profile::Phase::Mesh, tc);
                     }
                     if matches!(
                         c,
@@ -949,7 +963,8 @@ impl<'g> VkBackend<'g> {
         let s = &self.stats;
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
-             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; {ours}; {absent}; {host}",
+             released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
+             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -960,7 +975,14 @@ impl<'g> VkBackend<'g> {
             s.evictions,
             self.tex.wanted.len(),
             keys.len(),
-            addresses
+            addresses,
+            s.mesh_dispatches,
+            s.mesh_replayed,
+            s.mesh_skips.total(),
+            s.mesh_skips.pipeline,
+            s.mesh_skips.memory,
+            s.mesh_skips.target,
+            s.mesh_skips.state,
         )
     }
 
@@ -1002,6 +1024,8 @@ impl<'g> VkBackend<'g> {
         if !matches!(
             c,
             C::Draw { .. }
+                | C::DispatchMesh { .. }
+                | C::DispatchMeshX { .. }
                 | C::DrawIndexed { .. }
                 | C::SetPipeline { .. }
                 | C::ClearState { .. }
@@ -1033,7 +1057,11 @@ impl<'g> VkBackend<'g> {
                 self.stats.dispatches += 1;
                 self.dispatch_command(d, cb, c);
             }
-            C::DispatchMesh { .. } | C::DispatchMeshX { .. } => self.stats.dispatches += 1,
+            C::DispatchMesh { .. } | C::DispatchMeshX { .. } => {
+                self.stats.dispatches += 1;
+                self.stats.mesh_dispatches += 1;
+                self.mesh_command(d, cb, c);
+            }
             C::ExecuteIndirect { .. } => {
                 self.stats.draws += 1;
                 self.stats.draw_skips.state += 1;

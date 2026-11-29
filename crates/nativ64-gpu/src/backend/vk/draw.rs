@@ -587,6 +587,31 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Mesh dispatches share the graphics roots, attachments and dynamic rendering path.
+    pub(super) fn mesh_command(&mut self, d: &Device, cb: vk::CommandBuffer, c: &Command) {
+        use super::profile::{count, Count};
+        count(Count::MeshSeen, 1);
+        match self.try_draw(d, cb, c, &[]) {
+            Ok(()) => {
+                self.stats.mesh_replayed += 1;
+                count(Count::MeshReplayed, 1);
+            }
+            Err(s) => {
+                let (n, why, counter) = match s {
+                    Skip::Pipeline(w) => {
+                        (&mut self.stats.mesh_skips.pipeline, w, Count::MeshPipeline)
+                    }
+                    Skip::Memory(w) => (&mut self.stats.mesh_skips.memory, w, Count::MeshMemory),
+                    Skip::Target(w) => (&mut self.stats.mesh_skips.target, w, Count::MeshTarget),
+                    Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
+                };
+                *n += 1;
+                count(counter, 1);
+                log_once(format!("mesh dispatch skipped: {why}"));
+            }
+        }
+    }
+
     /// The bound pipeline's serial and stage hashes, for the skip trace.
     fn describe_bound_pipeline(&self) -> String {
         let ptr = self.draw.list.pipeline;
@@ -614,6 +639,15 @@ impl<'g> VkBackend<'g> {
         c: &Command,
         over: &[u32],
     ) -> Result<(), Skip> {
+        let mesh = matches!(
+            c,
+            Command::DispatchMesh { .. } | Command::DispatchMeshX { .. }
+        );
+        let groups = if mesh {
+            Some(super::mesh::groups(c)?)
+        } else {
+            None
+        };
         let ptr = self.draw.list.pipeline;
         if ptr == 0 {
             return skip(Skip::Pipeline("no pipeline bound".into()));
@@ -622,11 +656,16 @@ impl<'g> VkBackend<'g> {
         let Some(pd) = (unsafe { pipeline_data(ptr) }) else {
             return skip(Skip::Pipeline("the bound object is not a pipeline".into()));
         };
+        if pd.graphics.is_none() || pd.stages.iter().any(|s| s.name == "mesh") != mesh {
+            return skip(Skip::Pipeline(
+                "the bound pipeline does not match the draw kind".into(),
+            ));
+        }
         if self.draw.bindless().is_none() {
             return skip(Skip::State("no bindless descriptor set".into()));
         }
         let draw = &mut self.draw;
-        let rects = draw.list.topology == RECTANGLES;
+        let rects = !mesh && draw.list.topology == RECTANGLES;
         let Some(Some(bl)) = draw.bindless.as_mut() else {
             return skip(Skip::State("no bindless descriptor set".into()));
         };
@@ -636,6 +675,24 @@ impl<'g> VkBackend<'g> {
             Outcome::Failed(w) => return skip(Skip::Pipeline(w.clone())),
         };
         let layout = built.layouts.layout;
+        if built.mesh != mesh {
+            return skip(Skip::Pipeline(
+                "the built pipeline does not match the draw kind".into(),
+            ));
+        }
+        if let Some(groups) = groups {
+            let support = &self
+                .gpu
+                .mesh
+                .as_ref()
+                .ok_or_else(|| {
+                    Skip::Pipeline("VK_EXT_mesh_shader meshShader is unavailable".into())
+                })?
+                .1;
+            support
+                .check_groups(groups, built.task)
+                .map_err(Skip::State)?;
+        }
 
         // Targets: the images of the bound views, in the formats the pipeline was made for.
         // Making an image records a barrier, which cannot happen inside a rendering instance.
@@ -765,34 +822,38 @@ impl<'g> VkBackend<'g> {
             }
             _ => None,
         };
-        if built.topology_type >= CONSOLE_TOPOLOGY || list.topology >= CONSOLE_TOPOLOGY {
+        if !mesh && (built.topology_type >= CONSOLE_TOPOLOGY || list.topology >= CONSOLE_TOPOLOGY) {
             log_once(format!(
                 "pipeline {}: topology type {}, list topology {}",
                 pd.serial, built.topology_type, list.topology
             ));
         }
-        let quads = list.topology == QUADS;
-        let topo = match dynamic_topology(list.topology) {
-            Some(t) if class_of(t) == class_of(built.topology) => t,
-            None if (quads || rects) && class_of(built.topology) == 2 => {
-                vk::PrimitiveTopology::TRIANGLE_LIST
-            }
-            None if (CONSOLE_TOPOLOGY..=CONSOLE_TOPOLOGY + 3).contains(&list.topology) => {
-                let name = match list.topology {
-                    17 => "rectangle list",
-                    18 => "line loop",
-                    _ => "quad strip",
-                };
-                return skip(Skip::State(format!(
-                    "the {name} topology ({}) is not replayed",
-                    list.topology
-                )));
-            }
-            _ => {
-                return skip(Skip::State(format!(
-                    "topology {} for this pipeline",
-                    list.topology
-                )))
+        let quads = !mesh && list.topology == QUADS;
+        let topo = if mesh {
+            built.topology
+        } else {
+            match dynamic_topology(list.topology) {
+                Some(t) if class_of(t) == class_of(built.topology) => t,
+                None if (quads || rects) && class_of(built.topology) == 2 => {
+                    vk::PrimitiveTopology::TRIANGLE_LIST
+                }
+                None if (CONSOLE_TOPOLOGY..=CONSOLE_TOPOLOGY + 3).contains(&list.topology) => {
+                    let name = match list.topology {
+                        17 => "rectangle list",
+                        18 => "line loop",
+                        _ => "quad strip",
+                    };
+                    return skip(Skip::State(format!(
+                        "the {name} topology ({}) is not replayed",
+                        list.topology
+                    )));
+                }
+                _ => {
+                    return skip(Skip::State(format!(
+                        "topology {} for this pipeline",
+                        list.topology
+                    )))
+                }
             }
         };
         let (stencil_ref, blend, viewport, scissor) =
@@ -972,7 +1033,7 @@ impl<'g> VkBackend<'g> {
             d.cmd_push_constants(
                 cb,
                 layout,
-                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                self.gpu.push_stages(),
                 0,
                 &root_address.to_le_bytes(),
             );
@@ -980,8 +1041,10 @@ impl<'g> VkBackend<'g> {
             d.cmd_set_scissor(cb, 0, &[sc]);
             d.cmd_set_blend_constants(cb, &blend.unwrap_or([1.0; 4]));
             d.cmd_set_stencil_reference(cb, vk::StencilFaceFlags::FRONT_AND_BACK, stencil_ref);
-            d.cmd_set_primitive_topology(cb, topo);
-            d.cmd_set_primitive_restart_enable(cb, built.strip_cut && is_strip(topo));
+            if !mesh {
+                d.cmd_set_primitive_topology(cb, topo);
+                d.cmd_set_primitive_restart_enable(cb, built.strip_cut && is_strip(topo));
+            }
             for (slot, m, v) in &vbufs {
                 d.cmd_bind_vertex_buffers2(
                     cb,
@@ -993,6 +1056,15 @@ impl<'g> VkBackend<'g> {
                 );
             }
             match (c, index) {
+                (_, _) if groups.is_some() => {
+                    let g = groups.expect("mesh groups checked above");
+                    self.gpu
+                        .mesh
+                        .as_ref()
+                        .expect("mesh support checked above")
+                        .0
+                        .cmd_draw_mesh_tasks(cb, g[0], g[1], g[2]);
+                }
                 (c, _) if quad_index.is_some() => {
                     let (buffer, count) = quad_index.expect("checked");
                     d.cmd_bind_index_buffer(cb, buffer, 0, vk::IndexType::UINT32);

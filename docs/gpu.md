@@ -394,6 +394,37 @@ finds which indices some slot still holds.
 - **Stats** (`NATIV64_VIEW_STATS=1`): one line per sweep with live, free, quarantined, freed,
   roots read (bytes, outside slots) and the time of steps 2 and 3.
 
+### Mesh replay
+
+`backend/vk/mesh.rs`, `pipeline.rs` and `draw.rs` replay `DispatchMesh(x, y, z)` and
+zero-flags `DispatchMeshX(x, 0, 0, 0)` with `vkCmdDrawMeshTasksEXT` (the X form uses
+`x, 1, 1`). Graphics roots, texture residency, static samplers, target format variants,
+dynamic rendering, viewport and scissor follow the ordinary draw path. Mesh pipelines omit
+vertex input, input assembly and the associated dynamic states. The optional extension and
+`meshShader`/`taskShader` features are queried before enablement; absent mesh support refuses
+mesh pipelines while ordinary graphics remains usable. Workgroup counts (each dimension and
+the total), local size, output vertex/primitive counts and LDS are checked against device
+limits. The linked output reservation includes allocation granularity, split half transports
+and conservatively reserves eight components when clip distances are declared; excessive
+output components or memory refuse the pipeline. Subgroup capabilities are checked for the mesh/task stages too.
+
+The translator already emits linked mesh/pixel modules and depth-only mesh modules. It has
+no amplification record or task entry point yet: those PSOs fail with an amplification
+translation reason. Task stage plumbing does not make those programs executable. X flags,
+indirect argument addresses and payload addresses are explicitly refused until their
+semantics are covered; `ExecuteIndirect` remains outside this replay path.
+
+`ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
+target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory
+report also prints cumulative counts. Synthetic backend tests check translated mesh rendering,
+the direct X form, graphics roots, scissor, cached pipelines, depth without a PS and named
+refusals. Mesh rendering tests print a skip when the device has no mesh support.
+
+Console facts were read in VIctory `crates/victory-gpu/src/list.rs` (`dispatch_mesh_x`)
+and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulkan contract is
+[EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
+and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
+
 ### Validation
 
 - Unit tests per object (slots, refcounts, recorded commands) with the null backend; Vulkan

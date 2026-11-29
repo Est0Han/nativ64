@@ -111,6 +111,7 @@ impl VkBackend<'_> {
         let n = match c {
             Command::Draw { vertices, .. } => *vertices,
             Command::DrawIndexed { indices, .. } => *indices,
+            Command::DispatchMesh { x, .. } | Command::DispatchMeshX { x, .. } => *x,
             _ => 0,
         };
         if let Some(t) = target {
@@ -127,7 +128,10 @@ impl VkBackend<'_> {
         }
         let fresh = self.dd.fresh.take();
         let (pipe, count, res) = match c {
-            Command::Draw { .. } | Command::DrawIndexed { .. } => {
+            Command::Draw { .. }
+            | Command::DrawIndexed { .. }
+            | Command::DispatchMesh { .. }
+            | Command::DispatchMeshX { .. } => {
                 let Some(f) = fresh else {
                     eprintln!("inspect: draw {} not drawn (skipped)", self.dd.count);
                     self.dd.count += 1;

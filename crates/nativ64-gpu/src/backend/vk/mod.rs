@@ -15,6 +15,9 @@ mod imgheap;
 mod inspect;
 mod instance;
 mod memory;
+mod mesh;
+#[cfg(test)]
+mod mesh_tests;
 mod pipeline;
 mod present;
 mod profile;

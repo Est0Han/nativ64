@@ -6,7 +6,7 @@
 //!
 //! A pipeline is built at the first draw that uses it and cached by its serial with its outcome:
 //! `Built`, or `Failed(reason)` logged once, after which its draws are skipped. A pipeline is
-//! refused (with the reason) when it has a stage other than VS and PS, reads
+//! refused (with the reason) when it has an unsupported stage, reads
 //! an address the backend cannot translate, uses a logic op, dual-source blending, conservative
 //! rasterization, multisampling, a patch or adjacency topology, an instance step rate above 1,
 //! or a format with no Vulkan mapping. A rectangle list (list topology 17) uses a second variant
@@ -21,6 +21,12 @@
 //! A compute pipeline (chunk 10c) is its one CS translated by `io::translate_stage` (pipeline
 //! layout as the graphics ones: set 0, the static samplers' set 1, the root block address as
 //! push constant); a translator refusal is its `Failed` reason.
+//!
+//! Mesh pipelines use the same linked translation and fixed state with MESH_EXT and optional
+//! TASK_EXT stages, without vertex input, input assembly or their dynamic states. Mesh support
+//! is optional on the device; missing features, translator coverage and excessive declared
+//! workgroup/output sizes are pipeline refusals. The current translator has no amplification
+//! I/O, so an amplification blob is refused before driver pipeline creation.
 //!
 //! shortcuts: the depth bias clamp and the depth bounds test are ignored; one viewport and one
 //! scissor; `FrontCounterClockwise` false is `CLOCKWISE` **[unverified]** (the viewport is
@@ -44,6 +50,8 @@ use std::collections::HashMap;
 #[derive(Clone)]
 pub struct Built {
     pub pipeline: vk::Pipeline,
+    pub mesh: bool,
+    pub task: bool,
     /// The pipeline layout and the set of static samplers to bind at set 1, if any.
     pub layouts: Layouts,
     /// The layout rows of both stages, to fill the root block.
@@ -232,7 +240,7 @@ pub struct HeapReads {
 /// (the pipeline is not replayed).
 pub fn heap_reads(pd: &PipelineData) -> HeapReads {
     let mut out = HeapReads::default();
-    for name in ["vertex", "pixel", "compute"] {
+    for name in ["vertex", "pixel", "compute", "mesh", "amplification"] {
         let Some(r) = stage(pd, name)
             .and_then(|b| parse_stage(b, name).ok())
             .and_then(|s| s.record().cloned())
@@ -542,17 +550,57 @@ fn build(
         varied = v;
         &varied
     };
+    let mesh = stage(pd, "mesh").is_some();
+    let producer = if mesh { "mesh" } else { "vertex" };
+    let support = if mesh {
+        Some(
+            &gpu.mesh
+                .as_ref()
+                .ok_or("VK_EXT_mesh_shader meshShader is unavailable")?
+                .1,
+        )
+    } else {
+        None
+    };
+    if mesh && rect {
+        return Err("a mesh pipeline cannot use rectangle expansion".into());
+    }
     if let Some(s) = pd
         .stages
         .iter()
-        .find(|s| !matches!(s.name, "vertex" | "pixel"))
+        .find(|s| s.name != producer && s.name != "pixel" && !(mesh && s.name == "amplification"))
     {
         return Err(format!("a {} stage (chunk 10c)", s.name));
     }
-    let vs_bytes = stage(pd, "vertex").ok_or("no vertex stage")?;
+    let vs_bytes = stage(pd, producer).ok_or("no vertex or mesh stage")?;
     let fixed = fixed_state(g)?;
     check_fixed(&fixed, g)?;
-    let vs = parse_stage(vs_bytes, "vertex")?;
+    let vs = parse_stage(vs_bytes, producer)?;
+    let vio = io::stage_io(&vs, &[], None).ok_or("the producer stage has no I/O")?;
+    match (&vio, support) {
+        (StageIo::Mesh(m), Some(s)) => s.check_io(m)?,
+        (StageIo::Vertex(_), None) => (),
+        _ => return Err("the producer blob does not match its pipeline stage".into()),
+    }
+    let mut task = match stage(pd, "amplification") {
+        Some(bytes) => {
+            if !support.is_some_and(|s| s.task) {
+                return Err("VK_EXT_mesh_shader taskShader is unavailable".into());
+            }
+            let shader = parse_stage(bytes, "amplification")?;
+            if shader.kind != crate::shader::container::ProgramKind::Amplification {
+                return Err(
+                    "the amplification blob does not contain an amplification stage".into(),
+                );
+            }
+            // The current translator has no amplification record/I/O. Keep its refusal
+            // explicit; never substitute a compute shader for a TaskEXT entry point.
+            let translated = io::translate_stage(&shader, &[], None, gpu.subgroups.size)
+                .map_err(|e| format!("amplification translation: {e}"))?;
+            Some((shader, translated))
+        }
+        None => None,
+    };
     let ps = stage(pd, "pixel")
         .map(|b| parse_stage(b, "pixel"))
         .transpose()?;
@@ -562,7 +610,9 @@ fn build(
     let (mut tv, mut tp) = match &ps {
         Some(ps) => {
             io::link(&vs, ps)
-                .check_locations(gpu.caps.varying_locations)
+                .check_locations(support.map_or(gpu.caps.varying_locations, |s| {
+                    s.varying_locations.min(gpu.caps.varying_locations)
+                }))
                 .map_err(|e| e.to_string())?;
             let (a, b) = io::translate_pair(&vs, ps, &g.target_formats, gpu.subgroups.size)
                 .map_err(|e| e.to_string())?;
@@ -573,7 +623,17 @@ fn build(
             None,
         ),
     };
-    for t in std::iter::once(&tv).chain(tp.iter()) {
+    if let Some(s) = support {
+        let link = ps.as_ref().map(|p| io::link(&vs, p));
+        let Some(StageIo::Mesh(m)) = io::stage_io(&vs, &g.target_formats, link.as_ref()) else {
+            return Err("the linked mesh stage has no mesh I/O".into());
+        };
+        s.check_outputs(&m)?;
+    }
+    for t in std::iter::once(&tv)
+        .chain(tp.iter())
+        .chain(task.iter().map(|(_, t)| t))
+    {
         // OpCapability instructions begin the module and each occupies two words.
         let float16 = t.words[5..]
             .as_chunks::<2>()
@@ -588,16 +648,35 @@ fn build(
             return Err("a stage that reads memory through an address it loaded".into());
         }
     }
-    gpu.subgroups
-        .adapt(&mut tv.words, vk::ShaderStageFlags::VERTEX)?;
+    gpu.subgroups.adapt(
+        &mut tv.words,
+        if mesh {
+            vk::ShaderStageFlags::MESH_EXT
+        } else {
+            vk::ShaderStageFlags::VERTEX
+        },
+    )?;
+    if let Some((_, t)) = &mut task {
+        gpu.subgroups
+            .adapt(&mut t.words, vk::ShaderStageFlags::TASK_EXT)?;
+        if !t.samplers.is_empty() && t.samplers != tv.samplers {
+            return Err("amplification static samplers need a shared stage layout".into());
+        }
+    }
     if let Some(t) = &mut tp {
         gpu.subgroups
             .adapt(&mut t.words, vk::ShaderStageFlags::FRAGMENT)?;
     }
     // the pair's static samplers: both stages carry the whole list
     let layouts = bindless.layouts(&tv.samplers, samplers)?;
-    let vio = io::stage_io(&vs, &[], None).ok_or("the vertex stage has no I/O")?;
-    let input = vertex_input(g, &vio)?;
+    let input = if mesh {
+        Input {
+            bindings: Vec::new(),
+            attributes: Vec::new(),
+        }
+    } else {
+        vertex_input(g, &vio)?
+    };
     let color = color_formats(g)?;
     let depth = match g.depth_format {
         0 => None,
@@ -646,8 +725,18 @@ fn build(
             rows.push(*r);
         }
     }
+    if let Some((s, _)) = &task {
+        for r in s.record().map_or(&[][..], |r| &r.layout[..]) {
+            if !rows.contains(r) {
+                rows.push(*r);
+            }
+        }
+    }
     let d = &gpu.device;
-    validate(&tv.words, "vertex");
+    validate(&tv.words, producer);
+    if let Some((_, t)) = &task {
+        validate(&t.words, "amplification");
+    }
     if let Some(t) = &tp {
         validate(&t.words, "pixel");
     }
@@ -655,12 +744,15 @@ fn build(
         validate(w, "rectangle");
     }
     {
-        let mut modules: Vec<(&str, &[u32])> = vec![("vertex", &tv.words)];
+        let mut modules: Vec<(&str, &[u32])> = vec![(producer, &tv.words)];
         if let Some(t) = &tp {
             modules.push(("pixel", &t.words));
         }
         if let Some(w) = &gs {
             modules.push(("rectangle", w));
+        }
+        if let Some((_, t)) = &task {
+            modules.push(("amplification", &t.words));
         }
         trace::driver(pd, &modules);
     }
@@ -689,9 +781,22 @@ fn build(
                 return Err(e);
             }
         };
+        let tm = match task.as_ref().map(|(_, t)| module(&t.words)).transpose() {
+            Ok(m) => m,
+            Err(e) => {
+                for m in [Some(vm), pm, gm].into_iter().flatten() {
+                    d.destroy_shader_module(m, None);
+                }
+                return Err(e);
+            }
+        };
         let entry = c"main";
         let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
+            .stage(if mesh {
+                vk::ShaderStageFlags::MESH_EXT
+            } else {
+                vk::ShaderStageFlags::VERTEX
+            })
             .module(vm)
             .name(entry)];
         if let Some(pm) = pm {
@@ -708,6 +813,15 @@ fn build(
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::GEOMETRY)
                     .module(gm)
+                    .name(entry),
+            );
+        }
+        if let Some(tm) = tm {
+            stages.insert(
+                0,
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::TASK_EXT)
+                    .module(tm)
                     .name(entry),
             );
         }
@@ -769,9 +883,13 @@ fn build(
             vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS,
             vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::PRIMITIVE_TOPOLOGY,
-            vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
         ];
+        if !mesh {
+            dynamic.extend([
+                vk::DynamicState::PRIMITIVE_TOPOLOGY,
+                vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+            ]);
+        }
         // Strides are bound with the vertex buffers: without a binding there is nothing to bind
         // them to (VUID-vkCmdDraw-pStrides-04913).
         if !input.bindings.is_empty() {
@@ -787,10 +905,8 @@ fn build(
                 rendering = rendering.stencil_attachment_format(i.format);
             }
         }
-        let info = vk::GraphicsPipelineCreateInfo::default()
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
-            .vertex_input_state(&vi)
-            .input_assembly_state(&ia)
             .viewport_state(&vp)
             .rasterization_state(&rs)
             .multisample_state(&ms)
@@ -799,9 +915,12 @@ fn build(
             .dynamic_state(&dy)
             .layout(layouts.layout)
             .push_next(&mut rendering);
+        if !mesh {
+            info = info.vertex_input_state(&vi).input_assembly_state(&ia);
+        }
         let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
         d.destroy_shader_module(vm, None);
-        for m in [pm, gm].into_iter().flatten() {
+        for m in [pm, gm, tm].into_iter().flatten() {
             d.destroy_shader_module(m, None);
         }
         let pipeline = match made {
@@ -810,6 +929,8 @@ fn build(
         };
         Ok(Built {
             pipeline,
+            mesh,
+            task: task.is_some(),
             layouts,
             rows,
             color,
@@ -896,6 +1017,8 @@ fn build_compute(
         };
         Ok(Built {
             pipeline,
+            mesh: false,
+            task: false,
             layouts,
             rows,
             color: Vec::new(),

@@ -77,7 +77,10 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
         let mut heaps: Vec<Heap> = Vec::new();
         for c in list {
             match c {
-                Command::Draw { .. } | Command::DrawIndexed { .. } => {
+                Command::Draw { .. }
+                | Command::DrawIndexed { .. }
+                | Command::DispatchMesh { .. }
+                | Command::DispatchMeshX { .. } => {
                     let r = reads_of(pipeline, reads);
                     s.draw(&args, pipeline, signature, &heaps, &r)
                 }

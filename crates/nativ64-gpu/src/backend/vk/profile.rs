@@ -38,6 +38,7 @@ pub(super) enum Phase {
     Cmds,
     /// The compute dispatches among them.
     Disp,
+    Mesh,
 }
 
 #[derive(Clone, Copy)]
@@ -63,13 +64,19 @@ pub(super) enum Count {
     Dropped,
     Rewritten,
     Imports,
+    MeshSeen,
+    MeshReplayed,
+    MeshPipeline,
+    MeshMemory,
+    MeshTarget,
+    MeshState,
 }
 
-const PHASES: [&str; 16] = [
+const PHASES: [&str; 17] = [
     "sync", "watch", "hash", "upload", "record", "dump", "image", "descr", "syncrec", "hostup",
-    "placedup", "begin", "views", "import", "cmds", "disp",
+    "placedup", "begin", "views", "import", "cmds", "disp", "mesh",
 ];
-const COUNTS: [&str; 14] = [
+const COUNTS: [&str; 20] = [
     "looked",
     "skipped",
     "scan_none",
@@ -84,10 +91,16 @@ const COUNTS: [&str; 14] = [
     "dropped",
     "rewritten",
     "imports",
+    "mesh_seen",
+    "mesh_replayed",
+    "mesh_pipeline_skips",
+    "mesh_memory_skips",
+    "mesh_target_skips",
+    "mesh_state_skips",
 ];
 
-static NANOS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static COUNT: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static NANOS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static COUNT: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

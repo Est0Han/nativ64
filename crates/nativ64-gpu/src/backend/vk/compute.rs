@@ -8,14 +8,13 @@
 //! when no compute pipeline is bound, the pipeline did not build (the translator refuses
 //! most compute programs until chunk 10c part 1 covers them; the reason is its error), an
 //! address of the root block is not GPU memory, or the state is otherwise unusable (no
-//! bindless set or arena room, a group count above 65535). Mesh dispatches and indirect
-//! executions are not replayed (they stay counted in `ReplayStats::dispatches`).
+//! bindless set or arena room, a group count above 65535). Mesh dispatches use the
+//! graphics replay path; indirect executions are not replayed.
 //!
 //! Unordered access views (`View::Unordered` of a texture) reach the shader through binding 1
 //! of the bindless set, written by `textures.rs` at the view's registry index; buffers written
 //! by a CS need nothing here: title memory is imported host memory.
 
-use super::bindless::PUSH_STAGES;
 use super::draw::{pipeline_data, Skip};
 use super::log_once;
 use super::pipeline::Outcome;
@@ -138,7 +137,7 @@ impl VkBackend<'_> {
             d.cmd_push_constants(
                 cb,
                 layout,
-                PUSH_STAGES & vk::ShaderStageFlags::COMPUTE,
+                self.gpu.push_stages(),
                 0,
                 &root_address.to_le_bytes(),
             );

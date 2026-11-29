@@ -277,7 +277,7 @@ impl<'g> Bindless<'g> {
                 ),
             )?[0];
             let push = [vk::PushConstantRange::default()
-                .stage_flags(PUSH_STAGES)
+                .stage_flags(gpu.push_stages())
                 .offset(0)
                 .size(8)];
             this.layout = vk_try(
@@ -364,7 +364,7 @@ impl<'g> Bindless<'g> {
                 }
             };
             let push = [vk::PushConstantRange::default()
-                .stage_flags(PUSH_STAGES)
+                .stage_flags(self.gpu.push_stages())
                 .offset(0)
                 .size(8)];
             let layout = match d.create_pipeline_layout(
