@@ -51,15 +51,19 @@ unsafe fn cas(h: *mut SListHeader, old: (u64, u64), new: (u64, u64)) -> bool {
 }
 
 /// Replaces `(low, high)` by `new` if the header still holds `old`.
+///
+/// `cmpxchg16b` takes the new low qword in `rbx`, which cannot be an asm operand, so it is
+/// swapped in and out around the instruction. The header address is pinned to `rsi`: as a
+/// `reg` operand the register allocator may give it `rbx`, which the swap would overwrite.
 #[cfg(not(nativ64_tsan))]
 unsafe fn cas(h: *mut SListHeader, old: (u64, u64), new: (u64, u64)) -> bool {
     let ok: u8;
     asm!(
         "xchg {nl}, rbx",
-        "lock cmpxchg16b [{p}]",
+        "lock cmpxchg16b [rsi]",
         "xchg {nl}, rbx",
         "sete {ok}",
-        p = in(reg) h,
+        in("rsi") h,
         nl = inout(reg) new.0 => _,
         in("rcx") new.1,
         inout("rax") old.0 => _,
