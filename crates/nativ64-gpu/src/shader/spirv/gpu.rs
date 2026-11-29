@@ -326,12 +326,13 @@ impl Gpu {
             put32(0, out_addr as u32);
             put32(4, (out_addr >> 32) as u32);
             for (n, (sgpr, dw)) in tables.iter().enumerate() {
-                let at = 512 + 256 * n as u64;
+                let at = 1024 + 256 * n as u64;
                 for (k, v) in dw.iter().enumerate() {
                     put32(at + 4 * k as u64, *v);
                 }
                 put32(4 * *sgpr as u64, (base + at) as u32);
                 put64(128 + 8 * *sgpr as u64, base + at);
+                put32(392 + 4 * *sgpr as u64, 4 * dw.len() as u32);
             }
             for &(k, v) in user {
                 put32(4 * k as u64, v);

@@ -317,6 +317,18 @@ impl<'g> GpuMemory<'g> {
         self.hit(at, end)
     }
 
+    /// The bytes imported from title address `va` on, in the import holding it (0 if none):
+    /// how far a shader may read from its device address.
+    pub fn reach(&self, va: u64) -> u64 {
+        let Ok(at) = usize::try_from(va) else {
+            return 0;
+        };
+        match self.imports.range(..=at).next_back() {
+            Some((_, i)) if at < i.end => (i.end - at) as u64,
+            _ => 0,
+        }
+    }
+
     /// Imports, ahead of the `translate` calls that will follow, what the accesses `(va, len)`
     /// not yet imported need, the windows of a run that touch or overlap merged into one
     /// import of at most `MERGE_CAP` bytes: many small accesses over a pool (one

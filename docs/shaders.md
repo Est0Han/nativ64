@@ -764,6 +764,7 @@ u32 user_data[32]   the values the console would load into user SGPRs (constants
 u64 param_base[N]   per root slot: table → address of its first descriptor in heap memory,
                     root descriptor → its address; heaps (types 5, 6) → heap start
 u64 view_table      address of the view table (Resources)
+u32 table_reach[32] per table user SGPR: the bytes imported from its address on
 ```
 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
@@ -1084,10 +1085,14 @@ it says otherwise.
    * Sources, decided by tracing the descriptor operand's first dword through SSA: **Loaded**
      = SMEM load whose base low dword is a table user SGPR `n` (high dword folded to 0):
      slot address = `table_base[n] + offset (+ one dynamic value)`; registry index = u32 at
-     slot + 4 when the u32 at the slot is `"nVEW"`, else `NULL_VIEW` (index 0, which the
-     registry never hands out: an empty record, the hole image, the default sampler). A slot
-     the title never filled, or filled itself, holds any number there, and an index past the
-     view table and the descriptor arrays faults the GPU (NVIDIA Xid 13). **Built** = anything else (words computed by the program from user data or
+     slot + 4 when the slot lies within `table_reach[n]` and its u32 is `"nVEW"`, else
+     `NULL_VIEW` (index 0, which the registry never hands out: an empty record, the hole
+     image, the default sampler). A slot the title never filled, or filled itself, holds any
+     number there, and an index past the view table and the descriptor arrays faults the GPU
+     (NVIDIA Xid 13). A slot past the reach is in pages the import of the table left out
+     (never written when it was imported, `gpumem.rs` `resident_extent`), whose device
+     address may not be mapped; **shortcut**: a slot the title writes there later reads as
+     no view until the table is imported again. **Built** = anything else (words computed by the program from user data or
      constants, e.g. a root SRV address ORed into a V#): decoded at run time as an RDNA2 V#
      (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29, num_records = w2). S# that
      fold to constants (static samplers written by the code: `s_movk_i32 s0, 0x400`...) are
@@ -1107,8 +1112,8 @@ it says otherwise.
    the tracing and the instructions; the design above stands, with what is said here).
    `io::translate_stage` returns `Translated { words, samplers }` (`translate_pair` two of
    them): `samplers[k]` is the static sampler at set 1, binding k.
-   * Root block: `RootBlock { u32 user_data[32]; u64 table_base[32]; u64 view_table }`, offsets
-     0, 128, 384, read in the entry block (the pointer dominates every later use).
+   * Root block: `RootBlock { u32 user_data[32]; u64 table_base[32]; u64 view_table;
+     u32 table_reach[32] }`, offsets 0, 128, 384, 392, read in the entry block (the pointer dominates every later use).
      `StageIo::tables()` lists the user SGPRs the layout marks as tables or heaps (root types
      3, 5, 6, `first dword`); the layout's `used` rows are **not** cross-checked against the
      loads yet (a row's descriptor size and kind are not compared with what the code does).
@@ -1281,8 +1286,8 @@ it says otherwise.
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when
      a raw SMEM load or a Built V# has a base that does not trace to user data; the backend
      skips such pipelines with a log.
-   * **Root block per draw**: `{u32 user_data[32]; u64 table_base[32]; u64 view_table}` (392
-     bytes, chunk 9a) written into a per-submit host-visible arena (256-byte aligned
+   * **Root block per draw**: `{u32 user_data[32]; u64 table_base[32]; u64 view_table;
+     u32 table_reach[32]}` (520 bytes, 640 apart, chunk 9a) written into a per-submit host-visible arena (256-byte aligned
      records), its device address in an 8-byte push constant (VS | FS). Filled from the
      list's current root signature and arguments (`RootSignature`, `RootTable`,
      `RootConstants`, `RootView`; graphics and compute kept apart) by the **stage's layout

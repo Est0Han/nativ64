@@ -3683,8 +3683,8 @@ pub(crate) mod stage {
         assert_eq!(entry_model(&w), 0);
         // table_base[8] once for the descriptor, view_table once per buffer load
         assert_eq!(aligned_loads(&w, 8), 3);
-        // the root block: user_data[32], table_base[32], view_table
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 4));
+        // the root block: user_data[32], table_base[32], view_table, table_reach[32]
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 5));
     }
 
     #[test]

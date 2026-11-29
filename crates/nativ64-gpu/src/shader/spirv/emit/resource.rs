@@ -597,6 +597,16 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, t, &[a, 2, 8])
     }
 
+    /// `table_reach[n]` (member 3 of the root block): the bytes imported from `table_base[n]`.
+    fn table_reach(&mut self, n: u16) -> u32 {
+        let tu = self.g.t_u32();
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let root = self.root();
+        let (three, k) = (self.g.k(3), self.g.k(u32::from(n)));
+        let a = self.g.op(Op::AccessChain, p, &[root, three, k]);
+        self.g.op(Op::Load, tu, &[a, 2, 4])
+    }
+
     /// `view_table` (member 2 of the root block).
     fn view_table(&mut self) -> u32 {
         let t = self.t64();
@@ -992,17 +1002,24 @@ impl<'a> Tr<'a> {
             let user = self.user_dword(root, u32::from(index));
             let delta = self.g.op(Op::ISub, tu, &[lo, user]);
             let delta = self.zext(delta);
-            let slot = self.table_base(index);
-            let slot = self.add64(slot, delta);
-            let slot = self.add64(slot, off);
+            let base = self.table_base(index);
+            let from = self.add64(delta, off);
+            let slot = self.add64(base, from);
+            // a slot past what is imported from the table base was never written (the import
+            // holds every page the title touched there): it reads as zeros, and its device
+            // address may not be mapped
+            let reach = self.table_reach(index);
+            let reach = self.zext(reach);
+            let end = self.add_k64(from, 8);
+            let tb = self.g.t_bool();
+            let inside = self.g.op(Op::ULessThanEqual, tb, &[end, reach]);
             // our slots hold `"nVEW"` and the registry index; any other slot (never written,
             // a null descriptor, bytes the title wrote itself) names the null view, index 0:
             // its index would be any number, and the view table and descriptor arrays are only
             // as long as the registry
-            let tag = self.bda_u32(slot);
+            let tag = self.guarded_load(slot, inside)?;
             let at = self.add_k64(slot, 4);
-            let raw = self.bda_u32(at);
-            let tb = self.g.t_bool();
+            let raw = self.guarded_load(at, inside)?;
             let ours = self.g.k(crate::d3d12::descriptor::VIEW_TAG);
             let tagged = self.g.op(Op::IEqual, tb, &[tag, ours]);
             let null = self.g.k(crate::d3d12::descriptor::NULL_VIEW);
