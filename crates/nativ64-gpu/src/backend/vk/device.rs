@@ -529,10 +529,19 @@ impl Gpu {
         s.as_ref().map(|s| (s.pool, s.cb, s.fence))
     }
 
-    /// How many bytes of images the device should keep alive: 80% of the device-local heap
-    /// budget `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
-    /// device-local heap.
+    /// How many bytes of images the textures may fill: `IMAGE_BUDGET`, or what
+    /// `NATIV64_VRAM_BUDGET=<MiB>` says, never more than `device_budget`.
     pub(super) fn image_budget(&self) -> u64 {
+        static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked =
+            *ASKED.get_or_init(|| budget_of(std::env::var("NATIV64_VRAM_BUDGET").ok().as_deref()));
+        asked.unwrap_or(IMAGE_BUDGET).min(self.device_budget())
+    }
+
+    /// How many bytes of images the device can hold: 80% of the device-local heap budget
+    /// `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
+    /// device-local heap.
+    pub(super) fn device_budget(&self) -> u64 {
         let p = &self.mem_props;
         let heaps = &p.memory_heaps[..p.memory_heap_count as usize];
         let local = |h: &vk::MemoryHeap| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
@@ -580,6 +589,16 @@ impl Gpu {
                     .contains(flags)
         })
     }
+}
+
+/// The image budget when the environment sets none: with the pipelines, buffers and
+/// swapchain beside it, a 1080p run is meant to stay under 4 GiB of device memory.
+const IMAGE_BUDGET: u64 = 3 << 30;
+
+/// The budget a `NATIV64_VRAM_BUDGET` value (MiB) asks for; None when empty or not a number.
+fn budget_of(value: Option<&str>) -> Option<u64> {
+    let mib: u64 = value?.trim().parse().ok()?;
+    (mib > 0).then(|| mib.saturating_mul(1 << 20))
 }
 
 impl Drop for Gpu {
@@ -649,6 +668,14 @@ pub(super) unsafe fn wait_fence(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_budget_variable_is_a_count_of_mib() {
+        assert_eq!(super::budget_of(Some("2048")), Some(2 << 30));
+        for v in [None, Some(""), Some("0"), Some("2g")] {
+            assert_eq!(super::budget_of(v), None);
+        }
+    }
+
     use super::super::tests::gpu_or_skip;
     use super::*;
 
