@@ -572,3 +572,6 @@ ff038fbeac8f0301	s_mov_b32 s15, 0x1038fac
 08021cf102046000	image_gather4_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D
 28011cf101046000	image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
 18081cf101046000	image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_CUBE
+080f88f002046000	image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+280f88f001046000	image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+000f88f002046000	image_sample_d v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D

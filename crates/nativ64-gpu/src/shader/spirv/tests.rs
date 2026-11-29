@@ -3865,6 +3865,26 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_sample_d_samples_with_explicit_gradients() {
+        for sample in [
+            "image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            "image_sample_d v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_sample_d v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D",
+        ] {
+            let w = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            assert_eq!(count_op(&w, OP_SAMPLE_IMPLICIT), 0, "{sample}");
+            let at = insts(&w)
+                .into_iter()
+                .filter(|(op, _)| *op == OP_SAMPLE_EXPLICIT)
+                .collect::<Vec<_>>();
+            assert_eq!(at.len(), 1, "{sample}");
+            // result type, result, image, coordinate, ImageOperands Grad, dx, dy
+            assert_eq!(at[0].1.len(), 7, "{sample}");
+            assert_eq!(at[0].1[4], 4, "{sample}");
+        }
+    }
+
+    #[test]
     fn a_loaded_sampler_indexes_the_sampler_array() {
         let lines = ps_after(
             &[

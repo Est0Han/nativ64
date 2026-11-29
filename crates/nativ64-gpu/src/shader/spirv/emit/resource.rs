@@ -1311,8 +1311,11 @@ impl<'a> Tr<'a> {
             "image_sample_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
             "image_gather4_lz" => (true, true),
+            // explicit gradients, no level
+            "image_sample_d" => (true, false),
             _ => return Ok(None),
         };
+        let grad = name == "image_sample_d";
         let gather = name == "image_gather4_lz";
         let m = i.img;
         if m.a16 || m.d16 || m.tfe || m.lwe || m.unorm {
@@ -1330,8 +1333,17 @@ impl<'a> Tr<'a> {
             return bad("an image sample whose operands do not match its form");
         }
         let nlod = usize::from(name == "image_sample_l");
+        // the gradients: dx then dy, one component per dimension of the footprint
+        let ngrad = match (grad, m.dim) {
+            (false, _) => 0,
+            (true, 0) => 1,
+            (true, 1 | 5) => 2,
+            (true, 2) => 3,
+            // a cube's gradients are in face space, which is not decoded
+            (true, d) => return refuse(&format!("{name} on dimension {d}")),
+        };
         let addr = &c.srcs[ns - 3];
-        if addr.len() != ncoord as usize + nlod {
+        if addr.len() != ncoord as usize + nlod + 2 * ngrad {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let is_vertex = matches!(self.io(), StageIo::Vertex(_));
@@ -1384,7 +1396,7 @@ impl<'a> Tr<'a> {
         // the coordinates
         let tf = self.g.t_f32();
         let mut cs = Vec::new();
-        for &a in &addr[..ncoord as usize] {
+        for &a in &addr[2 * ngrad..2 * ngrad + ncoord as usize] {
             let bits = self.bits_of(a);
             cs.push(self.g.as_f32(bits));
         }
@@ -1405,6 +1417,24 @@ impl<'a> Tr<'a> {
             self.g.op(Op::ImageGather, v4, &[si, coord, comp])
         } else if !explicit {
             self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
+        } else if grad {
+            let mut d = [0; 2];
+            for (k, v) in d.iter_mut().enumerate() {
+                let mut comps = Vec::new();
+                for &a in &addr[k * ngrad..(k + 1) * ngrad] {
+                    let bits = self.bits_of(a);
+                    comps.push(self.g.as_f32(bits));
+                }
+                *v = if ngrad == 1 {
+                    comps[0]
+                } else {
+                    let tv = self.g.m.global(Op::TypeVector, None, &[tf, ngrad as u32]);
+                    self.g.op(Op::CompositeConstruct, tv, &comps)
+                };
+            }
+            // ImageOperands Grad
+            self.g
+                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 4, d[0], d[1]])
         } else {
             let lod = if zero_lod {
                 self.g.fconst(0.0)
