@@ -13,7 +13,8 @@
 //! Commits are not recorded as changes: a run that grew after its import (more pages committed
 //! next to it) is imported again, bigger, when a translate runs past the old import; the old
 //! import is kept (`retired`) until the next `sync`, since commands already recorded in the
-//! submission in progress name its buffer.
+//! submission in progress name its buffer; that `sync` reports its range as dropped, so the
+//! view records pointing into it are written again.
 //!
 //! shortcuts: a run is imported in windows of `WINDOW` (an access longer than the window gets
 //! its own import, so a driver limit on the allocation size surfaces as an import error,
@@ -155,8 +156,8 @@ fn import_cap() -> usize {
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
-    /// Imports replaced by a bigger one during the submission in progress.
-    retired: Vec<Import<'g>>,
+    /// Imports replaced by a bigger one during the submission in progress, by start.
+    retired: Vec<(usize, Import<'g>)>,
     /// Submissions that synced.
     epoch: u64,
     /// The ranges the last `sync` saw changed (the placed images over them go too).
@@ -248,12 +249,19 @@ impl<'g> GpuMemory<'g> {
     /// address in them: those are used (shaders read them through the view table every
     /// submission without a translate), so they stay.
     pub fn sync_keeping(&mut self, held: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) -> bool {
-        self.retired.clear();
+        // a replaced import goes now: what was translated into it (view records) has another
+        // device address, like a dropped one's, or it would keep naming freed memory
         self.dropped.clear();
+        let replaced = std::mem::take(&mut self.retired);
+        self.dropped
+            .extend(replaced.iter().map(|(s, i)| (*s, i.end)));
+        drop(replaced);
+        let replaced = !self.dropped.is_empty();
         self.epoch += 1;
         self.changed = table::take_gpu_changes();
-        let mut any = !self.changed.is_empty();
-        if any {
+        let changed = !self.changed.is_empty();
+        let mut any = changed || replaced;
+        if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
             self.changed = changes;
@@ -424,7 +432,7 @@ impl<'g> GpuMemory<'g> {
         }
         for s in old {
             if let Some(i) = self.imports.remove(&s) {
-                self.retired.push(i);
+                self.retired.push((s, i));
             }
         }
         self.imports.insert(
@@ -523,9 +531,16 @@ mod tests {
         let again = m.translate(a as u64 + 0x100, 16).unwrap();
         assert_eq!(again.buffer, grown.buffer);
         assert_eq!(grown.address - again.address, 0x50000 - 0x100);
-        // the next submission lets the old import go
-        m.sync();
+        // the next submission lets the old import go, reported as dropped: a view record
+        // translated into it names freed memory until it is written again
+        assert!(m.sync(), "a replaced import is a change");
         assert_eq!(m.retired(), 0);
+        let old = (a + 0x100, a + 0x110);
+        assert!(
+            m.dropped().iter().any(|&(s, e)| s <= old.0 && old.1 <= e),
+            "{:x?}",
+            m.dropped()
+        );
         table::release(a).unwrap();
         m.sync();
     }
