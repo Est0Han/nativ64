@@ -112,19 +112,29 @@ impl<'g> VkBackend<'g> {
             self.dump_targets();
         }
         let Some(win) = window else { return };
+        let source_format = self.images[&resource]
+            .as_ref()
+            .expect("a colour image")
+            .info
+            .format;
         if !self.swapchains.contains_key(&win.hwnd) {
-            let sc = match self.gpu.create_swapchain(win.surface, win.size) {
-                Ok(sc) => Some(sc),
-                Err(e) => {
-                    log_once(format!("no swapchain for the window: {e}"));
-                    None
-                }
-            };
+            let sc =
+                match self
+                    .gpu
+                    .create_swapchain_for_format(win.surface, win.size, source_format)
+                {
+                    Ok(sc) => Some(sc),
+                    Err(e) => {
+                        log_once(format!("no swapchain for the window: {e}"));
+                        None
+                    }
+                };
             self.swapchains.insert(win.hwnd, sc);
         }
         let Some(Some(sc)) = self.swapchains.get_mut(&win.hwnd) else {
             return;
         };
+        sc.set_source_format(source_format);
         sc.resize(win.size.0, win.size.1);
         // The source region: the rectangle clamped to the image, or all of it.
         let r = rect
