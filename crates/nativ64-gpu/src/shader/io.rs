@@ -120,6 +120,8 @@ pub struct PsAttr {
     pub flat: bool,
     pub linear: bool,
     pub fp16: bool,
+    /// Two 16-bit values per dword (two signature rows share one input).
+    pub pack2: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,7 +393,8 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
                     default: i.default,
                     flat: i.flags & 1 != 0,
                     linear: i.flags & 2 != 0,
-                    fp16: i.flags & 0x18 != 0,
+                    fp16: i.flags & 8 != 0,
+                    pack2: i.flags & 0x10 != 0,
                 },
             )
         })

@@ -13,7 +13,7 @@ use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{Enc, Operand, Slot};
 use crate::shader::io::{Class, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
-use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
+use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
 
 /// How a pixel input is interpolated: `(flat, no perspective, centroid, sample)`.
 type Mode = (bool, bool, bool, bool);
@@ -720,9 +720,6 @@ impl<'a> Tr<'a> {
         let StageIo::Pixel(ps) = self.io() else {
             return unsupported(name);
         };
-        if name.contains("f16") {
-            return unsupported(name);
-        }
         let dst = c.inst.dsts.first().map(|d| d.0);
         if name == "v_interp_p2_f32" {
             let old = c.imps.iter().find(|(r, _)| Some(*r) == dst);
@@ -734,14 +731,32 @@ impl<'a> Tr<'a> {
         let Some((attr, chan)) = attr_of(i) else {
             return bad("an interpolation without its attribute");
         };
+        // bit 8 of the attribute field: the upper half of a packed pair of f16 inputs
+        let high = i
+            .info
+            .slots
+            .iter()
+            .position(|s| matches!(s, Slot::Attr))
+            .and_then(|k| match i.operands.get(k)? {
+                Operand::Imm(v) => Some(v >> 8 & 1 != 0),
+                _ => None,
+            });
+        if i.enc != Enc::Vintrp && high != Some(false) {
+            return unsupported("the high half of a packed f16 pixel input");
+        }
         let Some(a) = ps.attrs.get(&attr) else {
             return unsupported("interpolation of an attribute the stage data does not list");
         };
         if a.usage != 6 {
             return unsupported("a pixel input that is not a generic attribute");
         }
-        if a.fp16 {
-            return unsupported("a half-precision pixel input");
+        if a.pack2 {
+            return unsupported("a packed pair of half-precision pixel inputs");
+        }
+        // an unpacked 16-bit input keeps one value in the low half of each dword, which the
+        // host passes as an f32: only the f16 forms read it (`high` named no value)
+        if a.fp16 && !name.ends_with("_f16") {
+            return unsupported("a half-precision pixel input read in 32 bits");
         }
         let mode = if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {
@@ -769,7 +784,30 @@ impl<'a> Tr<'a> {
             }
         };
         let bits = self.attr_value(attr, a, mode, chan)?;
-        Ok(Opd::V(bits))
+        if name != "v_interp_p2_f16" {
+            // `p1ll` / `p1lv` only start the sum `p2_f16` completes
+            return Ok(Opd::V(bits));
+        }
+        // the sum, as f16, in the half of the destination `op_sel[3]` names; the other half
+        // stays as it was
+        let m = i.mods;
+        if m.clamp || m.omod != 0 {
+            return unsupported("v_interp_p2_f16 with a clamp or an output modifier");
+        }
+        let Some(&(_, old)) = c.imps.iter().find(|(r, _)| Some(*r) == dst) else {
+            return bad("v_interp_p2_f16 without the old value of its destination");
+        };
+        let old = self.bits_of(old);
+        let h = self.g.pack_half(bits);
+        let (keep, new) = if m.opsel & 8 != 0 {
+            let sixteen = self.g.k(16);
+            (0xffff, self.g.ibin(IBin::Shl, h, sixteen))
+        } else {
+            (0xffff_0000, h)
+        };
+        let mask = self.g.k(keep);
+        let kept = self.g.ibin(IBin::And, old, mask);
+        Ok(Opd::V(self.g.ibin(IBin::Or, kept, new)))
     }
 
     // -----------------------------------------------------------------------------------

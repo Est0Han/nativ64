@@ -585,6 +585,15 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
 
+**As built (8, f16 interpolation)** (`spirv/emit/stage.rs`, `io::PsAttr::pack2`):
+`v_interp_p1ll_f16` / `p1lv_f16` only start the sum; `v_interp_p2_f16` reads the attribute as an
+f32 `Input`, rounds it to f16 and writes the half `op_sel[3]` names, the other half keeping the
+destination's old value. Refused: the high half of the attribute (bit 8 of the attribute
+field), a clamp or output modifier, 16-bit inputs packed in pairs (`pack2`, flag 0x10: two
+signature rows in one input, needs linking to 16-bit vertex outputs) and 32-bit reads of a
+16-bit input. **Corpus: no change** (valid 6903 on 32): every blocked program uses packed pairs
+(ps 1105, plus 422 reading the high half), so the next blocker is the packed pair.
+
 ### Wave64 on narrower subgroups
 
 A subgroup operation covers the invocations of one host subgroup. On 32 lanes a 64-lane sum

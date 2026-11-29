@@ -2839,13 +2839,23 @@ pub(crate) mod stage {
     }
 
     fn ps_blob_with(spi: u32, lines: &[&str], extra: impl FnOnce(&mut [u8])) -> ParsedShader {
+        ps_blob_attr0(spi, lines, 0, extra)
+    }
+
+    /// `ps_blob_with` with the flags byte of attribute 0.
+    fn ps_blob_attr0(
+        spi: u32,
+        lines: &[&str],
+        flags0: u8,
+        extra: impl FnOnce(&mut [u8]),
+    ) -> ParsedShader {
         blob(
             false,
             &prog(lines),
             sigs(),
             sig(&[("SV_Target", 0, 64, 0, 0xf)]),
             |p, e| {
-                let rows = [(1u8, 0u8, 0u8), (2, 1, 1), (4, 2, 0)];
+                let rows = [(1u8, 0u8, flags0), (2, 1, 1), (4, 2, 0)];
                 for (k, (row, attr, flags)) in rows.into_iter().enumerate() {
                     p[e + 0x24 + 8 * k..e + 0x24 + 8 * k + 8]
                         .copy_from_slice(&[6, row, 0xf, attr, 0, 0, 1, flags]);
@@ -2933,6 +2943,36 @@ pub(crate) mod stage {
         assert_eq!(count(&w, NO_PERSPECTIVE, &[]), 0);
         assert_eq!(count(&w, LOCATION, &[0]), 2);
         assert_eq!(count(&w, LOCATION, &[1]), 1);
+    }
+
+    #[test]
+    fn f16_interpolation_rounds_the_input_into_the_half_it_names() {
+        // p1ll starts the sum, p2 ends it: the f16 of the attribute in the low half of v3, or
+        // in the high half with `op_sel[3]`, the other half keeping v3 as it was
+        for (p2, shl) in [
+            ("v_interp_p2_f16 v3, v1, attr0.x, v3", false),
+            ("v_interp_p2_f16 v3, v1, attr0.x, v3 op_sel:[0,0,0,1]", true),
+        ] {
+            let lines = [
+                "s_mov_b32 m0, s10",
+                "v_interp_p1ll_f16 v3, v0, attr0.x",
+                p2,
+                "exp mrt0, v3, v3, v3, v3 done",
+            ];
+            let w = translate(&ps_blob(0x2, &lines), None);
+            // the input is read as an f32 and converted: one input at location 0
+            assert_eq!(count(&w, LOCATION, &[0]), 2);
+            // OpShiftLeftLogical (196) only for the high half
+            assert_eq!(insts(&w).iter().any(|(op, _)| *op == 196), shl);
+            // the same input flagged 16-bit (one value per dword) reads alike; packed in
+            // pairs it is refused
+            let flagged = |flags: u8| ps_blob_attr0(0x2, &lines, flags, |_| {});
+            validate(&translate(&flagged(8), None));
+            match io::translate_stage(&flagged(0x18), &[], None, 64) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert_eq!(u.chunk, 8),
+                r => panic!("{:?}", r.map(|t| t.words.len())),
+            }
+        }
     }
 
     #[test]
