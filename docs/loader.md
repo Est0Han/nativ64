@@ -67,7 +67,10 @@ executable without any compatibility layer, and runs its entry point.
 SIGSEGV/SIGILL/SIGBUS/SIGFPE/SIGTRAP (an `int3`) in guest code (handled on a sigaltstack, see `fault.rs`) prints the
 signal, fault address, RIP and `image+0xOFFSET` when RIP is inside the image, then exits 139. In guest code (and `NATIV64_NO_SEH` unset) the fault first becomes a Windows exception
 (docs/seh.md); only an unhandled one prints that report. A
-trap stub aborts (SIGABRT). `nativ64-run --check <exe>` only maps and binds, printing the base,
+trap stub aborts (SIGABRT). Each guest thread, including its main thread, owns a 64 KiB
+alternate signal stack through a TLS guard. At thread exit the guard disables the stack
+before unmapping it; repeated setup calls reuse the same stack.
+`nativ64-run --check <exe>` only maps and binds, printing the base,
 entry point, section count and import statistics, the first 20 unresolved imports, the loaded
 package DLLs (base, path, import and unresolved counts) and the unresolved imports per module
 for the exe and each DLL.
@@ -122,5 +125,4 @@ Other Zen-only instructions are reported as faults, not emulated, until a title 
 - Package DLLs: `DLL_PROCESS_DETACH`, `FreeLibrary` reference
   counts, forwarder cycles between DLLs (the module still loading binds to nativ64), the
   `image+0xOFF` fault report for DLL addresses.
-- `ExitThread` is not implemented (only `_endthreadex`); each guest thread leaks its 64 KiB
-  signal stack.
+- `ExitThread` is not implemented (only `_endthreadex`).

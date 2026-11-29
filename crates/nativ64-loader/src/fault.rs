@@ -531,34 +531,96 @@ fn start_trace_trigger() {
         });
 }
 
-/// Gives the calling thread an alternate signal stack (leaked: it lives as long as the thread).
+struct AltStack {
+    mem: *mut libc::c_void,
+    #[cfg(test)]
+    drops: Option<std::sync::Arc<AtomicUsize>>,
+}
+
+impl Drop for AltStack {
+    fn drop(&mut self) {
+        // Only this thread can change its altstack. Never unmap a stack that is still
+        // enabled: disabling fails if teardown somehow runs on the alternate stack.
+        // Handlers never access this guard; signals after SS_DISABLE use the normal stack.
+        let mut current: libc::stack_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigaltstack(std::ptr::null(), &mut current) } != 0 {
+            return;
+        }
+        if current.ss_sp == self.mem && current.ss_flags & libc::SS_DISABLE == 0 {
+            let disabled = libc::stack_t {
+                ss_sp: std::ptr::null_mut(),
+                ss_flags: libc::SS_DISABLE,
+                ss_size: 0,
+            };
+            if unsafe { libc::sigaltstack(&disabled, std::ptr::null_mut()) } != 0 {
+                return;
+            }
+        }
+        // If another stack replaced ours, leave that stack enabled and free only ours.
+        let result = unsafe { libc::munmap(self.mem, ALT_STACK) };
+        #[cfg(test)]
+        if result == 0 {
+            if let Some(drops) = &self.drops {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = result;
+    }
+}
+
+thread_local! {
+    static THREAD_ALT_STACK: std::cell::RefCell<Option<AltStack>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Gives the calling thread an alternate signal stack, freed at thread exit.
+/// Repeated calls keep the existing stack, including on the guest's main thread.
 pub fn setup_thread() {
-    let i = THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
-    if i < MAX_THREADS {
-        THREAD_TIDS[i].store(
-            unsafe { libc::syscall(libc::SYS_gettid) } as u64,
-            Ordering::Relaxed,
-        );
-    }
-    let mem = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            ALT_STACK,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if mem == libc::MAP_FAILED {
-        return;
-    }
-    let ss = libc::stack_t {
-        ss_sp: mem,
-        ss_flags: 0,
-        ss_size: ALT_STACK,
-    };
-    unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) };
+    // A later TLS destructor may call us after this guard has already been destroyed.
+    let _ = THREAD_ALT_STACK.try_with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if stack.is_some() {
+            return;
+        }
+        let mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ALT_STACK,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mem == libc::MAP_FAILED {
+            return;
+        }
+        let ss = libc::stack_t {
+            ss_sp: mem,
+            ss_flags: 0,
+            ss_size: ALT_STACK,
+        };
+        if unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) } != 0 {
+            unsafe { libc::munmap(mem, ALT_STACK) };
+            return;
+        }
+        *stack = Some(AltStack {
+            mem,
+            #[cfg(test)]
+            drops: None,
+        });
+        // The sampler uses append-only indices, not a live-thread count. Reclaiming
+        // slots needs a separate protocol with its concurrent snapshots.
+        let i = THREAD_COUNT.fetch_add(1, Ordering::AcqRel);
+        if i < MAX_THREADS {
+            THREAD_TIDS[i].store(
+                unsafe { libc::syscall(libc::SYS_gettid) } as u64,
+                Ordering::Relaxed,
+            );
+        }
+    });
 }
 
 /// Exits with status 124 after `secs` seconds (0 disables).
@@ -876,6 +938,46 @@ fn in_guest_code(rip: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alternate_stacks_are_freed_at_thread_exit() {
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        for batch in 0..4 {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let drops = drops.clone();
+                    std::thread::spawn(move || {
+                        setup_thread();
+                        let mut installed: libc::stack_t = unsafe { std::mem::zeroed() };
+                        assert_eq!(
+                            unsafe { libc::sigaltstack(std::ptr::null(), &mut installed) },
+                            0
+                        );
+                        assert_eq!(installed.ss_flags & libc::SS_DISABLE, 0);
+                        assert_eq!(installed.ss_size, ALT_STACK);
+                        THREAD_ALT_STACK.with(|stack| {
+                            let mut stack = stack.borrow_mut();
+                            let guard = stack.as_mut().expect("alternate stack installed");
+                            assert_eq!(installed.ss_sp, guard.mem);
+                            guard.drops = Some(drops);
+                        });
+                        setup_thread();
+                        let mut again: libc::stack_t = unsafe { std::mem::zeroed() };
+                        assert_eq!(
+                            unsafe { libc::sigaltstack(std::ptr::null(), &mut again) },
+                            0
+                        );
+                        assert_eq!(again.ss_sp, installed.ss_sp);
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            // Count successful munmaps by these guards only, independent of other tests.
+            assert_eq!(drops.load(Ordering::Relaxed), (batch + 1) * 8);
+        }
+    }
 
     /// Runs the emulator on `code` placed after `back` padding bytes, with `rip` standing for
     /// `code[back..]`.
