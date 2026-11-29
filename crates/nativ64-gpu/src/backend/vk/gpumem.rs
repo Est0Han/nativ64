@@ -238,7 +238,16 @@ impl<'g> GpuMemory<'g> {
 
     /// Drops the imports overlapping a range the memory table or a heap recorded as changed.
     /// Called with the GPU idle. True when anything changed (device addresses may differ now).
+    #[cfg(test)]
     pub fn sync(&mut self) -> bool {
+        self.sync_keeping(|_| Vec::new())
+    }
+
+    /// `sync`, where `held` gets the `(start, end)` ranges of the imports about to go for being
+    /// idle (in address order) and answers, one flag each, whether a record still holds an
+    /// address in them: those are used (shaders read them through the view table every
+    /// submission without a translate), so they stay.
+    pub fn sync_keeping(&mut self, held: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) -> bool {
         self.retired.clear();
         self.dropped.clear();
         self.epoch += 1;
@@ -249,8 +258,29 @@ impl<'g> GpuMemory<'g> {
             self.forget(&changes);
             self.changed = changes;
         }
+        self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
         any
+    }
+
+    /// Marks used the imports idle for more than `idle` submissions that `held` says a record
+    /// still points into.
+    fn keep_held(&mut self, idle: u64, held: impl FnOnce(&[(usize, usize)]) -> Vec<bool>) {
+        let epoch = self.epoch;
+        let idle: Vec<(usize, usize)> = self
+            .imports
+            .iter()
+            .filter(|(_, i)| epoch - i.used > idle)
+            .map(|(&s, i)| (s, i.end))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        for ((s, _), keep) in idle.iter().zip(held(&idle)) {
+            if let Some(i) = self.imports.get_mut(s).filter(|_| keep) {
+                i.used = epoch;
+            }
+        }
     }
 
     pub fn forget(&mut self, changes: &[(usize, usize)]) {
@@ -547,6 +577,36 @@ mod tests {
             m.translate(busy, 4).unwrap();
         }
         assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn an_idle_import_a_record_points_into_stays() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 2 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 2 * WINDOW);
+        let held = (a + 8) as u64;
+        let first = m.translate(held, 4).unwrap();
+        m.translate((a + WINDOW + 8) as u64, 4).unwrap();
+        assert_eq!(m.imports(), 2);
+        // neither is translated again; a record holds the first one's address
+        let mut asked = Vec::new();
+        for _ in 0..=IDLE_SUBMISSIONS + 1 {
+            m.sync_keeping(|idle| {
+                asked.extend_from_slice(idle);
+                idle.iter().map(|&(s, e)| s <= a + 8 && a + 8 < e).collect()
+            });
+        }
+        assert_eq!(m.imports(), 1, "the import nobody points into went");
+        assert_eq!(asked.len(), 2, "each idle import was asked about once");
+        assert_eq!(
+            m.translate(held, 4).unwrap(),
+            first,
+            "the held one was kept"
+        );
         table::release(a).unwrap();
         m.sync();
     }

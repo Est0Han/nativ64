@@ -652,6 +652,29 @@ impl<'g> ViewTable<'g> {
         }
     }
 
+    /// Per title range `(start, end)` (in address order, not overlapping), whether a record
+    /// points into it.
+    pub fn points_into(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
+        let mut hit = vec![false; ranges.len()];
+        for &(a, b) in &self.spans {
+            if a >= b {
+                continue;
+            }
+            // the ranges starting before `b`; those ending past `a` overlap (ends are in
+            // order too, the ranges not overlapping)
+            let n = ranges.partition_point(|&(s, _)| (s as u64) < b);
+            for (h, _) in hit[..n]
+                .iter_mut()
+                .zip(&ranges[..n])
+                .rev()
+                .take_while(|(_, &(_, e))| e as u64 > a)
+            {
+                *h = true;
+            }
+        }
+        hit
+    }
+
     fn grow(&mut self, need: usize) -> Result<()> {
         if need <= self.capacity {
             return Ok(());

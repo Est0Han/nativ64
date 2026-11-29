@@ -209,13 +209,19 @@ impl<'g> DrawState<'g> {
         }
     }
 
-    /// Before a submission: drops the imports of memory that changed (and the view records
-    /// that held their addresses) and makes room in the arena for `draws` draws. The arena is
+    /// Before a submission: drops the imports of memory that changed or that nothing used for
+    /// a while (and the view records that held their addresses; an import a record still points
+    /// into is in use) and makes room in the arena for `draws` draws. The arena is
     /// kept from one submission to the next and grows by doubling when a submission needs more;
     /// it is made here, before the submission's images take the memory.
     pub(super) fn begin(&mut self, draws: usize) {
         let t = super::profile::start();
-        if self.mem.sync() {
+        let views = &self.views;
+        let synced = self.mem.sync_keeping(|idle| match views {
+            Some(v) => v.points_into(idle),
+            None => vec![false; idle.len()],
+        });
+        if synced {
             if let Some(v) = &mut self.views {
                 super::profile::count(
                     super::profile::Count::Dropped,
