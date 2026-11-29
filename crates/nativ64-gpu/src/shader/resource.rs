@@ -130,6 +130,51 @@ pub fn unified_typed(format: u8) -> u32 {
     }
 }
 
+/// Legacy V# DFMT/NFMT field when RESOURCE_LEVEL (word 3 bit 24) is zero.
+/// Scaled, alternate SNORM and layouts without a typed decoder remain unsupported.
+pub fn legacy_typed(field: u8) -> u32 {
+    let numeric = match field & 7 {
+        0 => 0,
+        1 => 1,
+        4 => 2,
+        5 => 3,
+        7 => 4,
+        _ => return 0,
+    };
+    let (n, log2) = match field >> 3 {
+        1 => (1, 0),
+        2 => (1, 1),
+        3 => (2, 0),
+        4 => (1, 2),
+        5 => (2, 1),
+        9 => (4, PACKED),
+        10 => (4, 0),
+        11 => (2, 2),
+        12 => (4, 1),
+        13 => (3, 2),
+        14 => (4, 2),
+        _ => return 0,
+    };
+    if (numeric == 4 && log2 != 1 && log2 != 2) || (log2 == 2 && numeric < 2) {
+        return 0;
+    }
+    typed_code(n, log2, numeric)
+}
+
+/// RDNA DST_SEL fields corresponding to a D3D12 shader component mapping.
+/// Selectors 0/1 are constants; 4..7 select the decoded x/y/z/w components.
+pub fn buffer_selectors(mapping: u32) -> u32 {
+    (0..4).fold(0, |word, j| {
+        let sel = match mapping >> (3 * j) & 7 {
+            c @ 0..=3 => c + 4,
+            4 => 0,
+            5 => 1,
+            _ => 0, // reserved
+        };
+        word | sel << (3 * j)
+    })
+}
+
 /// The [`typed_code`] of a DXGI format (typed buffer views).
 pub fn dxgi_typed(format: u32) -> u32 {
     // (first format of a family, components, log2 bytes)
@@ -202,6 +247,33 @@ pub struct Translated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_numeric_fields_match_unified_buffer_formats() {
+        for (dfmt, nfmt, unified) in [
+            (10, 0, 56),
+            (10, 1, 57),
+            (10, 4, 60),
+            (10, 5, 61),
+            (4, 7, 22),
+            (9, 0, 50),
+            (2, 7, 13),
+        ] {
+            assert_eq!(legacy_typed(dfmt << 3 | nfmt), unified_typed(unified));
+        }
+        assert_eq!(legacy_typed(10 << 3 | 7), 0, "8-bit float is not supported");
+        assert_eq!(legacy_typed(2 << 3 | 2), 0, "scaled is not supported");
+    }
+
+    #[test]
+    fn buffer_view_selectors_preserve_constants_and_channel_order() {
+        assert_eq!(buffer_selectors(0x1688), 0xfac);
+        // (w, 0, x, 1), including alpha references and both constants.
+        assert_eq!(
+            buffer_selectors(0x1000 | 3 | 4 << 3 | 5 << 9),
+            7 | 4 << 6 | 1 << 9
+        );
+    }
 
     #[test]
     fn decodes_a_console_compiled_sampler() {

@@ -8,8 +8,8 @@
 //!   and adds, per list of static samplers a pipeline pair uses, a set 1 of immutable samplers
 //!   and the pipeline layout with it (`Bindless::layouts`).
 //! * `ViewTable`: one 32-byte record per descriptor-registry index (`descriptor::VIEWS`),
-//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 element, u32 0}`
-//!   (`element`: the typed decoding of the format, `shader::resource::typed_code`), in a
+//!   `{u32 kind, u32 dxgi format, u64 address, u32 size, u32 stride, u32 element, u32 dst_sel}`
+//!   (`dst_sel`: the four RDNA component selectors; `element`: the typed decoding of the format, `shader::resource::typed_code`), in a
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
 //!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
 //!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
@@ -28,7 +28,7 @@ use super::textures::placed_desc;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
-use crate::shader::resource::{dxgi_typed, typed_bytes, SamplerDesc};
+use crate::shader::resource::{buffer_selectors, dxgi_typed, typed_bytes, SamplerDesc};
 use ash::vk;
 use std::collections::HashMap;
 
@@ -447,6 +447,14 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
                 r[16..20].copy_from_slice(&size.to_le_bytes());
                 r[20..24].copy_from_slice(&stride.to_le_bytes());
                 r[24..28].copy_from_slice(&dxgi_typed(format).to_le_bytes());
+                let mapping = match view {
+                    View::Shader(_, Some(w)) => w[2],
+                    View::Placed(false, _, w) => w[2],
+                    _ => 0x1688,
+                };
+                // a mapping without the "explicit" tag (bits 12 and up = 1) is the identity
+                let mapping = if mapping >> 12 != 1 { 0x1688 } else { mapping };
+                r[28..32].copy_from_slice(&buffer_selectors(mapping).to_le_bytes());
                 Rec::Buffer(r, (address, address.saturating_add(len)))
             }
         },
@@ -914,6 +922,7 @@ mod tests {
         let r = table.buf.read(index_of(srv) * RECORD, RECORD);
         assert_eq!(u32_at(&r, 0), 1, "a buffer view is kind 1");
         assert_eq!(u64_at(&r, 8), first + 32);
+        assert_eq!(u32_at(&r, 28), 0xfac);
         assert_eq!((u32_at(&r, 16), u32_at(&r, 20)), (128, 16));
         let r = table.buf.read(index_of(cbv) * RECORD, RECORD);
         assert_eq!(

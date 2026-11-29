@@ -3592,9 +3592,12 @@ pub(crate) mod stage {
     }
 
     fn cs_blob(lines: &[&str], c: &CsSpec) -> ParsedShader {
-        let code = prog(lines);
+        cs_program(&prog(lines), c)
+    }
+
+    fn cs_program(code: &[u8], c: &CsSpec) -> ParsedShader {
         let mut p = crate::shader::native::tests::payload_all(false, false, true, false);
-        p[CODE_AT..CODE_AT + code.len()].copy_from_slice(&code);
+        p[CODE_AT..CODE_AT + code.len()].copy_from_slice(code);
         p[CS_AT..CS_AT + 8].copy_from_slice(&(CODE_AT as u64).to_le_bytes());
         p[CS_AT + 8..CS_AT + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
         put32(&mut p, CS_AT + 0x14, c.flags);
@@ -3879,7 +3882,7 @@ pub(crate) mod stage {
             "buffer_store_dwordx4 v[4:7], off, s[12:15], 0",
             "tbuffer_load_format_xy v[8:9], off, s[12:15], 0 format:[BUF_FMT_16_16_SNORM] offset:256",
             "buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:16",
-            "s_mov_b32 s15, 0x38fac",
+            "s_mov_b32 s15, 0x1038fac",
             "buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256",
             "s_mov_b32 s15, 0x11014fac",
             "buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32",
@@ -3935,6 +3938,94 @@ pub(crate) mod stage {
         // halves -256 and -32768 over 32767, clamped to -1
         near(4, -256.0 / 32767.0);
         near(5, -1.0);
+    }
+
+    #[test]
+    fn typed_buffer_dst_sel_selects_channels_and_numeric_constants() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Unified UNORM, SNORM, UINT, SINT, FLOAT. (w, 1, 0, x), including missing w.
+        for (format, raw, expected) in [
+            (
+                56,
+                0x80402010,
+                [
+                    (128.0f32 / 255.0).to_bits(),
+                    1.0f32.to_bits(),
+                    0,
+                    (16.0f32 / 255.0).to_bits(),
+                ],
+            ),
+            (
+                57,
+                0x80402010,
+                [
+                    (-1.0f32).to_bits(),
+                    1.0f32.to_bits(),
+                    0,
+                    (16.0f32 / 127.0).to_bits(),
+                ],
+            ),
+            (60, 0x80402010, [128, 1, 0, 16]),
+            (61, 0x80402010, [(-128i32) as u32, 1, 0, 16]),
+            (
+                22,
+                0.25f32.to_bits(),
+                [1.0f32.to_bits(), 1.0f32.to_bits(), 0, 0.25f32.to_bits()],
+            ),
+        ] {
+            for field in [
+                format | 1 << 12,
+                match format {
+                    56 => 10 << 3,
+                    57 => 10 << 3 | 1,
+                    60 => 10 << 3 | 4,
+                    61 => 10 << 3 | 5,
+                    22 => 4 << 3 | 7,
+                    _ => unreachable!(),
+                },
+            ] {
+                let word = field << 12 | 7 | 1 << 3 | 4 << 9;
+                let mut lines = CS_BUFFER.to_vec();
+                lines.extend([
+                    "v_mov_b32 v2, 0x8000ff00",
+                    "buffer_store_dword v2, off, s[12:15], 0 offset:256",
+                    "s_mov_b32 s15, 0x38fac",
+                    "buffer_load_format_xyzw v[10:13], off, s[12:15], 0 offset:256",
+                    "s_mov_b32 s15, 0x11014fac",
+                    "buffer_store_dwordx4 v[10:13], off, s[12:15], 0 offset:32",
+                ]);
+                // Change only the literal of two known instruction encodings.
+                let mut code = prog(&lines);
+                for (instruction, literal) in [
+                    ("v_mov_b32 v2, 0x8000ff00", raw),
+                    ("s_mov_b32 s15, 0x38fac", word),
+                ] {
+                    let encoded = encoding(instruction);
+                    let at = code
+                        .windows(encoded.len())
+                        .position(|w| w == encoded)
+                        .unwrap();
+                    put32(&mut code, at + 4, literal);
+                }
+                let t = translate_full(&cs_program(&code, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+                let Some(g) = gpu else { continue };
+                let (out, _) = g
+                    .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 272)
+                    .unwrap();
+                for j in 0..4 {
+                    if format == 56 || format == 57 {
+                        let want = f32::from_bits(expected[j]);
+                        assert!(
+                            (f32::from_bits(out[8 + j]) - want).abs() < 1e-6,
+                            "format {format}, channel {j}"
+                        );
+                    } else {
+                        assert_eq!(out[8 + j], expected[j], "format {format}, channel {j}");
+                    }
+                }
+            }
+        }
     }
 
     // ---- Mesh (chunk 9b): synthetic mesh blobs, never game bytes ----

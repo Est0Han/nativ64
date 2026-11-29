@@ -17,7 +17,7 @@ use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::Enc;
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
-use crate::shader::resource::{unified_typed, SamplerDesc, PACKED};
+use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
 
@@ -748,20 +748,47 @@ impl<'a> Tr<'a> {
         let (twelve, mask) = (self.g.k(12), self.g.k(0x7f));
         let x = self.g.op(Op::ShiftRightLogical, tu, &[w3, twelve]);
         let format = self.g.op(Op::BitwiseAnd, tu, &[x, mask]);
+        let (level_bit, legacy_base) = (self.g.k(1 << 24), self.g.k(128));
+        let level = self.g.op(Op::BitwiseAnd, tu, &[w3, level_bit]);
+        let tb = self.g.t_bool();
+        let zero = self.g.k(0);
+        let unified = self.g.op(Op::INotEqual, tb, &[level, zero]);
+        let legacy = self.g.op(Op::IAdd, tu, &[format, legacy_base]);
+        let format = self.g.select(unified, format, legacy);
         let p = self.g.t_ptr(StorageClass::Private, tu);
         let a = self.g.op(Op::AccessChain, p, &[table, format]);
         Ok(self.g.load(tu, a))
     }
 
-    /// The element decoding of every unified format, a constant array.
+    /// DST_SEL from the original V# or the registered D3D12 view's component mapping.
+    fn resource_selectors(&mut self, rsrc: &[Src], vals: &[Opd<Gen>]) -> R<u32> {
+        let loaded =
+            matches!(rsrc.first(), Some(Src::Val(v)) if self.res().analysis.loaded.contains(v));
+        if loaded {
+            let index = self.bits_of(vals[0]);
+            let rec = self.record(index);
+            let at = self.add_k64(rec, 28);
+            return Ok(self.bda_u32(at));
+        }
+        let Some(&w3) = vals.get(3) else {
+            return bad("a buffer resource of fewer than four dwords");
+        };
+        Ok(self.bits_of(w3))
+    }
+
+    /// Unified and legacy element decodings, selected by RESOURCE_LEVEL.
     fn format_table(&mut self) -> u32 {
         if let Some(v) = self.res().formats {
             return v;
         }
         let tu = self.g.t_u32();
-        let n = self.g.k(128);
+        let n = self.g.k(256);
         let arr = self.g.m.global(Op::TypeArray, None, &[tu, n]);
-        let codes: Vec<u32> = (0..128).map(|f| self.g.k(unified_typed(f))).collect();
+        let codes: Vec<u32> = (0..128)
+            .map(unified_typed)
+            .chain((0..128).map(legacy_typed))
+            .map(|code| self.g.k(code))
+            .collect();
         let init = self.g.m.global(Op::ConstantComposite, Some(arr), &codes);
         let p = self.g.t_ptr(StorageClass::Private, arr);
         let var = self.g.m.global_var(p, StorageClass::Private, Some(init));
@@ -1069,8 +1096,37 @@ impl<'a> Tr<'a> {
             } else {
                 self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
+            // Decode before swizzling: even an x-only load can select w or a constant.
+            let selectors = self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
+            let mut decoded = Vec::new();
+            for j in 0..4 {
+                decoded.push(self.typed_load(&buf, off, base, format, j, c.active)?);
+            }
+            let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+            let vector = self.g.op(Op::CompositeConstruct, tv, &decoded);
+            let (zero, one, three, four, seven) = (
+                self.g.k(0),
+                self.g.k(1),
+                self.g.k(3),
+                self.g.k(4),
+                self.g.k(7),
+            );
+            let six = self.g.k(6);
+            let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
+            let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
+            let float_one = self.g.k(1.0f32.to_bits());
+            let constant_one = self.g.select(integer, one, float_one);
             for j in 0..n {
-                let v = self.typed_load(&buf, off, base, format, j as u32, c.active)?;
+                let shift = self.g.k(3 * j as u32);
+                let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
+                let sel = self.g.op(Op::BitwiseAnd, tu, &[sel, seven]);
+                let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
+                let channel = self.g.op(Op::VectorExtractDynamic, tu, &[vector, index]);
+                let is_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sel, four]);
+                let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
+                let constant = self.g.select(is_one, constant_one, zero);
+                let v = self.g.select(is_channel, channel, constant);
                 out.push(self.lane_result(c, j, v));
             }
             return Ok(Some(out));
