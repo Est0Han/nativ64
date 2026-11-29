@@ -650,14 +650,14 @@ impl<'g> VkBackend<'g> {
         };
         let ptr = self.draw.list.pipeline;
         if ptr == 0 {
-            return skip(Skip::Pipeline("no pipeline bound".into()));
+            return skip(Skip::State("no pipeline bound".into()));
         }
         // SAFETY: the pointer was recorded from a live pipeline object of ours.
         let Some(pd) = (unsafe { pipeline_data(ptr) }) else {
-            return skip(Skip::Pipeline("the bound object is not a pipeline".into()));
+            return skip(Skip::State("the bound object is not a pipeline".into()));
         };
         if pd.graphics.is_none() || pd.stages.iter().any(|s| s.name == "mesh") != mesh {
-            return skip(Skip::Pipeline(
+            return skip(Skip::State(
                 "the bound pipeline does not match the draw kind".into(),
             ));
         }
@@ -1446,7 +1446,7 @@ pub(super) mod tests {
         };
         let not_memory = vec![0u8; 64];
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
-        // no pipeline at all
+        // no pipeline at all (a state skip)
         list.push(draw(3));
         // a pipeline that reads a texture through a descriptor table nobody set
         list.extend(state(images, handle));
@@ -1478,7 +1478,7 @@ pub(super) mod tests {
                 s.draw_skips.target,
                 s.draw_skips.state
             ),
-            (1, 2, 1, 1)
+            (0, 2, 1, 2)
         );
         let r = b.read_back(target).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == BLUE), "nothing was drawn");

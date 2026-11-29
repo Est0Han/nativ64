@@ -275,7 +275,7 @@ fn mesh_refusals_are_counted_by_reason() {
     let mut b = VkBackend::new(&g);
     let target = rtv(texture(8, 8, 28, 1));
     let pipe = pipeline(&mesh_blob(), false, false);
-    b.execute(&[vec![direct(1)]]); // no pipeline
+    b.execute(&[vec![direct(1)]]); // no pipeline: a state skip
     let bad = pipeline(&[0u8; 16], false, false);
     let mut list = args(bad, target, memory());
     list.push(direct(1));
@@ -309,7 +309,7 @@ fn mesh_refusals_are_counted_by_reason() {
             s.target,
             s.state
         ),
-        (6, 0, 2, 1, 1, 2),
+        (6, 0, 1, 1, 1, 3),
         "{:?}",
         b.stats
     );
