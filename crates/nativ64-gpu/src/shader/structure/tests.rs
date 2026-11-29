@@ -202,9 +202,9 @@ fn irreducible_graph_is_an_error() {
 
 #[test]
 fn cross_lane_use_names_the_instruction() {
-    // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readfirstlane_b32 s1, v0 ; s_endpgm
-    // (the count of a mask is a ballot; the readfirstlane of a lane-wise value is not)
-    let words = [0x7c020300, 0xbe80106a, 0x7e020500, 0xbf810000];
+    // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readlane_b32 s1, v0, 5 ; s_endpgm
+    // (the count of a mask is a ballot; the readlane of a lane-wise value is not)
+    let words = [0x7c020300, 0xbe80106a, 0xd7600001, 0x00010b00, 0xbf810000];
     let f = func(&words);
     let m = type_masks(&f);
     let names: Vec<_> = m
@@ -212,10 +212,10 @@ fn cross_lane_use_names_the_instruction() {
         .iter()
         .map(|c| (c.at, c.name.as_str()))
         .collect();
-    assert_eq!(names, vec![(8, "v_readfirstlane_b32")]);
+    assert_eq!(names, vec![(8, "v_readlane_b32")]);
     match structure(&f) {
         Err(StructError::CrossLane(c)) => {
-            assert_eq!((c.at, c.name.as_str()), (8, "v_readfirstlane_b32"))
+            assert_eq!((c.at, c.name.as_str()), (8, "v_readlane_b32"))
         }
         r => panic!("{r:?}"),
     }

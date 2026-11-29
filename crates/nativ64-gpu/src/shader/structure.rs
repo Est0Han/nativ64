@@ -390,6 +390,8 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
             m.uniform.insert(v, Some(v));
         }
     }
+    // scalar copies of an EXEC value: restoring one gives back the same lanes
+    let mut copy_of: HashMap<Val, Val> = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b].insts {
             let execs: Vec<Src> = inst
@@ -399,6 +401,20 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                 .map(|(_, s)| *s)
                 .collect();
             let name = inst.instr.name();
+            if name.starts_with("s_mov_b") {
+                for (k, &(r, v)) in inst.dsts.iter().enumerate() {
+                    if is_exec(r) {
+                        continue;
+                    }
+                    if let Some(&Src::Val(o)) = inst.srcs.first().and_then(|d| d.get(k)) {
+                        if matches!(m.uniform.get(&o), Some(Some(e)) if *e == o) {
+                            copy_of.insert(v, o);
+                        } else if let Some(&e) = copy_of.get(&o) {
+                            copy_of.insert(v, e);
+                        }
+                    }
+                }
+            }
             for &(r, v) in &inst.dsts {
                 if is_exec(r) && m.masks.contains(&v) {
                     m.uniform.insert(v, Some(v));
@@ -410,6 +426,11 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                         execs.get(k).copied()
                     } else if name.starts_with("s_and_") || name.starts_with("s_andn2_") {
                         inst.srcs.first().and_then(|o| o.get(k)).copied()
+                    } else if name.starts_with("s_mov_b") {
+                        match inst.srcs.first().and_then(|o| o.get(k)) {
+                            Some(&Src::Val(c)) => copy_of.get(&c).map(|&e| Src::Val(e)),
+                            _ => None,
+                        }
                     } else {
                         None
                     };

@@ -297,6 +297,17 @@ fn interp_wave(
                         st.out.insert((reg, false), r);
                     }
                 }
+                // every lane is active in the tests: the first of the host's group
+                Some(LaneUse::FirstLane) => {
+                    let xs: Vec<u32> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let x = xs[n / host * host];
+                        lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
+                    }
+                }
                 Some(LaneUse::Quad { sel }) => {
                     let xs: Vec<u32> = sts
                         .iter()
@@ -2187,6 +2198,15 @@ fn wave_ok(lines: &[&str]) -> (Func, Structured) {
     (fun, s)
 }
 
+/// The wave meanings the structurer gave the instructions of `lines`, in program order.
+fn lane_uses(lines: &[&str]) -> Vec<LaneUse> {
+    let fun = func(lines);
+    let s = structure(&fun).unwrap_or_else(|e| panic!("{e}"));
+    let mut at: Vec<_> = s.masks.lanes.iter().collect();
+    at.sort_by_key(|(a, _)| **a);
+    at.into_iter().map(|(_, u)| *u).collect()
+}
+
 fn first_cross_lane(lines: &[&str]) -> String {
     let fun = func(lines);
     let m = crate::shader::structure::type_masks(&fun);
@@ -2302,15 +2322,66 @@ fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
     for o in wave(&fun, &s, 64, |l| vec![(S0, 77), (V0, l)]) {
         assert_eq!((get(&o, Reg::S(5)), get(&o, S6)), (77, 77));
     }
-    // a per-lane value (the thread id) is a lane exchange
+    // a per-lane value (the thread id) is the first lane's
     assert_eq!(
-        first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v0"]),
-        "v_readfirstlane_b32"
+        lane_uses(&["[w64] v_readfirstlane_b32 s5, v0"]),
+        [LaneUse::FirstLane]
     );
     assert_eq!(
         first_cross_lane(&["[w64] v_readlane_b32 s5, v0, 5"]),
         "v_readlane_b32"
     );
+}
+
+#[test]
+fn a_readfirstlane_of_a_per_lane_value_is_the_first_lane_of_the_subgroup() {
+    let lines = ["[w64] v_readfirstlane_b32 s5, v0", "[w64] v_mov_b32 v3, s5"];
+    let (fun, s) = wave_ok(&lines);
+    let p = translate(&fun, &s).unwrap();
+    validate(&p.words);
+    // 64 console lanes on subgroups of 64 and of 16: each group reads its own first lane
+    for host in [64, 16] {
+        let out = lock(&fun, &s, 64, host, |l| vec![(V0, 500 + l)]);
+        for (n, o) in out.iter().enumerate() {
+            assert_eq!(get(o, Reg::S(5)), 500 + (n / host * host) as u32);
+        }
+    }
+    // a narrower subgroup is not the console's first lane
+    let wave64 = func(&lines);
+    assert!(narrow(&wave64, 32).unwrap().contains("first active lane"));
+    assert_eq!(narrow(&wave64, 64), None);
+    assert_eq!(narrow(&func(&["v_readfirstlane_b32 s5, v0"]), 32), None);
+    // under a narrowed EXEC the first lane that runs, not the first of the subgroup
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "[w64] s_mov_b64 exec, s[2:3]",
+    ];
+    let fun = func(&lines);
+    let s = structure(&fun).unwrap();
+    validate(&translate(&fun, &s).unwrap().words);
+}
+
+#[test]
+fn a_restored_exec_narrows_what_its_saved_copy_narrowed() {
+    // the lanes after `s_mov exec, s[10:11]` are the lanes saved from EXEC: a mask that was
+    // uniform over the entry EXEC is uniform over them, so a branch on it does not split
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "[w64] s_mov_b64 s[10:11], exec",
+        "[w64] s_mov_b64 exec, s[10:11]",
+    ];
+    let fun = func(&lines);
+    let m = crate::shader::structure::type_masks(&fun);
+    let restored = fun.blocks[0]
+        .insts
+        .iter()
+        .find(|i| i.instr.name() == "s_mov_b64" && i.dsts.iter().any(|(r, _)| *r == Reg::ExecLo))
+        .map(|i| i.dsts.iter().find(|(r, _)| *r == Reg::ExecLo).unwrap().1)
+        .unwrap();
+    assert!(m.within.contains_key(&restored));
 }
 
 #[test]
@@ -2324,7 +2395,7 @@ fn a_write_under_a_narrowed_exec_keeps_the_old_lanes_values() {
         "[w64] s_mov_b64 exec, s[2:3]",
         "[w64] v_readfirstlane_b32 s5, v1",
     ];
-    assert_eq!(first_cross_lane(&lines), "v_readfirstlane_b32");
+    assert_eq!(lane_uses(&lines).last(), Some(&LaneUse::FirstLane));
     // under the entry EXEC every lane takes the new value
     let (fun, s) = wave_ok(&["[w64] v_mov_b32 v1, s0", "[w64] v_readfirstlane_b32 s5, v1"]);
     for o in wave(&fun, &s, 8, |l| vec![(S0, 9), (V1, l)]) {
@@ -2356,16 +2427,18 @@ fn a_waterfall_readfirstlane_takes_the_lanes_own_value() {
     }
     // the same readfirstlane without the compare is a lane exchange
     assert_eq!(
-        first_cross_lane(&["[w64] v_readfirstlane_b32 s5, v2"]),
-        "v_readfirstlane_b32"
+        lane_uses(&["[w64] v_readfirstlane_b32 s5, v2"]),
+        [LaneUse::FirstLane]
     );
 }
 
 #[test]
 fn a_load_from_a_uniform_address_is_uniform_until_a_store() {
     let m = |lines: &[&str]| {
-        let fun = func(lines);
-        crate::shader::structure::type_masks(&fun).cross_lane.len()
+        lane_uses(lines)
+            .iter()
+            .filter(|u| **u == LaneUse::FirstLane)
+            .count()
     };
     let load = [
         "[w64] v_mov_b32 v9, s1",
@@ -2402,7 +2475,7 @@ fn a_cndmask_on_a_per_lane_mask_is_not_uniform() {
         "[w64] v_cndmask_b32 v10, v9, v1, vcc",
         "[w64] v_readfirstlane_b32 s5, v10",
     ];
-    assert_eq!(first_cross_lane(&lanes), "v_readfirstlane_b32");
+    assert_eq!(lane_uses(&lanes), [LaneUse::FirstLane]);
 }
 
 #[test]

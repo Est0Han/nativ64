@@ -571,6 +571,20 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   broadcast-first with the `WaveReadLaneFirst` meaning) should be measured before XCL's split
   form.
 
+**As built (7e, first lane)** (`structure/uniform.rs`, `spirv/emit.rs`):
+- A `v_readfirstlane` whose source is not proved uniform and feeds no waterfall is
+  `LaneUse::FirstLane` instead of a cross-lane refusal. Emission: `OpGroupNonUniformBroadcastFirst`
+  where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
+  is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
+  on a subgroup narrower than the wave.
+- Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
+  lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
+  over the restored one (a save / restore around a scalar-uniform branch no longer makes the
+  phis of its region lane-wise).
+- **Corpus** (`--subgroup 32` / `64`): structured 13321 -> 17373; valid on 32 6878 -> 6903
+  (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
+  refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
+
 ### Wave64 on narrower subgroups
 
 A subgroup operation covers the invocations of one host subgroup. On 32 lanes a 64-lane sum

@@ -23,7 +23,7 @@ use super::alu::{
 };
 use super::builder::{inst, Module};
 use crate::shader::io::StageIo;
-use crate::shader::ir::{Func, Reg, Src, Term, Val};
+use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val};
 use crate::shader::resource::{SamplerDesc, Translated};
 use crate::shader::structure::{
     BrKind, BranchKind, Guard, LaneUse, Node, Scan, Structured, Target, WaveOp,
@@ -204,6 +204,15 @@ impl Gen {
         let t = self.t_u32();
         let scope = self.k(3);
         self.op(Op::GroupNonUniformBallotFindLSB, t, &[scope, b])
+    }
+
+    /// The value `a` has in the first active invocation of the subgroup.
+    pub(super) fn broadcast_first(&mut self, a: u32) -> u32 {
+        self.m.capability(Capability::GroupNonUniformBallot);
+        self.wave = true;
+        let t = self.t_u32();
+        let scope = self.k(3);
+        self.op(Op::GroupNonUniformBroadcastFirst, t, &[scope, a])
     }
 
     /// The reduction or scan (`scan`) of `a` by `op` over the invocations of the subgroup.
@@ -963,6 +972,24 @@ impl Tr<'_> {
                     continue;
                 }
                 Some(LaneUse::WaveSkip) => continue,
+                // the first lane EXEC lets run: the host's first active invocation, or, where
+                // the instruction runs under a narrower guard, the first one whose guard holds
+                Some(LaneUse::FirstLane) => {
+                    let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
+                    else {
+                        return bad("a readfirstlane of something that is not a dword");
+                    };
+                    let r = match self.exec_pred(b, k, i)? {
+                        Some(e) => {
+                            let lane = self.g.ballot_first(e);
+                            self.g.shuffle(x, lane)
+                        }
+                        None => self.g.broadcast_first(x),
+                    };
+                    let (reg, val) = i.dsts[0];
+                    self.write(reg, val, Opd::V(r))?;
+                    continue;
+                }
                 // every invocation that reached the section takes part: EXEC is all ones
                 Some(LaneUse::WaveOut { op, scan, leaf }) => {
                     let tu = self.g.t_u32();
@@ -1057,25 +1084,7 @@ impl Tr<'_> {
                 .iter()
                 .map(|(_, v)| self.s.masks.is_mask(*v))
                 .collect();
-            let active = if self.s.guards[b][k] == Guard::Active {
-                let e = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo);
-                match e {
-                    Some(&(_, s)) => {
-                        let o = self.read(s)?;
-                        Some(match o {
-                            Opd::B(c) => c,
-                            Opd::V(v) => {
-                                let z = self.g.k(0);
-                                let tb = self.g.t_bool();
-                                self.g.op(Op::INotEqual, tb, &[v, z])
-                            }
-                        })
-                    }
-                    None => None,
-                }
-            } else {
-                None
-            };
+            let active = self.exec_pred(b, k, i)?;
             let ctx = Ctx {
                 inst: i,
                 srcs,
@@ -1115,6 +1124,25 @@ impl Tr<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The lanes EXEC lets run vector instruction `k` of block `b`, as a boolean, when the
+    /// instruction needs its guard.
+    fn exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
+        if self.s.guards[b][k] != Guard::Active {
+            return Ok(None);
+        }
+        let Some(&(_, s)) = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo) else {
+            return Ok(None);
+        };
+        Ok(Some(match self.read(s)? {
+            Opd::B(c) => c,
+            Opd::V(v) => {
+                let z = self.g.k(0);
+                let tb = self.g.t_bool();
+                self.g.op(Op::INotEqual, tb, &[v, z])
+            }
+        }))
     }
 
     /// The lane's bit of a lane mask operand (its dwords are all the lane's bit; zeros

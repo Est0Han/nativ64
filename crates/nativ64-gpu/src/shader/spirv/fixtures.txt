@@ -268,8 +268,6 @@ f902060600062616	v_add_f32_sdwa v3, |v0|, -v1 dst_sel:DWORD dst_unused:UNUSED_PA
 cf0000f808090809	exp pos0, v8, v9, v8, v9
 0f0a00f804050405	exp param0, v4, v5, v4, v5 done
 0a03fcbe	s_mov_b32 m0, s10
-000008c8	v_interp_p1_f32 v2, v0, attr0.x
-010009c8	v_interp_p2_f32 v2, v1, attr0.x
 02050ec8	v_interp_mov_f32 v3, p0, attr1.y
 0f0800f802030203	exp mrt0, v2, v3, v2, v3 done
 040008f4000000fa	s_load_dwordx4 s[0:3], s[8:9], 0x0
@@ -358,8 +356,6 @@ f202147e	v_mov_b32 v10, 1.0
 cf0000f804050607	exp pos0, v4, v5, v6, v7
 0f0200f808090b0a	exp param0, v8, v9, v11, v10
 1f0a00f80b0b0a0a	exp param1, v11, v11, v10, v10 done
-00010cc8	v_interp_p1_f32 v3, v0, attr0.y
-01010dc8	v_interp_p2_f32 v3, v1, attr0.y
 020612c8	v_interp_mov_f32 v4, p0, attr1.z
 f2020a7e	v_mov_b32 v5, 1.0
 1003fcbe	s_mov_b32 m0, s16
@@ -551,3 +547,8 @@ cf0800f804040404	exp pos0, v4, v4, v4, v4 done
 000193e900040380	tbuffer_load_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_2_10_10_10_UNORM] offset:256
 000070e000000280	buffer_store_dword v0, off, s[8:11], 0
 300078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:48
+0502067e	[w64] v_mov_b32 v3, s5
+8300827d	[w64] v_cmp_lt_u32 vcc, 3, v0
+7e048abe	[w64] s_mov_b64 s[10:11], exec
+0a04febe	[w64] s_mov_b64 exec, s[10:11]
+00050a7e	v_readfirstlane_b32 s5, v0

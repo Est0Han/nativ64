@@ -69,6 +69,7 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         LaneUse::WaveSkip => None,
         LaneUse::BallotCount => Some("a lane count of a mask"),
         LaneUse::FirstSet => Some("the first lane of a mask"),
+        LaneUse::FirstLane => Some("the first active lane"),
         LaneUse::ReadHostLane => Some("a read of another lane"),
         LaneUse::Rank { .. } => Some("a rank in a mask"),
         LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. } => {

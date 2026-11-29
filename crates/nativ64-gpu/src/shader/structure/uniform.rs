@@ -15,6 +15,10 @@ use crate::shader::ir::{BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
 pub enum LaneUse {
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
+    /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
+    /// the first lane EXEC lets run. A host subgroup narrower than the wave has its own first
+    /// lane (`dependence.rs`).
+    FirstLane,
     /// `v_readfirstlane` in a waterfall loop: the lane's own value (the compare it feeds is
     /// then true, so the loop body runs once per lane). The resource index it feeds is
     /// `NonUniform`.
@@ -661,7 +665,11 @@ pub(super) fn lane_use(
         let waterfall = eq_cmps
             .iter()
             .any(|s| s.contains(&Src::Val(v)) && s.contains(&Src::Val(*res)));
-        return waterfall.then_some(LaneUse::Waterfall);
+        return Some(if waterfall {
+            LaneUse::Waterfall
+        } else {
+            LaneUse::FirstLane
+        });
     }
     if n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32" {
         return (src(0) == Some(Src::Const(u32::MAX))).then_some(LaneUse::LaneIndex {
