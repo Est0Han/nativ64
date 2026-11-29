@@ -122,8 +122,15 @@ impl<'g> Pipelines<'g> {
                 Ok(b) => Outcome::Built(b),
                 Err(why) => {
                     let kind = if rect { " as a rectangle list" } else { "" };
+                    let tag = if pd.stages.iter().any(|s| s.name == "amplification") {
+                        " [amplification+mesh]"
+                    } else if pd.stages.iter().any(|s| s.name == "mesh") {
+                        " [mesh]"
+                    } else {
+                        ""
+                    };
                     log_once(format!(
-                        "pipeline {} is not replayed{kind}: {why}",
+                        "pipeline {}{tag} is not replayed{kind}: {why}",
                         pd.serial
                     ));
                     Outcome::Failed(why)
