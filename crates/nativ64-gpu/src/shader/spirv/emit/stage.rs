@@ -753,10 +753,10 @@ impl<'a> Tr<'a> {
         if a.pack2 {
             return unsupported("a packed pair of half-precision pixel inputs");
         }
-        // an unpacked 16-bit input keeps one value in the low half of each dword, which the
-        // host passes as an f32: only the f16 forms read it (`high` named no value)
-        if a.fp16 && !name.ends_with("_f16") {
-            return unsupported("a half-precision pixel input read in 32 bits");
+        // The vertex export is still a dword containing half bits, not an f32 value.
+        // Linking must unpack it before the host can interpolate this input.
+        if a.fp16 {
+            return unsupported("a half-precision pixel input without vertex export conversion");
         }
         let mode = if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {

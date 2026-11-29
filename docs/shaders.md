@@ -576,11 +576,14 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   `LaneUse::FirstLane` instead of a cross-lane refusal. Emission: `OpGroupNonUniformBroadcastFirst`
   where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
   is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
-  on a subgroup narrower than the wave.
+  unless the subgroup width equals the wave width. Guarded reads use a safe shuffle index
+  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers; programs
+  containing WQM are refused until the EXEC WQM state is proved at the read.
 - Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
   lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
-  over the restored one (a save / restore around a scalar-uniform branch no longer makes the
-  phis of its region lane-wise).
+  over the restored one. Copies retain their origin dword and EXEC definition; a wave64
+  restore must restore both matching dwords from the same write (a save / restore around a
+  scalar-uniform branch no longer makes the phis of its region lane-wise).
 - **Corpus** (`--subgroup 32` / `64`): structured 13321 -> 17373; valid on 32 6878 -> 6903
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
@@ -590,19 +593,24 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
 f32 `Input`, rounds it to f16 and writes the half `op_sel[3]` names, the other half keeping the
 destination's old value. Refused: the high half of the attribute (bit 8 of the attribute
 field), a clamp or output modifier, 16-bit inputs packed in pairs (`pack2`, flag 0x10: two
-signature rows in one input, needs linking to 16-bit vertex outputs) and 32-bit reads of a
-16-bit input. **Corpus: no change** (valid 6903 on 32): every blocked program uses packed pairs
+signature rows in one input, needs linking to 16-bit vertex outputs) and all inputs flagged
+16-bit, including unpacked ones: the vertex export still carries half bits in a dword and
+linking does not yet convert them to f32 before interpolation. **Historical corpus before
+these review fixes: no change** (valid 6903 on 32): every blocked program uses packed pairs
 (ps 1105, plus 422 reading the high half), so the next blocker is the packed pair.
 
 ### Wave64 on narrower subgroups
 
 A subgroup operation covers the invocations of one host subgroup. On 32 lanes a 64-lane sum
 gives each half its own sum, a prefix restarts at lane 32, `s_bcnt1` counts half the mask, and
-the scalars of the two halves can differ. Correctness comes first: such programs are refused.
+the scalars of the two halves can differ. A wider subgroup can mix independent console waves
+in a ballot or broadcast. Correctness
+comes first: wave-dependent programs require equal wave and subgroup widths.
 
 **Rule** (`structure/dependence.rs`, `io::refuse_wave`). Translation takes the host's
 `subgroupSize` (`translate_stage`, `translate_pair`; part of the pipeline cache key). A program
-whose wave (32 or 64) is wider is `Unsupported` (the same path as every other gap, so the
+whose wave (32 or 64) differs from the subgroup width is `Unsupported` (the same path as
+every other gap, so the
 pipeline is not replayed and the log names the reason and the offset) when any stage of it has:
 
 | Depends on the wave: refused | Accepted on any size |

@@ -544,16 +544,15 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
     }))
 }
 
-/// Refuses a program that needs more lanes in one subgroup than the host's `subgroup_size`
-/// (`docs/shaders.md`, Wave64 on narrower subgroups): one whose wave is wider and whose
-/// result depends on lanes outside the invocation's own subgroup.
+/// Refuses wave-dependent operations unless the host subgroup matches the console wave.
+/// A narrower subgroup misses lanes; a wider one mixes independent console waves.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
     subgroup_size: u32,
 ) -> Result<(), SpirvError> {
     let wave = if func.wave32 { 32 } else { 64 };
-    if subgroup_size >= wave {
+    if subgroup_size == wave {
         return Ok(());
     }
     let Some(d) = structure::wave_dependence(func, st) else {

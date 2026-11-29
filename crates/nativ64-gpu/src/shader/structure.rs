@@ -391,7 +391,7 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
         }
     }
     // scalar copies of an EXEC value: restoring one gives back the same lanes
-    let mut copy_of: HashMap<Val, Val> = HashMap::new();
+    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::new();
     for &b in &f.rpo {
         for inst in &f.blocks[b].insts {
             let execs: Vec<Src> = inst
@@ -408,13 +408,31 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                     }
                     if let Some(&Src::Val(o)) = inst.srcs.first().and_then(|d| d.get(k)) {
                         if matches!(m.uniform.get(&o), Some(Some(e)) if *e == o) {
-                            copy_of.insert(v, o);
+                            copy_of.insert(v, (f.vals[o.0 as usize].reg, o));
                         } else if let Some(&e) = copy_of.get(&o) {
                             copy_of.insert(v, e);
                         }
                     }
                 }
             }
+            // A wave64 restore needs both matching halves from the same EXEC write.
+            // An isolated low-half restore cannot establish the lanes of the full wave.
+            let restored = |reg| {
+                let k = usize::from(reg == Reg::ExecHi);
+                let Src::Val(c) = *inst.srcs.first()?.get(k)? else {
+                    return None;
+                };
+                let &(origin, e) = copy_of.get(&c)?;
+                (origin == reg).then_some(e)
+            };
+            let restore_pair = f.wave32
+                || match (restored(Reg::ExecLo), restored(Reg::ExecHi)) {
+                    (Some(lo), Some(hi)) => {
+                        inst.dsts.iter().any(|(r, _)| *r == Reg::ExecHi)
+                            && f.vals[lo.0 as usize].def == f.vals[hi.0 as usize].def
+                    }
+                    _ => false,
+                };
             for &(r, v) in &inst.dsts {
                 if is_exec(r) && m.masks.contains(&v) {
                     m.uniform.insert(v, Some(v));
@@ -427,9 +445,10 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                     } else if name.starts_with("s_and_") || name.starts_with("s_andn2_") {
                         inst.srcs.first().and_then(|o| o.get(k)).copied()
                     } else if name.starts_with("s_mov_b") {
-                        match inst.srcs.first().and_then(|o| o.get(k)) {
-                            Some(&Src::Val(c)) => copy_of.get(&c).map(|&e| Src::Val(e)),
-                            _ => None,
+                        if restore_pair {
+                            restored(r).map(Src::Val)
+                        } else {
+                            None
                         }
                     } else {
                         None

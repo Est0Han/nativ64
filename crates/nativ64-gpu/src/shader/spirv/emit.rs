@@ -979,10 +979,45 @@ impl Tr<'_> {
                     else {
                         return bad("a readfirstlane of something that is not a dword");
                     };
-                    let r = match self.exec_pred(b, k, i)? {
+                    let mut pred = self.exec_pred(b, k, i)?;
+                    if self
+                        .stage
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.io(), StageIo::Pixel(_)))
+                    {
+                        // WQM provenance is not tracked yet. Do not drop helpers when the
+                        // console may have explicitly enabled them through WQM.
+                        if self
+                            .f
+                            .blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .any(|i| i.instr.name().starts_with("s_wqm_"))
+                        {
+                            return Err(SpirvError::Unsupported(Unsupported {
+                                chunk: 7,
+                                op: "readfirstlane in a pixel program with unproved WQM state"
+                                    .into(),
+                            }));
+                        }
+                        let tb = self.g.t_bool();
+                        let helper = self.load_builtin(spirv::BuiltIn::HelperInvocation, tb);
+                        let live = self.g.bnot(helper);
+                        pred = Some(match pred {
+                            Some(e) => self.g.band(e, live),
+                            None => live,
+                        });
+                    }
+                    let r = match pred {
                         Some(e) => {
+                            let any = self.g.any(e);
                             let lane = self.g.ballot_first(e);
-                            self.g.shuffle(x, lane)
+                            // Select a valid index before Shuffle, even for an empty ballot.
+                            let zero = self.g.k(0);
+                            let lane = self.g.select(any, lane, zero);
+                            let shuffled = self.g.shuffle(x, lane);
+                            let first = self.g.broadcast_first(x);
+                            self.g.select(any, shuffled, first)
                         }
                         None => self.g.broadcast_first(x),
                     };

@@ -1,15 +1,14 @@
 //! Wave-size dependence (`docs/shaders.md`, Wave64 on narrower subgroups): a subgroup
 //! operation covers the invocations of one host subgroup, so on a host whose subgroups are
-//! narrower than the program's wave, an operation whose result depends on the other lanes of
-//! the wave does not give the console's result.
+//! narrower than the program's wave, an operation misses some console lanes. A wider
+//! subgroup mixes independent console waves. Wave-dependent operations require equal widths.
 
 use super::uniform::{Dom, LaneUse};
 use super::wave::Scan;
 use super::{BranchKind, Masks, Structured};
 use crate::shader::ir::{Func, Inst, Src, Term, Val, ValDef};
 
-/// The first operation of a program whose result depends on lanes a narrower subgroup does
-/// not hold.
+/// The first operation whose result requires one host subgroup per console wave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaveDependence {
     /// Byte offset of the instruction (of the block, for a branch).

@@ -297,15 +297,35 @@ fn interp_wave(
                         st.out.insert((reg, false), r);
                     }
                 }
-                // every lane is active in the tests: the first of the host's group
+                // First lane allowed by EXEC, or lane zero for an empty EXEC.
                 Some(LaneUse::FirstLane) => {
                     let xs: Vec<u32> = sts
                         .iter()
                         .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
                         .collect::<Result<_, _>>()?;
+                    let active: Vec<bool> = sts
+                        .iter()
+                        .map(|st| {
+                            if s.guards[cb][k] != Guard::Active {
+                                return true;
+                            }
+                            i.imps
+                                .iter()
+                                .find(|(r, _)| *r == Reg::ExecLo)
+                                .map(|&(_, src)| rd(&st.env, src).map(nonzero))
+                                .transpose()
+                                .map(|e| e.unwrap_or(true))
+                                .unwrap()
+                        })
+                        .collect();
                     for (n, st) in sts.iter_mut().enumerate() {
-                        let x = xs[n / host * host];
-                        lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
+                        let start = n / host * host;
+                        let end = (start + host).min(xs.len());
+                        let first = (start..end).find(|&l| active[l]).unwrap_or(start);
+                        // readfirstlane writes a scalar even when this lane's EXEC is clear.
+                        let (reg, val) = i.dsts[0];
+                        st.env.insert(val, Opd::V(xs[first]));
+                        st.out.insert((reg, false), xs[first]);
                     }
                 }
                 Some(LaneUse::Quad { sel }) => {
@@ -2351,6 +2371,7 @@ fn a_readfirstlane_of_a_per_lane_value_is_the_first_lane_of_the_subgroup() {
     assert!(narrow(&wave64, 32).unwrap().contains("first active lane"));
     assert_eq!(narrow(&wave64, 64), None);
     assert_eq!(narrow(&func(&["v_readfirstlane_b32 s5, v0"]), 32), None);
+    assert!(narrow(&func(&["v_readfirstlane_b32 s5, v0"]), 64).is_some());
     // under a narrowed EXEC the first lane that runs, not the first of the subgroup
     let lines = [
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
@@ -2361,6 +2382,15 @@ fn a_readfirstlane_of_a_per_lane_value_is_the_first_lane_of_the_subgroup() {
     let fun = func(&lines);
     let s = structure(&fun).unwrap();
     validate(&translate(&fun, &s).unwrap().words);
+    assert_eq!(s.guards[0][2], Guard::Active);
+    // With EXEC narrowed to lanes > 3, the first source is lane 4's value.
+    for o in lock(&fun, &s, 64, 64, |l| vec![(V0, l)]) {
+        assert_eq!(get(&o, Reg::S(5)), 4);
+    }
+    // Every lane fails the compare: EXEC=0 returns lane zero's source (2).
+    for o in lock(&fun, &s, 64, 64, |l| vec![(V0, 2 - l % 3)]) {
+        assert_eq!(get(&o, Reg::S(5)), 2);
+    }
 }
 
 #[test]
@@ -2382,6 +2412,47 @@ fn a_restored_exec_narrows_what_its_saved_copy_narrowed() {
         .map(|i| i.dsts.iter().find(|(r, _)| *r == Reg::ExecLo).unwrap().1)
         .unwrap();
     assert!(m.within.contains_key(&restored));
+}
+
+#[test]
+fn crossed_partial_and_mixed_exec_restores_do_not_prove_uniformity() {
+    let prefix = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "[w64] s_mov_b64 s[10:11], exec",
+    ];
+    for tail in [
+        vec![
+            "[w64] s_mov_b32 s10, exec_hi",
+            "[w64] s_mov_b32 s11, exec_lo",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ],
+        vec!["[w64] s_mov_b32 exec_lo, s10"],
+        vec![
+            "[w64] s_mov_b64 exec, s[2:3]",
+            "[w64] s_mov_b32 s11, exec_hi",
+            "[w64] s_mov_b64 exec, s[10:11]",
+        ],
+    ] {
+        let lines: Vec<_> = prefix.iter().copied().chain(tail).collect();
+        let fun = func(&lines);
+        let m = crate::shader::structure::type_masks(&fun);
+        let last = fun.blocks[0].insts.last().unwrap();
+        let exec = last.dsts.iter().find(|(r, _)| *r == Reg::ExecLo).unwrap().1;
+        assert!(!m.within.contains_key(&exec), "{lines:?}");
+        let mut uses = prefix.to_vec();
+        uses.push("[w64] v_mov_b32 v1, s0");
+        uses.extend_from_slice(&lines[prefix.len()..]);
+        uses.push("[w64] v_readfirstlane_b32 s5, v1");
+        let f = func(&uses);
+        let masks = crate::shader::structure::type_masks(&f);
+        let read = f.blocks[0].insts.last().unwrap();
+        assert_eq!(
+            masks.lanes.get(&read.instr.at),
+            Some(&LaneUse::FirstLane),
+            "{uses:?}"
+        );
+    }
 }
 
 #[test]
@@ -2964,14 +3035,36 @@ pub(crate) mod stage {
             assert_eq!(count(&w, LOCATION, &[0]), 2);
             // OpShiftLeftLogical (196) only for the high half
             assert_eq!(insts(&w).iter().any(|(op, _)| *op == 196), shl);
-            // the same input flagged 16-bit (one value per dword) reads alike; packed in
-            // pairs it is refused
-            let flagged = |flags: u8| ps_blob_attr0(0x2, &lines, flags, |_| {});
-            validate(&translate(&flagged(8), None));
-            match io::translate_stage(&flagged(0x18), &[], None, 64) {
-                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert_eq!(u.chunk, 8),
-                r => panic!("{:?}", r.map(|t| t.words.len())),
+            // Both unpacked and paired fp16 exports need conversion in the linked VS.
+            for flags in [8, 0x18] {
+                let p = ps_blob_attr0(0x2, &lines, flags, |_| {});
+                match io::translate_stage(&p, &[], None, 64) {
+                    Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                        assert_eq!(u.chunk, 8)
+                    }
+                    r => panic!("{:?}", r.map(|t| t.words.len())),
+                }
             }
+        }
+    }
+
+    #[test]
+    fn pixel_readfirstlane_excludes_helper_invocations() {
+        let p = ps_blob(0x100, &["v_readfirstlane_b32 s5, v0"]);
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1); // HelperInvocation
+        assert!(insts(&w).iter().any(|(op, _)| *op == 339)); // Ballot
+        assert!(insts(&w).iter().any(|(op, _)| *op == 335)); // Any
+                                                             // Until WQM provenance is tracked, even an otherwise valid read is refused.
+        let p = ps_blob(
+            0x100,
+            &["v_readfirstlane_b32 s5, v0", "[w64] s_wqm_b64 exec, exec"],
+        );
+        match io::translate_stage(&p, &[], None, 64) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("WQM"), "{}", u.op);
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
         }
     }
 
@@ -4505,8 +4598,10 @@ fn a_wave_dependent_program_needs_subgroups_as_wide_as_its_wave() {
             "vote",
         ),
     ] {
-        let e = narrow(&func(&lines), 8).unwrap();
-        assert!(e.contains(what), "{what}: {e}");
+        for size in [8, 64] {
+            let e = narrow(&func(&lines), size).unwrap();
+            assert!(e.contains(what), "{what}: {e}");
+        }
     }
     // the speculated region's `Any`
     let speculated = words(&SPECULATED);
