@@ -130,30 +130,31 @@ mod tests {
         );
     }
 
-    /// A 64 KiB-aligned address nothing is mapped at. A fixed fake one can fall inside what a
-    /// sanitizer reserves for itself (ThreadSanitizer's shadow), where `mincore` reports it
-    /// mapped and reading the fake image header faults.
-    fn unmapped_base() -> usize {
-        // SAFETY: maps and unmaps an anonymous range of our own.
+    /// A 64 KiB-aligned base for fake images: zero-filled readable pages (no `MZ` header, so
+    /// no function table is read), left mapped for the rest of the run. The image ranges stay
+    /// registered after the test, so the addresses must not be handed to another test's
+    /// mapping, which would then appear to lie inside an image (and a fixed fake address can
+    /// fall inside what a sanitizer reserves for itself, such as ThreadSanitizer's shadow).
+    fn image_space() -> usize {
+        // SAFETY: maps an anonymous range of our own, never unmapped.
         unsafe {
             let size = 0x4_0000;
             let p = libc::mmap(
                 std::ptr::null_mut(),
                 size,
-                libc::PROT_NONE,
+                libc::PROT_READ,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             );
             assert_ne!(p, libc::MAP_FAILED);
-            libc::munmap(p, size);
             (p as usize + 0xffff) & !0xffff
         }
     }
 
     #[test]
     fn finds_the_image_of_an_address() {
-        let b0 = unmapped_base();
+        let b0 = image_space();
         register_image_range(b0, 0x1000);
         register_image_range(b0 + 0x1_0000, 0x2000);
         unsafe {
@@ -167,7 +168,7 @@ mod tests {
 
     #[test]
     fn address_outside_every_image() {
-        let b0 = unmapped_base();
+        let b0 = image_space();
         register_image_range(b0, 0x1000);
         unsafe {
             let mut b = 1usize;

@@ -1679,6 +1679,9 @@ mod tests {
         unsafe {
             assert_eq!(RtlLookupFunctionEntry(m.0 + 0x2005, &mut 0, 0), 0);
         }
+        // The image range stays registered: keep its pages mapped so that no later mapping
+        // (another test's `Mem`) lands inside what looks like an image.
+        std::mem::forget(m);
     }
 
     #[test]
