@@ -312,10 +312,13 @@ impl Swapchain<'_> {
         // SAFETY: handles belong to this swapchain/device; the queue is used under its mutex;
         // the frame's fence guards reuse of its command buffer and acquire semaphore.
         unsafe {
+            let t = std::time::Instant::now();
             vk_try(
                 "vkWaitForFences",
                 super::device::wait_fence(d, self.frames[fi].fence, "a frame"),
             )?;
+            super::profile::present_step(super::profile::PresentStep::Fence, t);
+            let t = std::time::Instant::now();
             let mut tries = 0;
             let index = loop {
                 if self.stale && !self.rebuild()? {
@@ -341,6 +344,7 @@ impl Swapchain<'_> {
                     Err(e) => return Err(VkError::Vk("vkAcquireNextImageKHR", e)),
                 }
             };
+            super::profile::present_step(super::profile::PresentStep::Acquire, t);
             let image = self.images[index as usize];
             let f = &self.frames[fi];
             vk_try("vkResetFences", d.reset_fences(&[f.fence]))?;
@@ -418,7 +422,10 @@ impl Swapchain<'_> {
                 .wait_semaphores(&signals)
                 .swapchains(&chains)
                 .image_indices(&indices);
-            match self.sc_fn.queue_present(*q, &present) {
+            let t = std::time::Instant::now();
+            let r = self.sc_fn.queue_present(*q, &present);
+            super::profile::present_step(super::profile::PresentStep::Queue, t);
+            match r {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
                 Err(e) => return Err(VkError::Vk("vkQueuePresentKHR", e)),

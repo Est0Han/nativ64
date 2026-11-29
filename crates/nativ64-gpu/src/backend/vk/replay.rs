@@ -433,7 +433,9 @@ impl<'g> VkBackend<'g> {
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
         let mut staging = Vec::new();
+        let t = super::profile::exec_timer(super::profile::Exec::ReapNs);
         self.reap();
+        drop(t);
         // draws and dispatches: each needs a root block, and the resources they read
         let draws = lists
             .iter()
@@ -445,9 +447,13 @@ impl<'g> VkBackend<'g> {
                 )
             })
             .count();
+        let t = super::profile::exec_timer(super::profile::Exec::BeginNs);
         self.draw.begin(draws);
+        drop(t);
+        let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
+        drop(t);
         self.tex.submission += 1;
         #[cfg(test)]
         {
@@ -536,17 +542,13 @@ impl<'g> VkBackend<'g> {
         self.mem_report();
         super::profile::stop(super::profile::Phase::Record, tr);
         let total = t0.elapsed();
+        let record = t_record.elapsed();
+        let took = super::profile::exec_take();
+        super::profile::frame_execute(&took, total, sync, record);
         if total >= super::profile::SLOW_EXECUTE {
             eprintln!(
                 "nativ64-gpu: {}",
-                super::profile::slow_line(
-                    total,
-                    sync,
-                    passes,
-                    t_record.elapsed(),
-                    draws,
-                    super::profile::exec_take()
-                )
+                super::profile::slow_line(total, sync, passes, record, draws, took)
             );
         }
     }
