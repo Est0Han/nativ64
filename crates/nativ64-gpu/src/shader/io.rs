@@ -271,6 +271,18 @@ impl StageIo {
             .find(|u| u.sgpr == sgpr && u.offset == offset)
             .map(|u| u.kind)
     }
+
+    /// Whether a used-resource row calls some descriptor a UAV (compute and mesh programs;
+    /// the other stages carry no rows and have none).
+    pub fn has_uav_rows(&self) -> bool {
+        match self {
+            Self::Compute(c) => &c.used,
+            Self::Mesh(m) => &m.used,
+            _ => return false,
+        }
+        .iter()
+        .any(|u| u.kind == 3)
+    }
 }
 
 /// The user SGPRs the layout marks as tables (type 3) or heaps (types 5 and 6): each holds the

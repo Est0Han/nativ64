@@ -4246,6 +4246,28 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn an_image_loaded_from_a_run_time_slot_is_an_srv_unless_a_row_is_a_uav() {
+        let lines = [
+            "s_lshl_b32 s10, s4, 5",
+            "s_add_u32 s2, s5, s10",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "s_waitcnt lgkmcnt(0)",
+            "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 0);
+        // a UAV row: which slot is which is not known
+        c.used = vec![(0, 0, 5), (3, 8, 5)];
+        let (_, op) = refused_cs(&cs_blob(&lines, &c));
+        assert!(op.contains("no used-resource row"), "{op}");
+    }
+
+    #[test]
     fn unsupported_image_forms_are_refused_by_name() {
         // a store of two channels
         let (chunk, op) = refused_cs(&cs_image_copy(&[

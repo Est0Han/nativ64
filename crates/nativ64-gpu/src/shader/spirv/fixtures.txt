@@ -566,3 +566,4 @@ cf0800f804040404	exp pos0, v4, v4, v4, v4 done
 7f038bbe	[w64] s_mov_b32 s11, exec_hi
 7e0afebe	[w64] s_wqm_b64 exec, exec
 ff038fbeac8f0301	s_mov_b32 s15, 0x1038fac
+050a0280	s_add_u32 s2, s5, s10
