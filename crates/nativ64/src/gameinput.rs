@@ -13,8 +13,8 @@
 //! The one device is a gamepad, always connected (status `0x3`: connected, input enabled), so a
 //! title that registers a device callback with an enumeration is told about it once: inline for a
 //! blocking enumeration, on a thread of ours for an asynchronous one. Its readings (an
-//! `IGameInputReading` of kind gamepad, with `GetGamepadState`) have no sticks or triggers; the
-//! buttons come from two sources, OR-ed:
+//! `IGameInputReading` of kind gamepad, with `GetGamepadState`) combine buttons from three
+//! sources, OR-ed:
 //! - `NATIV64_INPUT_SCRIPT`, comma-separated `<mask hex>@<seconds>[+<duration>]` presses, the
 //!   seconds counted from the first reading query, the duration 0.3 s by default
 //!   (`4@25,20@30+1`: A at 25 s for 0.3 s, X at 30 s for one second). Bits: Menu 0x1, View 0x2,
@@ -22,12 +22,15 @@
 //!   logged and skipped.
 //! - [`set_keyboard_buttons`], for a window backend that turns key events into buttons (the
 //!   Wayland one does; its key map is in `docs/library.md`). Shoulders are 0x400 / 0x800.
+//! - A physical Linux evdev gamepad, including sticks and triggers (unless `NATIV64_GAMEPAD=0`).
 //!
-//! A new reading is made at every change of the buttons (the history keeps the last 128), so
+//! A new reading is made at every state change (the history keeps the last 128), so
 //! next/previous/temporal lookups work. Reading callbacks are stored and never fire; other
 //! lookups of a device report `GAMEINPUT_E_DEVICE_NOT_FOUND`. Device methods and reading kinds
 //! other than the gamepad are logged once and answer 0 / `E_NOTIMPL`. `GetCurrentTimestamp` is
 //! microseconds on `CLOCK_MONOTONIC`.
+
+mod evdev;
 
 use crate::com::{add_ref, ComObject, Guid, IUnknownVtbl, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::xgameruntime::{table, Table};
@@ -138,12 +141,13 @@ impl Script {
     }
 }
 
-/// One reading of the gamepad: a new one is made at every change of the buttons.
+/// One reading of the gamepad: a new one is made at every state change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Entry {
     pub sequence: u64,
     pub timestamp: u64,
     pub buttons: u32,
+    pad: PadState,
 }
 
 /// Readings kept for next / previous / temporal lookups.
@@ -171,7 +175,7 @@ pub struct State {
 }
 
 impl Default for State {
-    /// No script and no clock yet; only the keyboard can press anything.
+    /// No script and no clock yet; keyboard and physical input remain available.
     fn default() -> State {
         State::new(Script::default())
     }
@@ -179,6 +183,7 @@ impl Default for State {
 
 impl State {
     pub fn new(script: Script) -> State {
+        evdev::start();
         State {
             next_token: AtomicU64::new(0),
             regs: Arc::default(),
@@ -194,27 +199,54 @@ impl State {
         self.script.buttons_at(seconds) | KEYBOARD_BUTTONS.load(Ordering::Relaxed)
     }
 
-    /// The newest reading: polls the buttons now, making a reading if they changed.
+    /// The newest reading: polls all inputs now, making a reading if anything changed.
     fn poll(&self) -> Entry {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let start = *self.start.get_or_init(Instant::now);
-        self.poll_at(start.elapsed(), now_micros())
+        self.record_pad(
+            &mut history,
+            start.elapsed(),
+            now_micros(),
+            evdev::snapshot(),
+        )
     }
 
+    #[cfg(test)]
     fn poll_at(&self, elapsed: Duration, timestamp: u64) -> Entry {
-        let buttons = self.buttons_at(elapsed.as_secs_f64());
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_pad(&mut history, elapsed, timestamp, evdev::snapshot())
+    }
+
+    #[cfg(test)]
+    fn poll_pad_at(&self, elapsed: Duration, timestamp: u64, pad: PadState) -> Entry {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_pad(&mut history, elapsed, timestamp, pad)
+    }
+
+    fn record_pad(
+        &self,
+        history: &mut Vec<Entry>,
+        elapsed: Duration,
+        timestamp: u64,
+        mut pad: PadState,
+    ) -> Entry {
+        pad.buttons |= self.buttons_at(elapsed.as_secs_f64());
+        let buttons = pad.buttons;
         match history.last() {
-            Some(last) if last.buttons == buttons => *last,
+            Some(last) if last.pad == pad => *last,
             _ => {
                 let entry = Entry {
                     sequence: self.next_sequence.fetch_add(1, Ordering::Relaxed),
                     timestamp,
                     buttons,
+                    pad,
                 };
-                eprintln!(
-                    "nativ64: gamepad buttons {buttons:#x} at {:.2} s after the first query",
-                    elapsed.as_secs_f64()
-                );
+                if history.last().is_none_or(|last| last.buttons != buttons) {
+                    eprintln!(
+                        "nativ64: gamepad buttons {buttons:#x} at {:.2} s after the first query",
+                        elapsed.as_secs_f64()
+                    );
+                }
                 history.push(entry);
                 if history.len() > HISTORY {
                     history.remove(0);
@@ -383,9 +415,9 @@ static DEVICE_VTBL: Table<DEVICE_SLOTS> = table!(DEVICE_SLOTS, DeviceInfo;
     unsupported::<0, 20>,
 );
 
-/// A gamepad reading as `GetGamepadState` gives it (sticks and triggers stay at rest).
+/// A complete gamepad reading as `GetGamepadState` gives it.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PadState {
     buttons: u32,
     left_trigger: f32,
@@ -432,13 +464,7 @@ extern "win64" fn gamepad_state(this: Reading, out: *mut PadState) -> bool {
         return false;
     }
     // SAFETY: a reading we handed out; `out` has room for the state.
-    unsafe {
-        out.write(PadState {
-            // SAFETY: as above.
-            buttons: (*this).data.buttons,
-            ..PadState::default()
-        })
-    };
+    unsafe { out.write((*this).data.pad) };
     true
 }
 /// Kinds our device does not have: nothing to count or read.
@@ -944,12 +970,58 @@ mod tests {
     }
 
     #[test]
+    fn analog_changes_create_readings_and_preserve_snapshots() {
+        let state = State::new(Script::parse("4@0+10"));
+        let pad = PadState {
+            buttons: B | LEFT_SHOULDER,
+            left_trigger: 0.25,
+            right_trigger: 0.75,
+            left_x: -0.5,
+            left_y: 1.0,
+            right_x: 0.125,
+            right_y: -1.0,
+        };
+        let first = state.poll_pad_at(Duration::ZERO, 100, pad);
+        assert_eq!(first.buttons, A | B | LEFT_SHOULDER);
+        assert_eq!(state.poll_pad_at(Duration::ZERO, 150, pad), first);
+        let changed = PadState { left_x: 0.5, ..pad };
+        let second = state.poll_pad_at(Duration::ZERO, 200, changed);
+        assert_eq!(second.sequence, first.sequence + 1);
+        assert_eq!(state.history(), vec![first, second]);
+        unsafe {
+            let reading = new_reading(first);
+            let mut actual = PadState::default();
+            assert!(gamepad_state(reading.cast(), &mut actual));
+            assert_eq!(
+                actual,
+                PadState {
+                    buttons: A | pad.buttons,
+                    ..pad
+                }
+            );
+            release_reading(reading);
+        }
+        let disconnected = state.poll_pad_at(Duration::ZERO, 300, PadState::default());
+        assert_eq!(
+            disconnected.pad,
+            PadState {
+                buttons: A,
+                ..PadState::default()
+            }
+        );
+    }
+
+    #[test]
     fn reading_objects_describe_themselves() {
         unsafe {
             let r = new_reading(Entry {
                 sequence: 9,
                 timestamp: 77,
                 buttons: B,
+                pad: PadState {
+                    buttons: B,
+                    ..PadState::default()
+                },
             });
             let slot = |n| {
                 crate::xgameruntime::method::<unsafe extern "win64" fn(*mut c_void) -> u64>(r, n)

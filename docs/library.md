@@ -68,11 +68,47 @@ connected; device callbacks enumerate it, readings answer `GetGamepadState`). Bu
 `NATIV64_INPUT_SCRIPT` (`<mask hex>@<seconds>[+<duration>]`, comma separated, seconds from the
 first reading query, default hold 0.3 s: `4@25,4@35` presses A twice) and from
 `gameinput::set_keyboard_buttons`, which the Wayland window backend calls from its keyboard
-events (OR-ed with the script). Keys are raw evdev codes, i.e. physical positions of a QWERTY
-layout (the keymap is ignored); key repeat is ignored and focus loss releases everything.
+events (OR-ed with the script and physical gamepad). Keys are raw evdev codes, i.e. physical
+positions of a QWERTY layout (the keymap is ignored); key repeat is ignored and focus loss
+releases keyboard buttons.
 Enter / Space = A; Escape / Backspace = B; X = X; Y = Y; arrows = dpad; Tab = View; M = Menu;
-Q / E = left / right shoulder (0x400 / 0x800). There are no triggers or sticks in the reading,
-so those have no keys. Reading callbacks are stored and never fire.
+Q / E = left / right shoulder (0x400 / 0x800). Sticks and triggers have no keyboard bindings.
+Reading callbacks are stored and never fire; history includes changes to buttons, sticks and triggers.
+
+On first GameInput use, a background thread opens the first accessible `/dev/input/event*`
+device advertising `BTN_SOUTH` and `ABS_X`, in numeric event-node order (`event2` before
+`event10`). Set `NATIV64_GAMEPAD=0` before first use to disable physical input (keyboard
+and script still work). The reader uses a 64 KiB stack and one
+nonblocking input fd, polling it together with an inotify watch on `/dev/input`
+(`IN_CREATE | IN_ATTRIB`). It scans at startup and on directory notifications when no pad
+is selected, with no periodic rescans. Unplugging clears its state; discovery waits for
+the next notification. If the watch cannot be installed, the reader logs the error and exits.
+The virtual device remains connected throughout.
+Steam Input may expose a virtual pad that is selected first: set `NATIV64_GAMEPAD=0` or
+close Steam if this is unwanted. Tests/CI calling `GameInputCreate` should set
+`NATIV64_GAMEPAD=0`; crate unit tests and processes with `RUST_TEST_THREADS` set also skip
+the reader. `cfg(test)` alone does not cover external integration tests.
+The user must be in the `input` group or have a uaccess rule granting read access to the
+device; inaccessible devices are skipped.
+
+| Linux evdev input | GameInput output |
+|---|---|
+| `BTN_SOUTH` / `BTN_EAST` / `BTN_WEST` / `BTN_NORTH` | A / B / X / Y |
+| `BTN_TL` / `BTN_TR` | Left / right shoulder (LB / RB) |
+| `BTN_SELECT` / `BTN_START` | View / Menu |
+| `BTN_THUMBL` / `BTN_THUMBR` | Left / right stick button (0x1000 / 0x2000) |
+| `ABS_HAT0X/Y` or `BTN_DPAD_*` | D-pad (both sources are OR-ed) |
+| `ABS_Z` / `ABS_RZ` (fallback: `ABS_BRAKE` / `ABS_GAS`) | Left / right trigger, 0..1 |
+| `ABS_X/Y` / `ABS_RX/RY` | Left / right stick, -1..1; Y up is positive |
+
+Axes use the `EVIOCGABS` minimum and maximum, clamp to the output range, and apply no
+deadzone. Stick zero is the integer midpoint; each half is scaled to its endpoint.
+Physical buttons are OR-ed with keyboard and script buttons; sticks and triggers come from
+the physical pad and return to zero on disconnect. Missing axes stay at zero; trigger
+fallbacks are used only when the corresponding Z/RZ axis is absent, except on generic HID
+pads with neither RX nor RY and with both Z/RZ axes: Z/RZ then drive the right stick,
+and BRAKE/GAS drive the left/right triggers (e.g. Xbox Bluetooth hid-generic, DirectInput,
+and 8BitDo D mode).
 
 ## Windowing (`src/windowing.rs`)
 
