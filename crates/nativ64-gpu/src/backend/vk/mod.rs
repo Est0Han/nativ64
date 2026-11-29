@@ -95,9 +95,49 @@ fn log_once(msg: String) {
     }
 }
 
+/// Like `log_once`, for messages that carry variable values (addresses, counts): once per
+/// pattern, the numbers left out of the key, so the set stays bounded. The first message of
+/// a pattern is printed in full.
+fn log_once_pattern(msg: String) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen.lock().unwrap().insert(number_pattern(&msg)) {
+        eprintln!("nativ64-gpu: {msg}");
+    }
+}
+
+/// `msg` with every word that starts with a digit (`12`, `0x1f00`) replaced by `#`.
+fn number_pattern(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_number = false;
+    let mut prev_alnum = false;
+    for c in msg.chars() {
+        let alnum = c.is_ascii_alphanumeric();
+        if in_number && alnum {
+            continue;
+        }
+        in_number = c.is_ascii_digit() && !prev_alnum;
+        if in_number {
+            out.push('#');
+        } else {
+            out.push(c);
+        }
+        prev_alnum = alnum;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_pattern_drops_values() {
+        assert_eq!(
+            number_pattern("vertex buffer 0x1f00, groups [2, 30, 1] for v4"),
+            "vertex buffer #, groups [#, #, #] for v4"
+        );
+    }
 
     /// Held by every test that drains the process-wide list of changed memory
     /// (`GpuMemory::sync`, which `execute` calls): run beside one that expects a change, it

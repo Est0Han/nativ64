@@ -26,7 +26,7 @@ use super::pipeline::{dynamic_topology, is_strip, Outcome, Pipelines};
 use super::replay::{global_barrier, mip_size, view_range, Img, VkBackend};
 use super::rootblock::{self, RootArgs};
 use super::sampler::SamplerCache;
-use super::{log_once, Gpu};
+use super::{log_once, log_once_pattern, Gpu};
 use crate::d3d12::command::{Command, IndexView, Rect, VertexView};
 use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
 use crate::d3d12::info::get_descriptor_increment_size;
@@ -574,7 +574,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
                 };
                 *n += 1;
-                log_once(format!("draw skipped: {why}"));
+                log_once_pattern(format!("draw skipped: {why}"));
                 if crate::backend::trace::enabled() {
                     // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the
                     // pipeline's serial and its stages' shader hashes.
@@ -607,7 +607,7 @@ impl<'g> VkBackend<'g> {
                 };
                 *n += 1;
                 count(counter, 1);
-                log_once(format!("mesh dispatch skipped: {why}"));
+                log_once_pattern(format!("mesh dispatch skipped: {why}"));
             }
         }
     }
