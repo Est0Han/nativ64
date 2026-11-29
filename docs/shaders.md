@@ -1134,8 +1134,9 @@ it says otherwise.
      `SampledImageArrayNonUniformIndexing`, `ShaderNonUniform`). The S# is four constants
      (decoded to a `SamplerDesc`, deduplicated, set 1 binding k) or `Loaded` (`samplers[index]`,
      set 0 binding 2). `OpImageSampleImplicitLod` for `image_sample` (refused in a vertex
-     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). Refused: a16, d16,
-     tfe, lwe, unorm, MSAA, 1D array, the other sample variants (`_b`, `_c`, `_d`, `_o`) by name.
+     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). Refused: a16, d16
+     (on samples; d16 loads are translated, see below), tfe, lwe, unorm, MSAA, 1D array, the other
+     sample variants (`_b`, `_c`, `_o`) by name; `_d` is translated (see below).
      Cube: the hardware address `(s, t, face)` is turned back into a direction (`2 * (x - 1.5)`
      per face plane, the usual face order and signs) **[unverified]**: the `1.5` and the face
      numbering are from the ISA text, not from a captured cube sample.
@@ -1700,8 +1701,15 @@ it says otherwise.
      (other masks refused by name). `images[]` (set 0 binding 1) variables per dim, sampled
      type f32, format `Unknown`, capabilities `StorageImageReadWithoutFormat` /
      `WriteWithoutFormat`. `a16` on load/store: each address dword holds two u16 coordinates
-     (low half first), zero-extended; `unorm`, `glc`, `slc`, `dlc` ignored on load/store; `d16`,
-     `tfe`, `lwe` refused. NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
+     (low half first), zero-extended; `unorm`, `glc`, `slc`, `dlc` ignored on load/store; a
+     `d16` store, `tfe`, `lwe` refused. `d16` loads pack the channels as half pairs
+     (`PackHalf2x16`); the high half of an odd last dword is 0 (LLVM treats it as undefined).
+     UINT/SINT d16 would need u16 packing, not `PackHalf2x16`: refuse when integer images
+     arrive. A load through a descriptor with no constant origin (runtime-indexed, or a phi of
+     two slots) is an SRV fetch in a vertex or pixel program, which has no used-resource rows
+     **[unverified]**; it is refused when the program also writes images. `image_gather4_lz`:
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_sample_d`:
+     explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes
      + offset, / 4; out of range: write dropped, read 0); `s_barrier` →
      `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | WorkgroupMemory)`, refused by
@@ -1743,8 +1751,8 @@ it says otherwise.
    DS: `ds_read` / `ds_write` b32..b128 and the `2` / `2st64` pairs on a `Workgroup` u32 array of
    the record's LDS size (out of range: read 0, write dropped); `s_barrier` = `OpControlBarrier`
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
-   store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 / tfe /
-   lwe, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
+   store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
+   tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** (Vulkan wants `DerivativeGroupLinearKHR` in
    compute; 7 programs failed `spirv-val` on it before the refusal; lane-linear quads, the HLSL
