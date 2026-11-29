@@ -30,6 +30,12 @@ unsafe impl Sync for Export {}
 /// Declares win64 functions and registers each under `$module` and, with the `=> $alias` form,
 /// its forwarder `$alias`. Exported so sibling crates (e.g. nativ64-gpu) share one registry type.
 ///
+/// The functions are `#[inline(never)]`: in release builds rustc copies small functions into
+/// every codegen unit that uses them, so `$name as *const ()` would not be one address for the
+/// whole process (the export tables and a caller could see different copies), and a body
+/// inlined into a native caller lets LLVM rewrite libc calls in it (e.g. drop a `malloc` whose
+/// result is only null-checked).
+///
 /// ```ignore
 /// win32! {
 ///     module "api-ms-win-core-foo" => "kernel32";
@@ -42,6 +48,7 @@ macro_rules! win32 {
      $( $status:ident fn $name:ident ( $($arg:ident : $ty:ty),* ) $(-> $ret:ty)? $body:block )* ) => {
         $(
             #[allow(non_snake_case, clippy::missing_safety_doc)]
+            #[inline(never)]
             pub unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? $body
         )*
         pub static EXPORTS: &[$crate::Export] = &[
@@ -55,6 +62,7 @@ macro_rules! win32 {
      $( $status:ident fn $name:ident ( $($arg:ident : $ty:ty),* ) $(-> $ret:ty)? $body:block )* ) => {
         $(
             #[allow(non_snake_case, clippy::missing_safety_doc)]
+            #[inline(never)]
             pub unsafe extern "win64" fn $name($($arg: $ty),*) $(-> $ret)? $body
         )*
         pub static EXPORTS: &[$crate::Export] = &[

@@ -328,24 +328,31 @@ fn c_error_exception(code: i32) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn xbad_alloc() {
     fatal("bad_alloc", "bad allocation")
 }
+#[inline(never)]
 pub unsafe extern "win64" fn xbad_function_call() {
     fatal("bad_function_call", "bad function call")
 }
+#[inline(never)]
 pub unsafe extern "win64" fn xinvalid_argument(msg: *const c_char) {
     fatal("invalid_argument", &text(msg))
 }
+#[inline(never)]
 pub unsafe extern "win64" fn xlength_error(msg: *const c_char) {
     fatal("length_error", &text(msg))
 }
+#[inline(never)]
 pub unsafe extern "win64" fn xout_of_range(msg: *const c_char) {
     fatal("out_of_range", &text(msg))
 }
+#[inline(never)]
 pub unsafe extern "win64" fn xruntime_error(msg: *const c_char) {
     fatal("runtime_error", &text(msg))
 }
+#[inline(never)]
 pub unsafe extern "win64" fn throw_c_error(code: i32) {
     match c_error_exception(code) {
         Some((kind, msg)) => fatal(kind, msg),
@@ -355,6 +362,7 @@ pub unsafe extern "win64" fn throw_c_error(code: i32) {
 
 // ---------------------------------------------------------------- misc services
 
+#[inline(never)]
 pub unsafe extern "win64" fn random_device() -> u32 {
     let mut v = 0u32;
     let n = libc::getrandom(std::ptr::addr_of_mut!(v).cast(), 4, 0);
@@ -364,28 +372,34 @@ pub unsafe extern "win64" fn random_device() -> u32 {
     v
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn syserror_map_export(code: i32) -> *const c_char {
     syserror_map(code).as_ptr()
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn winerror_map_export(code: i32) -> i32 {
     winerror_map(code)
 }
 
 /// No SEH yet, so no exception is ever in flight.
+#[inline(never)]
 pub unsafe extern "win64" fn uncaught_exception() -> bool {
     false
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn query_perf_counter() -> i64 {
     (crate::api_ms_win_core_profile::monotonic_ns() / 100) as i64
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn query_perf_frequency() -> i64 {
     10_000_000
 }
 
 /// 100 ns intervals since 1970-01-01.
+#[inline(never)]
 pub unsafe extern "win64" fn xtime_get_ticks() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -406,6 +420,7 @@ pub struct YarnChar {
 
 /// `_Yarn<char>::operator=(const char*)`: frees the old copy, duplicates `src` with `malloc`
 /// (so the title's inline `free` matches).
+#[inline(never)]
 pub unsafe extern "win64" fn yarn_assign(this: *mut YarnChar, src: *const c_char) -> *mut YarnChar {
     if !std::ptr::eq((*this).ptr, src) {
         libc::free((*this).ptr.cast());
@@ -479,6 +494,7 @@ fn current_tid() -> i32 {
     unsafe { libc::syscall(libc::SYS_gettid) as i32 }
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn mtx_init_in_situ(m: *mut u8, kind: i32) {
     std::ptr::write_bytes(m.add(8), 0, 64);
     field_i32(m, OFF_TID).store(-1, Ordering::Relaxed);
@@ -486,8 +502,10 @@ pub unsafe extern "win64" fn mtx_init_in_situ(m: *mut u8, kind: i32) {
     field_i32(m, OFF_COUNT).store(0, Ordering::Relaxed);
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn mtx_destroy_in_situ(_m: *mut u8) {}
 
+#[inline(never)]
 pub unsafe extern "win64" fn mtx_lock(m: *mut u8) -> i32 {
     let tid = current_tid();
     let kind = field_i32(m, OFF_TYPE).load(Ordering::Relaxed);
@@ -512,6 +530,7 @@ pub unsafe extern "win64" fn mtx_lock(m: *mut u8) -> i32 {
     THRD_SUCCESS
 }
 
+#[inline(never)]
 pub unsafe extern "win64" fn mtx_unlock(m: *mut u8) -> i32 {
     let count = field_i32(m, OFF_COUNT);
     if count.load(Ordering::Relaxed) <= 0 {
