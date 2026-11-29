@@ -664,11 +664,51 @@ impl<'g> VkBackend<'g> {
                 flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
             }
         }
+        let volume = desc.dimension == TEXTURE3D;
+        let image_type = if volume {
+            vk::ImageType::TYPE_3D
+        } else {
+            vk::ImageType::TYPE_2D
+        };
+        // The device may not offer every usage the title asks for with this format: a usage
+        // that Vulkan would reject is dropped (storage) or the image is skipped (attachments,
+        // which the draws need).
+        let usable = |usage: vk::ImageUsageFlags, flags: vk::ImageCreateFlags| {
+            // SAFETY: a query on a physical device of this instance.
+            unsafe {
+                self.gpu
+                    .instance
+                    .get_physical_device_image_format_properties(
+                        self.gpu.phys,
+                        info.format,
+                        image_type,
+                        vk::ImageTiling::OPTIMAL,
+                        usage,
+                        flags,
+                    )
+            }
+            .is_ok()
+        };
         if storage {
-            usage |= vk::ImageUsageFlags::STORAGE;
+            if usable(usage | vk::ImageUsageFlags::STORAGE, flags) {
+                usage |= vk::ImageUsageFlags::STORAGE;
+            } else {
+                log_once(format!(
+                    "{:?} images cannot be storage images on this device",
+                    info.format
+                ));
+                storage = false;
+                flags &= !vk::ImageCreateFlags::EXTENDED_USAGE;
+            }
+        }
+        if !usable(usage, flags) {
+            log_once(format!(
+                "no image in {:?} with usage {usage:?} on this device",
+                info.format
+            ));
+            return None;
         }
         let n = u32::from(desc.depth_or_array_size).max(1);
-        let volume = desc.dimension == TEXTURE3D;
         // views may reinterpret the format (typeless, sRGB); 2D arrays of 6 layers or a
         // multiple may be cubes
         if !volume && n % 6 == 0 && u64::from(h) == desc.width {
@@ -676,11 +716,7 @@ impl<'g> VkBackend<'g> {
         }
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
-            .image_type(if volume {
-                vk::ImageType::TYPE_3D
-            } else {
-                vk::ImageType::TYPE_2D
-            })
+            .image_type(image_type)
             .format(info.format)
             .extent(vk::Extent3D {
                 width: w,

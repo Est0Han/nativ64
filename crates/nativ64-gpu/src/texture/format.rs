@@ -2,8 +2,9 @@
 //!
 //! An element is a texel, or a 4 x 4 block of texels for the BC formats. Console-only formats
 //! (116-120, 189-191) come with the titles that use them: 118-120 are known, the others are
-//! unknown. UNVERIFIED (numbers from memory of the GDK header): 118 D16_UNORM_S8_UINT,
+//! unknown. Reference tables identify 118 D16_UNORM_S8_UINT,
 //! 119 R16_UNORM_X8_TYPELESS (its depth plane view), 120 X16_TYPELESS_G8_UINT (its stencil view).
+//! Their flag-dependent console allocation rules remain uncertain; see `docs/gpu.md`.
 
 /// How a format's data is split into planes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

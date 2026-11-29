@@ -231,6 +231,62 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
   about 23k lines (decoder 3.6k, IR + structuring 3.3k, resources 3.6k, DXIL emitter 19k): it
   is the long part, with its own spec before any code.
 
+### Texture and view formats
+
+`backend/vk/format.rs` maps DXGI resource and view formats; `texture/format.rs` describes
+storage sizes and planes, not colour conversion. Packed DXGI fields start at the least
+significant bit, whereas Vulkan packed names start at the most significant bit:
+
+| DXGI | Vulkan | Storage |
+| --- | --- | --- |
+| 85 B5G6R5_UNORM | R5G6B5_UNORM_PACK16 | 2 bytes |
+| 86 B5G5R5A1_UNORM | A1R5G5B5_UNORM_PACK16 | 2 bytes |
+| 115 B4G4R4A4_UNORM | A4R4G4B4_UNORM_PACK16 | 2 bytes |
+| 88/92 B8G8R8X8_UNORM/TYPELESS | B8G8R8A8_UNORM, implicit alpha one | 4 bytes |
+| 93 B8G8R8X8_UNORM_SRGB | B8G8R8A8_SRGB, implicit alpha one | 4 bytes |
+
+A4R4G4B4 is an optional core Vulkan 1.3 format; image creation can fail when the
+device lacks support. There is no expanded RGBA fallback for unsupported packed formats. X8 alpha
+references become one **before** the requested component mapping, including alpha broadcast
+to RGB. No additional console R8G8B8X8-like format number is established here.
+
+Signed-normalized DXGI views (13/31/37/51/58/63) retain SNORM instead of falling back
+to the resource interpretation. An unsupported sampled view format is refused.
+An sRGB sampled view applies Vulkan's RGB decoding once; alpha stays UNORM. The resource
+and view may have different encodings through `MUTABLE_FORMAT`. Presentation uses the
+**resource image's** format, not its last sampled/target view. Its blit pairs UNORM with
+UNORM or sRGB with sRGB in `SRGB_NONLINEAR` surface colour space, preserving encoded pixel
+values (apart from filtering/quantisation). A mismatched-only surface is refused; changing
+the source encoding rebuilds the swapchain. This does not establish console scanout gamma,
+HDR, colour LUTs or the interpretation of still-undecoded PresentX plane parameters.
+
+`shader/resource.rs` handles unified GFX10 **buffer** formats, where numeric type is part
+of FORMAT, rather than an independent NUM_FORMAT field. UNORM, SNORM, UINT, SINT and FLOAT
+loads select unified FORMAT or legacy DFMT/NFMT using RESOURCE_LEVEL (word 3 bit 24),
+then convert before V# DST_SEL selects channels or constants (integer one for UINT/SINT,
+float one otherwise). Registered buffer SRVs carry their component mapping in the view
+record too. Scaled and other unsupported packed buffer formats remain unsupported.
+Raw T# descriptors are not decoded by this backend: registered texture SRVs supply the
+DXGI format and component mapping. GFX10 image format 130 denotes RGBA8 sRGB, but there is
+no raw T# path here to apply it. Integer texture sampling also needs integer SPIR-V image
+types; the current sampled image arrays are float. These are known coverage gaps, not
+proven causes of the reported colours, and no guessed decoder or numeric conversion is added.
+
+Fact checks (read-only; no reference implementation copied): XCL `gpu/desc.rs:77-78,
+123-147,151-163` establishes unified image codes, packed order, sRGB and DST_SEL;
+X2W `startup_stubs/buffer_format_word3.h:1-4,40-59` establishes buffer selectors
+and `tools/startup/gfx2hlsl.py:173-178` the constant types and RESOURCE_LEVEL selection;
+VIctory `victory-gpu/src/resource.rs:125-128` and the NVIDIA mirror's same file `142-145`
+agree on ordinary packed/X8 sizes. Console 118-120 layouts differ between reference
+summaries and XCL's flag-dependent plane handling (`hle/xg.rs:165-203`); keep the current
+layout pending independent evidence. Sizes for other console-only formats remain unknown.
+The [DXGI format specification](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format),
+[X-channel interpretation](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/interpretation-of-x-channel),
+[Vulkan packed formats](https://docs.vulkan.org/spec/latest/chapters/formats.html) and
+[Vulkan blit conversions](https://docs.vulkan.org/spec/latest/chapters/copies.html#copies-blits)
+supply the API bit-order and transfer-function rules. Unit tests cover known packed pixels,
+X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swizzles.
+
 ### Deviations decided during G1
 
 - **View descriptors are ours, not RDNA2.** A CBV/SRV/UAV/sampler written through the device

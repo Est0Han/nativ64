@@ -58,25 +58,37 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         1 | 2 => info(F::R32G32B32A32_SFLOAT, COLOR, 16),
         9 | 10 => info(F::R16G16B16A16_SFLOAT, COLOR, 8),
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
+        13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
         15 | 16 => info(F::R32G32_SFLOAT, COLOR, 8),
         19 | 20 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         23 | 24 => info(F::A2B10G10R10_UNORM_PACK32, COLOR, 4),
         26 => info(F::B10G11R11_UFLOAT_PACK32, COLOR, 4),
         27 | 28 => info(F::R8G8B8A8_UNORM, COLOR, 4),
         29 => info(F::R8G8B8A8_SRGB, COLOR, 4),
+        31 => info(F::R8G8B8A8_SNORM, COLOR, 4),
         33 | 34 => info(F::R16G16_SFLOAT, COLOR, 4),
         35 => info(F::R16G16_UNORM, COLOR, 4),
+        37 => info(F::R16G16_SNORM, COLOR, 4),
         39 if ds => info(F::D32_SFLOAT, DEPTH, 4),
         39 | 41 => info(F::R32_SFLOAT, COLOR, 4),
         40 => info(F::D32_SFLOAT, DEPTH, 4),
         44 | 45 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         48 | 49 => info(F::R8G8_UNORM, COLOR, 2),
+        51 => info(F::R8G8_SNORM, COLOR, 2),
         53 if ds => info(F::D16_UNORM, DEPTH, 2),
         53 | 56 => info(F::R16_UNORM, COLOR, 2),
         54 => info(F::R16_SFLOAT, COLOR, 2),
+        58 => info(F::R16_SNORM, COLOR, 2),
         55 => info(F::D16_UNORM, DEPTH, 2),
         // A8_UNORM: an R8 image; sampled views move the red channel to alpha (`a8_swizzle`)
         60 | 61 | 65 => info(F::R8_UNORM, COLOR, 1),
+        63 => info(F::R8_SNORM, COLOR, 1),
+        // DXGI lists these fields from the low bit; Vulkan packed names start at the high bit.
+        85 => info(F::R5G6B5_UNORM_PACK16, COLOR, 2),
+        86 => info(F::A1R5G5B5_UNORM_PACK16, COLOR, 2),
+        115 => info(F::A4R4G4B4_UNORM_PACK16, COLOR, 2),
+        88 | 92 => info(F::B8G8R8A8_UNORM, COLOR, 4),
+        93 => info(F::B8G8R8A8_SRGB, COLOR, 4),
         87 | 90 => info(F::B8G8R8A8_UNORM, COLOR, 4),
         91 => info(F::B8G8R8A8_SRGB, COLOR, 4),
         70 | 71 => block(F::BC1_RGBA_UNORM_BLOCK, 8),
@@ -94,6 +106,40 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         97 | 98 => block(F::BC7_UNORM_BLOCK, 16),
         99 => block(F::BC7_SRGB_BLOCK, 16),
         _ => None,
+    }
+}
+
+/// Whether the image format applies the sRGB transfer function (RGB only).
+pub fn is_srgb(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::BC1_RGBA_SRGB_BLOCK
+            | F::BC2_SRGB_BLOCK
+            | F::BC3_SRGB_BLOCK
+            | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// Compose the requested mapping with the implicit alpha of a DXGI X8 view.
+/// Alpha references in any output channel must see one, even if the stored X byte is zero.
+pub fn x8_swizzle(requested: vk::ComponentMapping) -> vk::ComponentMapping {
+    use vk::ComponentSwizzle as S;
+    let channel = |s, identity| {
+        let s = if s == S::IDENTITY { identity } else { s };
+        if s == S::A {
+            S::ONE
+        } else {
+            s
+        }
+    };
+    vk::ComponentMapping {
+        r: channel(requested.r, S::R),
+        g: channel(requested.g, S::G),
+        b: channel(requested.b, S::B),
+        a: channel(requested.a, S::A),
     }
 }
 
@@ -176,6 +222,65 @@ pub fn vertex(dxgi: u32) -> Option<(vk::Format, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_normalized_views_keep_their_numeric_type() {
+        for (dxgi, format, bytes) in [
+            (13, vk::Format::R16G16B16A16_SNORM, 8),
+            (31, vk::Format::R8G8B8A8_SNORM, 4),
+            (37, vk::Format::R16G16_SNORM, 4),
+            (51, vk::Format::R8G8_SNORM, 2),
+            (58, vk::Format::R16_SNORM, 2),
+            (63, vk::Format::R8_SNORM, 1),
+        ] {
+            let f = lookup(dxgi, 0).unwrap();
+            assert_eq!((f.format, f.bytes), (format, bytes));
+        }
+    }
+
+    #[test]
+    fn packed_dxgi_pixels_keep_red_blue_and_alpha() {
+        // Decode according to Vulkan's MSB-first packed layout, not the DXGI name.
+        let decode = |format, pixel: u16| match format {
+            vk::Format::R5G6B5_UNORM_PACK16 => [pixel >> 11, pixel >> 5 & 63, pixel & 31, 1],
+            vk::Format::A1R5G5B5_UNORM_PACK16 => {
+                [pixel >> 10 & 31, pixel >> 5 & 31, pixel & 31, pixel >> 15]
+            }
+            vk::Format::A4R4G4B4_UNORM_PACK16 => {
+                [pixel >> 8 & 15, pixel >> 4 & 15, pixel & 15, pixel >> 12]
+            }
+            _ => panic!("unexpected packed format"),
+        };
+        for (dxgi, pixel, rgba) in [
+            (85, 0xc945, [25, 10, 5, 1]),
+            (86, 0xe545, [25, 10, 5, 1]),
+            (115, 0xa735, [7, 3, 5, 10]),
+        ] {
+            let f = lookup(dxgi, 0).unwrap();
+            assert_eq!(f.bytes, 2);
+            assert_eq!(decode(f.format, pixel), rgba, "DXGI {dxgi}");
+        }
+    }
+
+    #[test]
+    fn x8_alpha_is_one_before_the_requested_swizzle() {
+        use vk::ComponentSwizzle as S;
+        let requested = vk::ComponentMapping {
+            r: S::A,
+            g: S::ZERO,
+            b: S::R,
+            a: S::IDENTITY,
+        };
+        let m = x8_swizzle(requested);
+        assert_eq!([m.r, m.g, m.b, m.a], [S::ONE, S::ZERO, S::R, S::ONE]);
+        let m = x8_swizzle(vk::ComponentMapping::default());
+        assert_eq!([m.r, m.g, m.b, m.a], [S::R, S::G, S::B, S::ONE]);
+        for (dxgi, srgb) in [(88, false), (92, false), (93, true)] {
+            let f = lookup(dxgi, 0).unwrap();
+            assert_eq!(f.bytes, 4);
+            assert_eq!(is_srgb(f.format), srgb);
+        }
+    }
 
     #[test]
     fn a8_is_an_r8_image_read_as_alpha() {

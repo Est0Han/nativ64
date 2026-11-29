@@ -300,6 +300,23 @@ fn a8_blend(b: &Blend) -> Blend {
     a
 }
 
+/// The blend state of an X8 target (B8G8R8X8, DXGI 88 and 93 stand on a format with an alpha
+/// channel that the title never sees): destination alpha is the constant one the title reads
+/// back, so its factors become ONE / ZERO.
+fn x8_blend(b: &Blend) -> Blend {
+    let one = |f: u32| match f {
+        7 => 2,
+        8 => 1,
+        f => f,
+    };
+    let mut x = *b;
+    x.src = one(b.src);
+    x.dst = one(b.dst);
+    x.src_alpha = one(b.src_alpha);
+    x.dst_alpha = one(b.dst_alpha);
+    x
+}
+
 fn attachment(b: &Blend) -> Result<vk::PipelineColorBlendAttachmentState, String> {
     if b.logic_enable {
         return Err("a blend logic operation".into());
@@ -595,6 +612,12 @@ fn build(
             let b = &fixed.targets[if fixed.independent_blend { i } else { 0 }];
             if g.target_formats.get(i).is_some_and(|&f| io::a8_target(f)) {
                 attachment(&a8_blend(b))
+            } else if g
+                .target_formats
+                .get(i)
+                .is_some_and(|&f| matches!(f, 88 | 92 | 93))
+            {
+                attachment(&x8_blend(b))
             } else {
                 attachment(b)
             }
@@ -890,6 +913,8 @@ pub fn srgb_twin(dxgi: u32) -> Option<u32> {
         29 => Some(28),
         87 => Some(91),
         91 => Some(87),
+        88 => Some(93),
+        93 => Some(88),
         _ => None,
     }
 }
@@ -922,5 +947,21 @@ mod a8_tests {
             0
         );
         assert!(io::a8_target(65) && !io::a8_target(28));
+    }
+
+    #[test]
+    fn x8_blend_reads_destination_alpha_as_one() {
+        let b = Blend {
+            enable: true,
+            src: 7,
+            dst: 8,
+            src_alpha: 8,
+            dst_alpha: 7,
+            ..Blend::default()
+        };
+        let x = x8_blend(&b);
+        assert_eq!((x.src, x.dst, x.src_alpha, x.dst_alpha), (2, 1, 1, 2));
+        assert_eq!(srgb_twin(88), Some(93));
+        assert_eq!(srgb_twin(93), Some(88));
     }
 }

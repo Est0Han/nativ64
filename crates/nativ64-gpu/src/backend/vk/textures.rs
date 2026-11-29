@@ -330,8 +330,21 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     } else {
         match super::format::lookup(dxgi, 0) {
             Some(FormatInfo { format, .. }) => format,
+            // UINT/SINT views are not handled yet: sample as the resource's own format when
+            // the texel sizes agree.
             None => {
-                log_once(format!("no Vulkan format for a view in DXGI format {dxgi}"));
+                let same_size = crate::texture::format::format_info(dxgi)
+                    .zip(crate::texture::format::format_info(t.desc.format))
+                    .is_some_and(|(v, r)| v.element_bytes == r.element_bytes && v.block == r.block);
+                if !same_size {
+                    log_once(format!("no Vulkan format for a view in DXGI format {dxgi}"));
+                    return None;
+                }
+                log_once(format!(
+                    "no Vulkan format for a view in DXGI format {dxgi}: sampling it as the \
+                     resource's format {}",
+                    t.desc.format
+                ));
                 t.info.format
             }
         }
@@ -339,6 +352,9 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     let mut swizzle = components(mapping);
     if dxgi == 65 || (dxgi == 0 && t.desc.format == 65) {
         swizzle = super::format::a8_swizzle(swizzle);
+    }
+    if matches!(if dxgi == 0 { t.desc.format } else { dxgi }, 88 | 92 | 93) {
+        swizzle = super::format::x8_swizzle(swizzle);
     }
     let key: TexKey = [
         ty.as_raw() as u32,
@@ -1742,6 +1758,61 @@ mod tests {
         assert!(all_pixels(&run(&mut b, t4), [0, 0, 255, 255]), "mip 1 only");
         assert_eq!(uploads_of(&b, tex), 1, "uploaded once, used four times");
         list.clear();
+    }
+
+    #[test]
+    fn x8_and_srgb_views_sample_with_their_declared_interpretation() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let base = vec![255u8, 0, 128, 0];
+        // Stored BGRA bytes have X=0; sRGB 128 decodes to linear 55/255. Packed 16-bit
+        // pixels are little-endian words in Vulkan's MSB-first layout (see `format.rs`).
+        for (resource_format, view_format, mapping, bytes, expected) in [
+            (88, 0, DEFAULT_MAPPING, &base, [128, 0, 255, 255]),
+            (92, 93, DEFAULT_MAPPING, &base, [55, 0, 255, 255]),
+            (
+                88,
+                88,
+                3 | 1 << 3 | 2 << 6 | 5 << 9,
+                &base,
+                [255, 0, 255, 255],
+            ),
+            (28, 29, DEFAULT_MAPPING, &base, [255, 0, 55, 0]),
+            (29, 28, DEFAULT_MAPPING, &base, [255, 0, 128, 0]),
+            // 0x40 is positive in SNORM (64/127, about 0.5): a real value, not a hole
+            (
+                28,
+                31,
+                DEFAULT_MAPPING,
+                &vec![0x40, 0, 0x40, 0],
+                [128, 0, 128, 0],
+            ),
+            // an unsupported integer view of the same texel size reads the resource's format
+            (28, 30, DEFAULT_MAPPING, &base, [255, 0, 128, 0]),
+            (85, 0, DEFAULT_MAPPING, &vec![0x00, 0xf8], [255, 0, 0, 255]),
+            (85, 0, DEFAULT_MAPPING, &vec![0x1f, 0x00], [0, 0, 255, 255]),
+            (86, 0, DEFAULT_MAPPING, &vec![0x00, 0xfc], [255, 0, 0, 255]),
+            (86, 0, DEFAULT_MAPPING, &vec![0x1f, 0x00], [0, 0, 255, 0]),
+            (115, 0, DEFAULT_MAPPING, &vec![0x00, 0xff], [255, 0, 0, 255]),
+            (115, 0, DEFAULT_MAPPING, &vec![0x0f, 0x00], [0, 0, 255, 0]),
+        ] {
+            let d = desc(8, 8, 1, resource_format, 0, 0);
+            let tex = resource_at(tiled_memory(&d, |_, _, _, _| bytes.clone()), d);
+            let t = table();
+            let vd = (view_format != 0).then_some([view_format, 4, mapping, 0, 1, 0, 0, 0, 0, 0]);
+            srv(tex, vd, t + 0x20);
+            b.execute(&[textured_draw(pipe, handle, t)]);
+            let r = b.read_back(target).unwrap();
+            assert!(
+                all_pixels(&r, expected),
+                "resource {resource_format}, view {view_format}, bytes {bytes:?}: {:?}",
+                pixel(&r, 3, 3)
+            );
+        }
     }
 
     #[test]
