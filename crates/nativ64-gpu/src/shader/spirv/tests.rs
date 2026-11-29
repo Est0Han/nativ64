@@ -3656,6 +3656,7 @@ pub(crate) mod stage {
     const OP_SAMPLED_IMAGE: u32 = 86;
     const OP_SAMPLE_IMPLICIT: u32 = 87;
     const OP_SAMPLE_EXPLICIT: u32 = 88;
+    const OP_IMAGE_GATHER: u32 = 96;
     const OP_STORE: u32 = 62;
     const DESCRIPTOR_SET: u32 = 34;
     const BINDING: u32 = 33;
@@ -3839,6 +3840,27 @@ pub(crate) mod stage {
             let w = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
             assert_eq!(count_op(&w, OP_SAMPLE_EXPLICIT) == 1, explicit, "{sample}");
             assert_eq!(count_op(&w, OP_SAMPLE_IMPLICIT) == 1, !explicit, "{sample}");
+        }
+    }
+
+    #[test]
+    fn image_gather4_lz_gathers_one_component_of_a_2d_footprint() {
+        for (gather, component) in [
+            ("image_gather4_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D", 1),
+            ("image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY", 0),
+            ("image_gather4_lz v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_CUBE", 3),
+        ] {
+            let w = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[gather])), None);
+            assert_eq!(count_op(&w, OP_IMAGE_GATHER), 1, "{gather}");
+            assert_eq!(count_op(&w, OP_SAMPLE_IMPLICIT), 0, "{gather}");
+            assert_eq!(count_op(&w, OP_SAMPLE_EXPLICIT), 0, "{gather}");
+            // the component is the last operand, a constant of the dmask bit's index
+            let at = insts(&w).into_iter().find(|(op, _)| *op == OP_IMAGE_GATHER).unwrap().1;
+            let k = *at.last().unwrap();
+            assert!(
+                insts(&w).iter().any(|(op, o)| *op == 43 && o[1] == k && o[2] == component),
+                "{gather}"
+            );
         }
     }
 

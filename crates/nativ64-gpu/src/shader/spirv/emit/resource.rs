@@ -1309,8 +1309,11 @@ impl<'a> Tr<'a> {
             "image_sample" => (false, false),
             "image_sample_l" => (true, false),
             "image_sample_lz" => (true, true),
+            // base level, whatever the stage: nothing to derive
+            "image_gather4_lz" => (true, true),
             _ => return Ok(None),
         };
+        let gather = name == "image_gather4_lz";
         let m = i.img;
         if m.a16 || m.d16 || m.tfe || m.lwe || m.unorm {
             return refuse(&format!("{name} with a16, d16, tfe, lwe or unorm"));
@@ -1318,6 +1321,10 @@ impl<'a> Tr<'a> {
         let Some((_, _, ncoord)) = Self::image_dim(m.dim) else {
             return refuse(&format!("{name} on dimension {}", m.dim));
         };
+        // a gather reads the four texels of a 2D footprint: not on a 1D or 3D image
+        if gather && !matches!(m.dim, 1 | 3 | 5) {
+            return refuse(&format!("{name} on dimension {}", m.dim));
+        }
         let ns = c.srcs.len();
         if ns < 3 || c.srcs[ns - 2].len() < 8 || c.srcs[ns - 1].len() < 4 {
             return bad("an image sample whose operands do not match its form");
@@ -1336,7 +1343,15 @@ impl<'a> Tr<'a> {
             return refuse("image_sample with implicit derivatives in a compute program");
         }
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
-        if chans.len() != c.inst.dsts.len() {
+        if gather {
+            // one channel, four texels
+            if chans.len() != 1 {
+                return refuse(&format!("{name} with dmask {:#x}", m.dmask));
+            }
+            if c.inst.dsts.len() != 4 {
+                return bad("an image gather whose results are not four dwords");
+            }
+        } else if chans.len() != c.inst.dsts.len() {
             return bad("an image sample whose results do not match its dmask");
         }
         // the resource: only a table slot has an image we can name
@@ -1385,7 +1400,10 @@ impl<'a> Tr<'a> {
             self.g.op(Op::CompositeConstruct, tv, &cs)
         };
         let v4 = self.vec4(Class::Float);
-        let res = if !explicit {
+        let res = if gather {
+            let comp = self.g.k(chans[0]);
+            self.g.op(Op::ImageGather, v4, &[si, coord, comp])
+        } else if !explicit {
             self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
         } else {
             let lod = if zero_lod {
@@ -1399,7 +1417,9 @@ impl<'a> Tr<'a> {
                 .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
         };
         let mut out = Vec::new();
-        for (j, ch) in chans.into_iter().enumerate() {
+        // a gather returns all four texels, the sample the channels of dmask
+        let picked: Vec<u32> = if gather { (0..4).collect() } else { chans };
+        for (j, ch) in picked.into_iter().enumerate() {
             let x = self.g.op(Op::CompositeExtract, tf, &[res, ch]);
             let bits = self.g.as_bits(x);
             out.push(self.lane_result(c, j, bits));
