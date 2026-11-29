@@ -408,6 +408,9 @@ impl Gpu {
         }
         let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
             .shader_maximal_reconvergence(true);
+        let (fault_exts, device_fault) = super::fault::extensions(&have);
+        exts.extend(fault_exts.iter().map(|n| n.as_ptr()));
+        let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .enabled_extension_names(&exts)
@@ -421,10 +424,16 @@ impl Gpu {
         if mesh.is_some() {
             info = info.push_next(&mut mesh_features);
         }
+        if device_fault {
+            info = info.push_next(&mut df);
+        }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {
             instance.create_device(phys, &info, None)
         })?;
+        if !fault_exts.is_empty() {
+            super::fault::install(instance, &device, family, device_fault);
+        }
         Ok((device, swapchain))
     }
 
@@ -662,6 +671,9 @@ pub(super) unsafe fn wait_fence(
             r => break r,
         }
     };
+    if let Err(e) = r {
+        super::fault::report(e);
+    }
     super::profile::exec_since(super::profile::Exec::WaitNs, t0);
     r
 }

@@ -8,6 +8,7 @@ mod bindless;
 mod compute;
 mod device;
 mod draw;
+mod fault;
 mod format;
 mod gpumem;
 mod image;

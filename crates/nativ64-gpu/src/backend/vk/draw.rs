@@ -613,7 +613,7 @@ impl<'g> VkBackend<'g> {
     }
 
     /// The bound pipeline's serial and stage hashes, for the skip trace.
-    fn describe_bound_pipeline(&self) -> String {
+    pub(super) fn describe_bound_pipeline(&self) -> String {
         let ptr = self.draw.list.pipeline;
         // SAFETY: the pointer was recorded from a live pipeline object of ours (or is 0).
         match (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
@@ -1055,6 +1055,20 @@ impl<'g> VkBackend<'g> {
                     Some(&[u64::from(v.stride)]),
                 );
             }
+            super::fault::mark(cb, || {
+                let vb: Vec<String> = vbufs
+                    .iter()
+                    .map(|(slot, m, v)| format!("{slot}:{:#x}+{:#x}", m.address, v.size))
+                    .collect();
+                format!(
+                    "frame {} draw {c:?} pipeline {} root {:?} block {} vbufs [{}]",
+                    self.frames,
+                    self.describe_bound_pipeline(),
+                    self.draw.list.root,
+                    super::fault::block_note(&block),
+                    vb.join(" ")
+                )
+            });
             match (c, index) {
                 (_, _) if groups.is_some() => {
                     let g = groups.expect("mesh groups checked above");

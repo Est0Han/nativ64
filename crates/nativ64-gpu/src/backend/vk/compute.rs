@@ -141,6 +141,15 @@ impl VkBackend<'_> {
                 0,
                 &root_address.to_le_bytes(),
             );
+            super::fault::mark(cb, || {
+                format!(
+                    "frame {} dispatch {groups:?} pipeline {} root {:?} block {}",
+                    self.frames,
+                    self.describe_bound_pipeline(),
+                    self.draw.list.croot,
+                    super::fault::block_note(&block)
+                )
+            });
             d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
         }
         global_barrier(d, cb);
