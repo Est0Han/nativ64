@@ -4268,6 +4268,33 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_d16_image_load_packs_its_channels_as_half_pairs() {
+        for dmask in ["0xf", "0x7"] {
+            let load = format!(
+                "image_load v[8:9], v[0:1], s[24:31] dmask:{dmask} dim:SQ_RSRC_IMG_2D unorm d16"
+            );
+            let lines = [
+                "s_mov_b32 s2, s5",
+                "s_mov_b32 s3, 0",
+                "s_load_dwordx8 s[24:31], s[2:3], null",
+                "s_waitcnt lgkmcnt(0)",
+                load.as_str(),
+            ];
+            let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+            c.table = Some(5);
+            c.used = vec![(0, 0, 5)];
+            let t = translate_full(&cs_blob(&lines, &c), None);
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+            // two dwords, each a PackHalf2x16
+            let packs = insts(&t.words)
+                .iter()
+                .filter(|(op, o)| *op == 12 && o[3] == 58)
+                .count();
+            assert_eq!(packs, 2, "dmask {dmask}");
+        }
+    }
+
+    #[test]
     fn unsupported_image_forms_are_refused_by_name() {
         // a store of two channels
         let (chunk, op) = refused_cs(&cs_image_copy(&[

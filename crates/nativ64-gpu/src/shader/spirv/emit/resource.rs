@@ -1457,7 +1457,9 @@ impl<'a> Tr<'a> {
             return Ok(None);
         }
         let m = i.img;
-        if m.d16 || m.tfe || m.lwe {
+        // d16 loads pack the channels as half pairs; a d16 store and the status dword of tfe
+        // and lwe are not translated
+        if (m.d16 && store) || m.tfe || m.lwe {
             return refuse(&format!("{name} with d16, tfe or lwe"));
         }
         let dim = match m.dim {
@@ -1570,14 +1572,30 @@ impl<'a> Tr<'a> {
             self.g.op(Op::ImageRead, v4, &[image, coord])
         };
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
-        if chans.len() != c.inst.dsts.len() {
+        let ndst = if m.d16 { chans.len().div_ceil(2) } else { chans.len() };
+        if ndst != c.inst.dsts.len() {
             return bad("an image load whose results do not match its dmask");
         }
+        let mut vals = Vec::new();
+        for ch in chans {
+            vals.push(self.g.op(Op::CompositeExtract, tf, &[res, ch]));
+        }
         let mut out = Vec::new();
-        for (j, ch) in chans.into_iter().enumerate() {
-            let x = self.g.op(Op::CompositeExtract, tf, &[res, ch]);
-            let bits = self.g.as_bits(x);
-            out.push(self.lane_result(c, j, bits));
+        if m.d16 {
+            // two channels per dword, the first in the low half
+            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+            let zero = self.g.fconst(0.0);
+            for (j, pair) in vals.chunks(2).enumerate() {
+                let hi = pair.get(1).copied().unwrap_or(zero);
+                let v = self.g.op(Op::CompositeConstruct, v2, &[pair[0], hi]);
+                let packed = self.g.ext(tu, GL::PackHalf2x16, &[v]);
+                out.push(self.lane_result(c, j, packed));
+            }
+        } else {
+            for (j, x) in vals.into_iter().enumerate() {
+                let bits = self.g.as_bits(x);
+                out.push(self.lane_result(c, j, bits));
+            }
         }
         Ok(Some(out))
     }
