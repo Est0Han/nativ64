@@ -103,11 +103,17 @@ APIs only (libc as its only dependency).
   (`take_released`). Each `execute` drains the queue first: the image and its cached views go,
   the registry entries that named it are classified again (a hole, or a texture when a new
   resource sits at the same address; `TexState::by_res` gives the indices) and their descriptors
-  are written again. When `vkAllocateMemory` fails for an image, host-owned images (not GPU
-  written) not used by the current submission are destroyed, least recently used first (placed
-  images included), until it succeeds; they are made and uploaded again at next use. The sync
-  visits every registered texture in each submission, so a working set above device memory
-  evicts in a cycle. The root block arena is kept across submissions, made in `DrawState::begin`
+  are written again.
+- Image memory budget (`Gpu::image_budget`): 3 GiB, or `NATIV64_VRAM_BUDGET=<MiB>`, never more
+  than 80% of the device-local heap (`device_budget`). Only the textures a draw's or
+  dispatch's root tables reach are wanted: they get an image, and when there is no room,
+  host-owned images (not GPU written) used neither by the current submission nor earlier in
+  the current frame (or not for 256 submissions, when nothing is presented) are destroyed,
+  least recently used first (placed images included); they are made and uploaded again at next
+  use. A texture that still finds no room reads zero; an image the GPU writes may pass the
+  budget up to `device_budget`. What only a shader that indexes the whole heap could read is
+  made once a frame in the room left under 7/8 of the budget, 32 MiB of uploads a round; it
+  evicts nothing and is the first to go. The root block arena is kept across submissions, made in `DrawState::begin`
   before any image, and doubled (or sized to the need if larger) when a submission has more draws.
   `ReplayStats` counts images and placed images alive with their bytes, released and evictions,
   printed every 600 frames and with `NATIV64_PROFILE`.

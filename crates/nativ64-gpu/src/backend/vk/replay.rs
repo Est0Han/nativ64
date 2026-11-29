@@ -37,6 +37,16 @@ const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
 /// The most evicted addresses `VkBackend::evicted_at` remembers.
 const EVICTED_CAP: usize = 1 << 16;
+/// `TitleImage::frame` of an image no draw used.
+pub(super) const NEVER: u64 = u64::MAX;
+/// The resource flags of what the GPU writes: render target, depth stencil, unordered access.
+pub(super) const GPU_WRITABLE: u32 = 0x7;
+
+/// The part of the image budget the textures only a whole-heap shader could read may fill: the
+/// rest stays free for what the draws' tables name next.
+pub(super) fn extra_budget(budget: u64) -> u64 {
+    budget - budget / 8
+}
 
 /// A device-local image standing for one title resource.
 pub(super) struct TitleImage {
@@ -58,6 +68,9 @@ pub(super) struct TitleImage {
     pub(super) seen: u64,
     /// The submission that last used the image (eviction spares the current one's).
     pub(super) touched: u64,
+    /// The presented frame count when a draw last used the image (eviction spares the current
+    /// frame's); `NEVER` for one only a whole-heap shader could read.
+    pub(super) frame: u64,
     /// Bytes of device memory (`vkGetImageMemoryRequirements`).
     pub(super) size: u64,
     /// What the write watch told this image's pages last.
@@ -275,6 +288,14 @@ pub struct VkBackend<'g> {
     /// The most `image_live` may reach, read at the start of each execute
     /// (`Gpu::image_budget`).
     alloc_budget: u64,
+    /// The most `image_live` may reach for an image the GPU writes, when nothing is left to
+    /// evict under `alloc_budget` (`Gpu::device_budget`).
+    hard_budget: u64,
+    /// While the textures only a whole-heap shader could read are made: they take the room
+    /// under `extra_budget` and evict nothing.
+    pub(super) extra: bool,
+    /// An image found no room in this round of extras.
+    pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
     /// is made in it, so that a wanted set larger than the budget costs one failure, not one
     /// eviction scan per image.
@@ -421,6 +442,9 @@ impl<'g> VkBackend<'g> {
             mem_report: None,
             image_live: 0,
             alloc_budget: u64::MAX,
+            hard_budget: u64::MAX,
+            extra: false,
+            extra_full: false,
             full_at: None,
             #[cfg(test)]
             budget: None,
@@ -466,10 +490,12 @@ impl<'g> VkBackend<'g> {
         #[cfg(test)]
         {
             self.alloc_budget = self.budget.unwrap_or(u64::MAX);
+            self.hard_budget = self.alloc_budget;
         }
         #[cfg(not(test))]
         {
             self.alloc_budget = gpu.image_budget();
+            self.hard_budget = gpu.device_budget();
         }
         super::profile::count(super::profile::Count::Submissions, 1);
         let ts = super::profile::start();
@@ -479,7 +505,9 @@ impl<'g> VkBackend<'g> {
         if draws > 0 {
             // what the draws can read gets an image; the rest stays out of device memory
             let prep = super::profile::exec_timer(super::profile::Exec::PrepNs);
-            self.tex.wanted = super::residency::scan(lists, &mut self.tex.reads);
+            let scan = super::residency::scan(lists, &mut self.tex.reads);
+            self.tex.wanted = scan.wanted;
+            self.tex.whole = scan.whole;
             drop(prep);
             // The textures are synced in passes of at most `UPLOAD_CAP` staged bytes, each
             // submitted and waited for, so that the staging of a scene change's textures
@@ -583,9 +611,10 @@ impl<'g> VkBackend<'g> {
         // SAFETY: `res` was recorded by a list method from a live resource of ours.
         let (desc, address) = unsafe { info_of(res as *mut _) }?;
         let submission = self.tex.submission;
+        let frames = self.frames;
         if let Some(Some(t)) = self.images.get_mut(&res) {
             if t.desc == desc {
-                t.touched = submission;
+                (t.touched, t.frame) = (submission, frames);
                 return Some(t.img());
             }
         }
@@ -753,24 +782,50 @@ impl<'g> VkBackend<'g> {
                 }
             };
             let req = d.get_image_memory_requirements(image);
-            if self.full_at == Some(self.tex.submission) {
+            let full = self.full_at == Some(self.tex.submission);
+            let written = desc.flags & GPU_WRITABLE != 0;
+            if full && !written {
                 d.destroy_image(image, None);
                 return None;
             }
-            let mut mem = self.allocate_image_memory(d, &req);
-            if mem.is_none() {
+            // tests set the budget between two submissions, without an execute
+            #[cfg(test)]
+            if let Some(b) = self.budget {
+                (self.alloc_budget, self.hard_budget) = (b, b);
+            }
+            #[cfg(test)]
+            if self.budget.is_none() {
+                (self.alloc_budget, self.hard_budget) = (u64::MAX, u64::MAX);
+            }
+            let limit = if self.extra {
+                extra_budget(self.alloc_budget)
+            } else {
+                self.alloc_budget
+            };
+            let mut mem = self.allocate_image_memory(d, &req, limit);
+            if mem.is_none() && !self.extra && !full {
                 let _t = super::profile::exec_timer(super::profile::Exec::EvictNs);
                 // out of device memory: host-owned images not used by this submission are
                 // freed (they upload again when next made), oldest first
                 for victim in self.eviction_order() {
                     self.evict(victim);
-                    mem = self.allocate_image_memory(d, &req);
+                    mem = self.allocate_image_memory(d, &req, limit);
                     if mem.is_some() {
                         break;
                     }
                 }
             }
+            // a draw or dispatch cannot do without what it writes: over the budget of the
+            // textures, while the device has room
+            if mem.is_none() && !self.extra && written && self.hard_budget > limit {
+                mem = self.allocate_image_memory(d, &req, self.hard_budget);
+            }
             let Some(memory) = mem else {
+                if self.extra {
+                    self.extra_full = true;
+                    d.destroy_image(image, None);
+                    return None;
+                }
                 log_once(format!("no memory for an image of {desc:?}"));
                 self.full_at = Some(self.tex.submission);
                 d.destroy_image(image, None);
@@ -825,7 +880,8 @@ impl<'g> VkBackend<'g> {
                 uploaded: None,
                 uploads: 0,
                 seen: 0,
-                touched: self.tex.submission,
+                touched: if self.extra { 0 } else { self.tex.submission },
+                frame: if self.extra { NEVER } else { self.frames },
                 size: req.size,
                 watched: Default::default(),
                 views: HashMap::new(),
@@ -836,17 +892,14 @@ impl<'g> VkBackend<'g> {
     }
 
     /// Device-local memory for an image, None when the device has none or the images would
-    /// pass the budget (`alloc_budget`; in tests, `budget`).
+    /// pass `budget` bytes.
     fn allocate_image_memory(
         &mut self,
         d: &Device,
         req: &vk::MemoryRequirements,
+        budget: u64,
     ) -> Option<ImageMem> {
         let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
-        #[cfg(test)]
-        let budget = self.budget.unwrap_or(u64::MAX);
-        #[cfg(not(test))]
-        let budget = self.alloc_budget;
         if self.image_live.saturating_add(req.size) > budget {
             return None;
         }

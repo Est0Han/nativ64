@@ -15,8 +15,11 @@
 //!   touched it), its host memory is hashed and, if the hash differs from the last upload,
 //!   detiled (`texture::detile`, every mip and array slice of the one colour plane) into a
 //!   staging buffer and copied in. A registered texture that no draw reads has no image;
-//! * the host images that this submission does not read are freed, least recently used first,
-//!   while the images exceed the device's budget (`Gpu::image_budget`, `VkBackend::trim`);
+//! * the host images that neither this submission nor an earlier one of the frame reads are
+//!   freed, least recently used first, while the images exceed the budget
+//!   (`Gpu::image_budget`, `VkBackend::trim`);
+//! * once a frame, what a shader that indexes the whole heap could read besides that gets the
+//!   room left (`VkBackend::fill_extras`): it evicts nothing and goes first;
 //! * the descriptors of the changed entries are written once: a `VkImageView` per resident
 //!   texture (cached on the image by description), a 1x1 zero RGBA8 view for every index that
 //!   is not a usable texture or whose image is not resident, a `VkSampler` per heap sampler, a
@@ -47,7 +50,7 @@
 
 use super::format::FormatInfo;
 use super::profile::{self, Count, Exec, Phase};
-use super::replay::{global_barrier, mip_count, TitleImage, VkBackend};
+use super::replay::{global_barrier, mip_count, TitleImage, VkBackend, GPU_WRITABLE, NEVER};
 use super::sampler::Spec;
 use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
@@ -116,6 +119,10 @@ pub(super) struct TexState {
     rewrite: HashSet<u32>,
     /// The registry indices the draws of the submission can read (`residency::scan`).
     pub(super) wanted: HashSet<u32>,
+    /// The heaps a shader of the submission can index anywhere (`residency::Scan::whole`).
+    pub(super) whole: Vec<super::residency::Heap>,
+    /// The frame and submission of the last round of `fill_extras`.
+    extras_at: Option<(u64, u64)>,
     /// By pipeline serial: what its shaders read of the resource heap.
     pub(super) reads: HashMap<u64, super::pipeline::HeapReads>,
     /// By registry index: the view its descriptor holds (null: the hole).
@@ -148,6 +155,14 @@ pub(super) struct TexState {
 /// staging buffers are host memory the driver pins, and a scene change can upload gigabytes
 /// of textures at once.
 pub(super) const UPLOAD_CAP: u64 = 64 << 20;
+
+/// A round of `fill_extras` makes no further image once it staged this much: what only a
+/// whole-heap shader could read comes in over several frames instead of stalling one.
+const EXTRA_UPLOAD: u64 = 32 << 20;
+
+/// Submissions after which an image of the current frame may be evicted, and after which a new
+/// round of `fill_extras` runs, when nothing is presented (scene loads).
+const FRAME_SUBMISSIONS: u64 = 256;
 
 impl TexState {
     /// Entries classified so far (one per registry index seen).
@@ -744,10 +759,10 @@ impl<'g> VkBackend<'g> {
 
     /// The image of a placed view, made at its first use; None when it has none.
     fn placed_image(&mut self, d: &Device, cb: vk::CommandBuffer, key: PlacedKey) -> bool {
-        let submission = self.tex.submission;
+        let (submission, frames) = (self.tex.submission, self.frames);
         if let Some(t) = self.placed.get_mut(&key) {
             if let Some(t) = t {
-                t.touched = submission;
+                (t.touched, t.frame) = (submission, frames);
             }
             return t.is_some();
         }
@@ -835,22 +850,39 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// The host-owned images not used by the current submission, the least recently used
-    /// first: what can be freed to make room.
-    pub(super) fn eviction_order(&self) -> Vec<Victim> {
+    /// A whole-heap shader of this submission can sample any image in its descriptors: the
+    /// extras are marked used by it, so that none is destroyed while its draws are recorded.
+    pub(super) fn hold_extras(&mut self) {
         let now = self.tex.submission;
-        let mut v: Vec<(u64, Victim)> = Vec::new();
+        for t in self.images.values_mut().chain(self.placed.values_mut()) {
+            if let Some(t) = t.as_mut().filter(|t| t.frame == NEVER) {
+                t.touched = now;
+            }
+        }
+    }
+
+    /// The host-owned images used neither by the current submission nor by an earlier one of
+    /// the current frame (they would be made again before it ends): what can be freed to make
+    /// room, those no table named first, then the least recently used.
+    pub(super) fn eviction_order(&self) -> Vec<Victim> {
+        let (now, frame) = (self.tex.submission, self.frames);
+        let free = |t: &TitleImage| {
+            !t.gpu_owned
+                && t.touched < now
+                && (t.frame != frame || now - t.touched > FRAME_SUBMISSIONS)
+        };
+        let mut v: Vec<((bool, u64), Victim)> = Vec::new();
         for (res, t) in &self.images {
-            if let Some(t) = t.as_ref().filter(|t| !t.gpu_owned && t.touched < now) {
-                v.push((t.touched, Victim::Image(*res)));
+            if let Some(t) = t.as_ref().filter(|t| free(t)) {
+                v.push(((t.frame != NEVER, t.touched), Victim::Image(*res)));
             }
         }
         for (key, t) in &self.placed {
-            if let Some(t) = t.as_ref().filter(|t| !t.gpu_owned && t.touched < now) {
-                v.push((t.touched, Victim::Placed(*key)));
+            if let Some(t) = t.as_ref().filter(|t| free(t)) {
+                v.push(((t.frame != NEVER, t.touched), Victim::Placed(*key)));
             }
         }
-        v.sort_by_key(|(touched, _)| *touched);
+        v.sort_by_key(|(order, _)| *order);
         v.into_iter().map(|(_, victim)| victim).collect()
     }
 
@@ -1139,6 +1171,93 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// What a whole-heap shader can read among the registry indices `indices`: the resident
+    /// textures are uploaded again when the host changed them, and the others get an image
+    /// while there is room under `extra_budget`, until `EXTRA_UPLOAD` bytes are staged.
+    /// Nothing is evicted for them, none is marked used (they are the first to go when a
+    /// table names something else) and nothing the GPU can write is made: an unordered or
+    /// target view in a heap says nothing about a write. True when a copy was recorded.
+    pub(super) fn fill_extras(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        indices: &[u32],
+    ) -> bool {
+        let start = self.tex.staged;
+        let mut uploaded = false;
+        let mut done = HashSet::new();
+        let mut done_placed = HashSet::new();
+        self.extra = true;
+        self.extra_full = false;
+        for &i in indices {
+            if self.tex.wanted.contains(&i) {
+                continue;
+            }
+            let room = !self.extra_full && self.tex.staged - start < EXTRA_UPLOAD;
+            match self.tex.entries.get(i as usize) {
+                Some(&Entry::Texture { res, .. }) if done.insert(res) => {
+                    let Some((desc, address)) = info_of_checked(res as *mut _) else {
+                        continue;
+                    };
+                    if desc.flags & GPU_WRITABLE != 0 {
+                        continue;
+                    }
+                    let mut t = match self.images.remove(&res) {
+                        Some(Some(t)) if t.desc == desc => t,
+                        // a stale image is left to `image`, which replaces it
+                        Some(Some(old)) => {
+                            self.images.insert(res, Some(old));
+                            continue;
+                        }
+                        _ => {
+                            let made = room
+                                .then(|| self.make_image(d, cb, desc, address))
+                                .flatten();
+                            let Some(t) = made else {
+                                continue;
+                            };
+                            self.tex.rewrite_res(res);
+                            if self.tex.source_set.insert(res) {
+                                self.tex.sources.push(res);
+                            }
+                            t
+                        }
+                    };
+                    uploaded |= upload(self.gpu, d, cb, &mut t, &mut self.stats, &mut self.tex);
+                    self.images.insert(res, Some(t));
+                }
+                Some(&Entry::Placed { key, .. }) if done_placed.insert(key) => {
+                    let mut t = match self.placed.remove(&key) {
+                        Some(Some(t)) => t,
+                        // no image can be made of it
+                        Some(None) => {
+                            self.placed.insert(key, None);
+                            continue;
+                        }
+                        None => {
+                            let desc = placed_desc(&key.1);
+                            let made = (room && desc.flags & GPU_WRITABLE == 0)
+                                .then(|| self.make_image(d, cb, desc, key.0))
+                                .flatten();
+                            let Some(t) = made else {
+                                continue;
+                            };
+                            if let Some(v) = self.tex.by_placed.get(&key) {
+                                self.tex.rewrite.extend(v.iter().copied());
+                            }
+                            t
+                        }
+                    };
+                    uploaded |= upload(self.gpu, d, cb, &mut t, &mut self.stats, &mut self.tex);
+                    self.placed.insert(key, Some(t));
+                }
+                _ => {}
+            }
+        }
+        self.extra = false;
+        uploaded
+    }
+
     /// The first step of a submission with draws: see the module documentation.
     pub(super) fn sync_textures(&mut self, d: &Device, cb: vk::CommandBuffer) {
         let Some(count) = self.draw.bindless().map(|b| b.count as usize) else {
@@ -1194,15 +1313,15 @@ impl<'g> VkBackend<'g> {
         // set larger than the budget would evict, make and upload again the same textures in
         // every pass (least recently used order over a cycle). What finds no room has no image
         // (the hole) this time.
-        let now = self.tex.submission;
+        let (now, frame) = (self.tex.submission, self.frames);
         for r in &resources {
             if let Some(Some(t)) = self.images.get_mut(r) {
-                t.touched = now;
+                (t.touched, t.frame) = (now, frame);
             }
         }
         for k in &placed {
             if let Some(Some(t)) = self.placed.get_mut(k) {
-                t.touched = now;
+                (t.touched, t.frame) = (now, frame);
             }
         }
         drop(prep);
@@ -1232,6 +1351,20 @@ impl<'g> VkBackend<'g> {
         {
             let _t = profile::exec_timer(Exec::EvictNs);
             self.trim();
+        }
+        let due = self
+            .tex
+            .extras_at
+            .is_none_or(|(f, s)| f != self.frames || self.tex.submission - s >= FRAME_SUBMISSIONS);
+        if due && !self.tex.whole.is_empty() {
+            self.tex.extras_at = Some((self.frames, self.tex.submission));
+            let indices = super::residency::heap_indices(&self.tex.whole);
+            if self.fill_extras(d, cb, &indices) {
+                global_barrier(d, cb);
+            }
+        }
+        if !self.tex.whole.is_empty() {
+            self.hold_extras();
         }
         let _descr = profile::exec_timer(Exec::DescrNs);
         // 3. descriptors: the changed entries (image and sampler), then the image of the
@@ -1362,6 +1495,7 @@ mod tests {
     use super::super::draw::tests::{
         clear, draw, floats, pipeline, pixel, state, title_memory, TRIANGLE,
     };
+    use super::super::replay::extra_budget;
     use super::super::replay::tests::{resource_at, rtv, texture};
     use super::super::tests::gpu_or_skip;
     use super::*;
@@ -2051,6 +2185,7 @@ mod tests {
             assert!(b.image(d, cb, recent).is_some());
             // no memory for one more image: the least recently used host image goes, not the
             // one the GPU wrote, and not an image of this submission
+            b.frames = 1;
             b.tex.submission = 3;
             assert!(b.image(d, cb, recent).is_some());
             b.refresh_stats();
@@ -2065,11 +2200,132 @@ mod tests {
             // the evicted resource is made again once the budget allows (a later submission:
             // this one ran out of room)
             b.budget = None;
+            b.frames = 2;
             b.tex.submission = 4;
             assert!(b.image(d, cb, old).is_some());
         });
         r.unwrap();
         assert_eq!(b.images[&old].as_ref().unwrap().uploads, 0);
+    }
+
+    #[test]
+    fn an_image_of_the_current_frame_is_not_evicted() {
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (a, c) = (texture(8, 8, 28, 0), texture(8, 8, 28, 0));
+        g.submit_once(|d, cb| {
+            b.frames = 7;
+            b.tex.submission = 1;
+            assert!(b.image(d, cb, a).is_some());
+            b.refresh_stats();
+            b.budget = Some(b.stats.image_bytes);
+            // a later submission of the same frame: `a` would be made again before it ends
+            b.tex.submission = 2;
+            assert!(b.image(d, cb, c).is_none());
+            assert_eq!(b.stats.evictions, 0);
+            // long without a present (a scene load): it goes
+            b.tex.submission = 2 + FRAME_SUBMISSIONS;
+            assert!(b.image(d, cb, c).is_some());
+            assert_eq!(b.stats.evictions, 1);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn what_only_the_whole_heap_reaches_takes_free_room_and_goes_first() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let all: Vec<usize> = (0..9).map(|i| flat([i, 0, 0, 255])).collect();
+        let written = texture(8, 8, 28, TARGET);
+        let t = table();
+        for (k, &res) in all.iter().chain([&written]).enumerate() {
+            srv(res, None, t + 0x20 * k as u64);
+        }
+        let indices: Vec<u32> = (0..10)
+            .map(|k| {
+                // SAFETY: a slot of the table above.
+                unsafe { crate::d3d12::descriptor::registry_index_at(t + 0x20 * k) }.unwrap()
+            })
+            .collect();
+        // an empty submission classifies the entries
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        b.execute(&[textured_draw(pipe, rtv(target), table())]);
+        let size = {
+            g.submit_once(|d, cb| {
+                b.tex.submission += 1;
+                assert!(b.image(d, cb, all[0]).is_some());
+            })
+            .unwrap();
+            b.images[&all[0]].as_ref().unwrap().size
+        };
+        // room for eight of them, of which the extras take seven
+        b.budget = Some(b.image_live + 7 * size);
+        let one = b.image_live;
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            b.frames += 1;
+            b.tex.wanted.clear();
+            b.fill_extras(d, cb, &indices);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert!(b.image_live > one && b.image_live <= extra_budget(b.budget.unwrap()));
+        assert_eq!(b.stats.evictions, 0);
+        assert!(
+            !b.images.contains_key(&written),
+            "nothing the GPU can write"
+        );
+        let extras = |b: &VkBackend| {
+            b.images
+                .values()
+                .flatten()
+                .filter(|t| t.frame == NEVER)
+                .count()
+        };
+        let made = extras(&b);
+        assert!((1..8).contains(&made));
+        // while a whole-heap shader's draws are recorded, none of them goes
+        b.tex.submission += 1;
+        b.hold_extras();
+        assert!(b.eviction_order().iter().all(|v| match v {
+            Victim::Image(r) => b.images[r].as_ref().unwrap().frame != NEVER,
+            Victim::Placed(_) => true,
+        }));
+        // a table names one that found no room: an extra goes for it
+        let missing = *all.iter().find(|r| !b.images.contains_key(r)).unwrap();
+        b.budget = Some(b.image_live);
+        g.submit_once(|d, cb| {
+            b.tex.submission += 1;
+            assert!(b.image(d, cb, missing).is_some());
+            // and the next round does not take the room back
+            b.fill_extras(d, cb, &indices);
+        })
+        .unwrap();
+        b.tex.ring.end_submission(&g);
+        assert_eq!(b.stats.evictions, 1);
+        assert_eq!(extras(&b), made - 1);
+        assert!(b.images[&missing].is_some() && b.images[&all[0]].is_some());
+    }
+
+    #[test]
+    fn a_whole_heap_shader_wants_no_slot_but_lists_the_heap() {
+        use super::super::pipeline::HeapReads;
+        use super::super::residency::{heap_indices, Scanner};
+        let t = table();
+        srv(flat([1, 1, 1, 1]), None, t);
+        let heap = super::super::residency::Heap::new(t, 4);
+        let mut s = Scanner::default();
+        let reads = HeapReads {
+            whole: true,
+            views: vec![],
+        };
+        s.draw(&Default::default(), 1, 0, &[heap], &reads);
+        assert!(s.wanted.is_empty());
+        // SAFETY: a slot of the table above.
+        let index = unsafe { crate::d3d12::descriptor::registry_index_at(t) }.unwrap();
+        assert_eq!(heap_indices(&[heap]), vec![index]);
     }
 
     #[test]
@@ -2144,7 +2400,8 @@ mod tests {
         b.trim_budget = Some(0);
         b.execute(&[textured_draw(pipe, rtv(target), ta)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
-        // `a` is not read by the next submission: over the budget, it goes
+        // `a` is not read by the next frame: over the budget, it goes
+        b.frames += 1;
         b.execute(&[textured_draw(pipe, rtv(target), tc)]);
         assert!(all_pixels(
             &b.read_back(target).unwrap(),
@@ -2153,6 +2410,7 @@ mod tests {
         assert!(!b.images.contains_key(&a), "evicted");
         assert!(b.images.contains_key(&c), "read by this submission");
         assert!(b.stats.evictions >= 1);
+        b.frames += 1;
         b.execute(&[textured_draw(pipe, rtv(target), ta)]);
         assert!(all_pixels(&b.read_back(target).unwrap(), [0, 0, 255, 255]));
         assert!(b.images.contains_key(&a) && !b.images.contains_key(&c));
@@ -2203,7 +2461,11 @@ mod tests {
             assert_eq!(uploads_of(&b, late), 1);
         }
         assert_eq!(b.image_live, live(&b));
-        // read alone, the other one is evicted for it
+        // read alone in the same frame, the other one still finds no room
+        b.execute(&[textured_draw(pipe, handle, te)]);
+        assert_eq!(b.stats.evictions, 0, "read earlier in the frame");
+        // read alone in the next one, `late` is evicted for it
+        b.frames += 1;
         b.execute(&[textured_draw(pipe, handle, te)]);
         let colour = if early == x {
             [0, 0, 255, 255]

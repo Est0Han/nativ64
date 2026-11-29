@@ -5,8 +5,11 @@
 //! the descriptor slots the bound tables reach: a range of views (not samplers) of the signature gives
 //! `count` slots from `handle + offset * 32`, an unbounded range or an "append" offset goes on
 //! to the end of the heap holding the handle. A slot holding the registry tag names a view
-//! index, which goes into the result. A signature that indexes the heaps directly marks every
-//! slot of the bound resource heaps.
+//! index, which goes into the result. A shader with a resource heap row (it indexes the heap
+//! with numbers it computes) can read any slot of the bound resource heaps: which one is not
+//! known, so those heaps are listed apart (`Scan::whole`) and their textures only take the
+//! room the others leave (`textures.rs`). The signature's "directly indexed" flag alone marks
+//! nothing: title signatures set it for shaders that have no heap row.
 //!
 //! A dispatch is read as a draw, from the compute root signature's tables (`RootArgs::compute`);
 //! the unordered access views of its ranges are marked like the others (chunk 10c).
@@ -32,8 +35,6 @@ use std::ffi::c_void;
 const VIEW_SLOT: u64 = 32;
 /// Descriptor range type of samplers.
 const RANGE_SAMPLER: u32 = 3;
-/// The root signature flags that let a shader index the resource and the sampler heaps.
-const FLAG_RESOURCE_HEAP_DIRECT: u32 = 0x400;
 /// The most slots read in one submission.
 const SCAN_CAP: u64 = 1 << 23;
 /// The slots read for a shader array of views, whose length is not known.
@@ -42,10 +43,21 @@ const ARRAY_SLOTS: u64 = 256;
 const FALLBACK_SLOTS: u64 = 4096;
 
 /// A bound descriptor heap of views: `start..end`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Heap {
     start: u64,
     end: u64,
+}
+
+#[cfg(test)]
+impl Heap {
+    /// A heap of `count` view slots at `start`.
+    pub(super) fn new(start: u64, count: u64) -> Self {
+        Heap {
+            start,
+            end: start + count * VIEW_SLOT,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,21 +66,23 @@ pub(super) struct Scanner {
     /// The (pipeline, signature, slot, handle) tables already read: pipelines differ in the
     /// slots their shaders read.
     seen: HashSet<(usize, usize, u32, u64)>,
-    /// The heaps already marked whole.
-    marked: HashSet<u64>,
+    /// The heaps a shader of the submission can index anywhere.
+    whole: Vec<Heap>,
     read: u64,
     capped: bool,
 }
 
-/// The registry indices that the draws of `lists` can read.
-pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) -> HashSet<u32> {
-    let mut s = Scanner {
-        wanted: HashSet::new(),
-        seen: HashSet::new(),
-        marked: HashSet::new(),
-        read: 0,
-        capped: false,
-    };
+/// What the draws of a submission can read of the descriptor heaps.
+pub(super) struct Scan {
+    /// The registry indices the root tables reach.
+    pub(super) wanted: HashSet<u32>,
+    /// The heaps a shader can index anywhere (`heap_indices`).
+    pub(super) whole: Vec<Heap>,
+}
+
+/// What the draws of `lists` can read.
+pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) -> Scan {
+    let mut s = Scanner::default();
     for list in lists {
         let mut args = RootArgs::default();
         let mut cargs = RootArgs::compute();
@@ -118,7 +132,27 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
             }
         }
     }
-    s.wanted
+    Scan {
+        wanted: s.wanted,
+        whole: s.whole,
+    }
+}
+
+/// The registry indices the slots of `heaps` hold, in slot order, once each.
+pub(super) fn heap_indices(heaps: &[Heap]) -> Vec<u32> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for h in heaps {
+        for at in (h.start..h.end).step_by(VIEW_SLOT as usize) {
+            // SAFETY: inside the heap.
+            if let Some(index) = unsafe { registry_index_at(at) } {
+                if seen.insert(index) {
+                    out.push(index);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What the pipeline object `ptr` reads, by its serial.
@@ -156,7 +190,7 @@ fn heaps_of(heaps: &[usize]) -> Vec<Heap> {
 }
 
 impl Scanner {
-    fn draw(
+    pub(super) fn draw(
         &mut self,
         args: &RootArgs,
         pipeline: usize,
@@ -169,11 +203,10 @@ impl Scanner {
             let d = unsafe { XObject::<RootSignatureData>::data(signature as *mut c_void) };
             &d.model
         });
-        let direct = reads.whole || model.is_some_and(|m| m.flags & FLAG_RESOURCE_HEAP_DIRECT != 0);
-        if direct {
+        if reads.whole {
             for &h in heaps {
-                if self.marked.insert(h.start) {
-                    self.slots(h.start, (h.end - h.start) / VIEW_SLOT, Some(h));
+                if !self.whole.contains(&h) {
+                    self.whole.push(h);
                 }
             }
         }
