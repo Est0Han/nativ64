@@ -561,6 +561,9 @@ fn build(
     }
     let (mut tv, mut tp) = match &ps {
         Some(ps) => {
+            io::link(&vs, ps)
+                .check_locations(gpu.caps.varying_locations)
+                .map_err(|e| e.to_string())?;
             let (a, b) = io::translate_pair(&vs, ps, &g.target_formats, gpu.subgroups.size)
                 .map_err(|e| e.to_string())?;
             (a, Some(b))
@@ -571,6 +574,16 @@ fn build(
         ),
     };
     for t in std::iter::once(&tv).chain(tp.iter()) {
+        // OpCapability instructions begin the module and each occupies two words.
+        let float16 = t.words[5..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take_while(|i| i[0] == (2 << 16) | spirv::Op::Capability as u32)
+            .any(|i| i[1] == spirv::Capability::Float16 as u32);
+        if float16 && !gpu.caps.float16 {
+            return Err("fp16 interpolation needs shaderFloat16 and shaderRoundingModeRTEFloat16, which this device lacks".into());
+        }
         if t.memory_addresses {
             return Err("a stage that reads memory through an address it loaded".into());
         }
@@ -602,7 +615,7 @@ fn build(
     }
     let gs = if rect {
         let iface = io::rect_interface(&vs, ps.as_ref(), &g.target_formats)
-            .ok_or("the vertex stage has no I/O")?;
+            .ok_or("unsupported rectangle-list interface (half-precision inputs need typed geometry outputs)")?;
         Some(rectangle_gs(&iface))
     } else {
         None

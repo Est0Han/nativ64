@@ -59,6 +59,24 @@ fn element(sig: Option<&Signature>, row: u8, mask: u8) -> Option<&SigElement> {
         .or_else(|| on_row().next())
 }
 
+/// Half inputs require one complete, unambiguous signature row; do not use the ordinary
+/// legacy row fallback to infer which half is exported.
+fn half_element(sig: Option<&Signature>, row: u8) -> Option<&SigElement> {
+    let mut rows = sig?
+        .elements
+        .iter()
+        .filter(|e| e.register == u32::from(row));
+    let e = rows.next()?;
+    (rows.next().is_none()
+        && e.system_value == 0
+        && e.stream == 0
+        // Native float16 signatures use FLOAT16 (6), independently of MinPrecision.
+        // FLOAT32 (3) also occurs with native half transport after compilation.
+        && matches!(e.component_type, 3 | 6)
+        && e.mask != 0)
+        .then_some(e)
+}
+
 /// A semantic: upper-cased name and index.
 type Semantic = (String, u32);
 
@@ -86,6 +104,8 @@ pub struct VsIo {
     pub attrs: Vec<VsAttr>,
     /// `exp param n` → location (an output nothing reads has none and is dropped).
     pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
 }
@@ -109,6 +129,15 @@ pub enum PsVgpr {
     Other(&'static str),
 }
 
+/// The linked representation of an exported dword containing half floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfInput {
+    /// Preserve both halves as raw bits; interpolation must be flat.
+    Flat,
+    /// Unpack before interpolation. A paired input has a second vec4 location.
+    Interpolated { high: Option<u32> },
+}
+
 /// A pixel input (`v_interp attr n`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PsAttr {
@@ -122,6 +151,8 @@ pub struct PsAttr {
     pub fp16: bool,
     /// Two 16-bit values per dword (two signature rows share one input).
     pub pack2: bool,
+    /// Present only when the exporting stage has agreed to this representation.
+    pub half: Option<HalfInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,6 +209,8 @@ pub struct MeshIo {
     pub topology: u8,
     /// `exp param n` → location (an output nothing reads has none and is dropped).
     pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
     /// The stage data lists clip distance outputs (usage 7).
     pub clip: bool,
     /// The stage data lists a per-primitive output (bit 7 of its parameter byte).
@@ -255,8 +288,40 @@ fn table_sgprs(rec: &Record) -> BTreeSet<u16> {
 pub struct Link {
     /// VS `exp param n` → location.
     pub params: BTreeMap<u8, u32>,
+    /// Half-float transport at each linked location.
+    pub halves: BTreeMap<u32, HalfInput>,
     /// PS `attr n` → location, `None` when no VS output has its semantic.
     pub attrs: BTreeMap<u8, Option<u32>>,
+    /// Ambiguous or incompatible links are refused before either stage is emitted.
+    pub refusal: Option<String>,
+}
+
+impl Link {
+    /// Check complete vec4 locations (zero-based, strictly below `limit`). Callers
+    /// with device limits can lower the portable 32-location translation ceiling.
+    pub fn check_locations(&self, limit: u32) -> Result<(), SpirvError> {
+        let mut occupied: BTreeSet<_> = self.params.values().copied().collect();
+        for (&loc, half) in &self.halves {
+            let valid = occupied.contains(&loc) && self.attrs.values().any(|a| *a == Some(loc));
+            let high_valid = match half {
+                HalfInput::Interpolated { high: Some(high) } => occupied.insert(*high),
+                _ => true,
+            };
+            if !valid || !high_valid {
+                return Err(SpirvError::Unsupported(spirv::Unsupported {
+                    chunk: 8,
+                    op: "overlapping or unmatched half-precision interface locations".into(),
+                }));
+            }
+        }
+        if occupied.iter().any(|&loc| loc >= limit) {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 8,
+                op: format!("a linked interface exceeding {limit} vec4 locations"),
+            }));
+        }
+        Ok(())
+    }
 }
 
 /// The semantic of each vertex or mesh parameter export.
@@ -301,6 +366,82 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         }
         l.attrs.insert(attr, hit.map(|_| u32::from(attr)));
     }
+    let mut next = p
+        .inputs
+        .iter()
+        .map(|i| u32::from(i.attr) + 1)
+        .max()
+        .unwrap_or(0);
+    for i in &p.inputs {
+        if i.flags & 0x18 == 0 {
+            continue;
+        }
+        let refuse = |l: &mut Link, why: &str| l.refusal = Some(why.into());
+        if i.flags & 8 == 0 {
+            refuse(&mut l, "a packed pixel input without the fp16 flag");
+            continue;
+        }
+        let Some(loc) = l.attrs[&i.attr] else {
+            // An unused declaration needs no producer. The interpolation read checks
+            // for the missing link, so a used fp16 input still cannot read an f32 default.
+            continue;
+        };
+        let matches: Vec<_> = outputs
+            .iter()
+            .filter(|o| l.params.get(&o.param) == Some(&loc))
+            .collect();
+        if matches.len() != 1 || p.inputs.iter().filter(|j| j.attr == i.attr).count() != 1 {
+            refuse(&mut l, "an ambiguous half-precision export link");
+            continue;
+        }
+        let o = matches[0];
+        let lower_in = half_element(ps.input_signature.as_ref(), i.row);
+        let lower_out = half_element(vs.output_signature.as_ref(), o.row);
+        let agrees = |input: Option<&SigElement>, output: Option<&SigElement>| {
+            matches!((input, output), (Some(a), Some(b))
+                if semantic(a) == semantic(b) && b.mask & a.mask == a.mask)
+        };
+        if i.usage != 6
+            || i.flags & !0x1b != 0
+            || !agrees(lower_in, lower_out)
+            || outs
+                .iter()
+                .filter(|(_, sem)| *sem == lower_in.map(semantic))
+                .count()
+                != 1
+        {
+            refuse(
+                &mut l,
+                "an ambiguous half-precision signature or input mode",
+            );
+            continue;
+        }
+        if i.flags & 0x10 != 0 {
+            let upper_in = half_element(ps.input_signature.as_ref(), i.row2);
+            let upper_out = half_element(vs.output_signature.as_ref(), o.row2);
+            if !agrees(upper_in, upper_out) || upper_in.map(semantic) == lower_in.map(semantic) {
+                refuse(
+                    &mut l,
+                    "a packed pixel input with mismatched upper-half semantics",
+                );
+                continue;
+            }
+        }
+        let half = if i.flags & 1 != 0 {
+            HalfInput::Flat
+        } else {
+            let high = (i.flags & 0x10 != 0).then(|| {
+                let loc = next;
+                next += 1;
+                loc
+            });
+            HalfInput::Interpolated { high }
+        };
+        l.halves.insert(loc, half);
+    }
+    if let Err(e) = l.check_locations(32) {
+        l.refusal = Some(e.to_string());
+    }
     l
 }
 
@@ -341,6 +482,7 @@ fn vs_io(p: &ParsedShader, rec: &Record, link: Option<&Link>) -> Option<VsIo> {
         tables: table_sgprs(rec),
         attrs,
         params,
+        halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
     })
 }
@@ -395,6 +537,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
                     linear: i.flags & 2 != 0,
                     fp16: i.flags & 8 != 0,
                     pack2: i.flags & 0x10 != 0,
+                    half: location.and_then(|loc| link?.halves.get(&loc).copied()),
                 },
             )
         })
@@ -458,6 +601,7 @@ fn mesh_io(rec: &Record, link: Option<&Link>) -> Option<MeshIo> {
         max_primitives: u32::from(d.max_primitives),
         topology: d.topology,
         params: param_locations(&d.outputs, link),
+        halves: link.map(|l| l.halves.clone()).unwrap_or_default(),
         clip: d.outputs.iter().any(|o| o.usage == 7),
         per_primitive: d.outputs.iter().any(|o| o.param & 0x80 != 0),
         used: used_rows(rec, MESH_USER_SGPR),
@@ -576,6 +720,17 @@ pub fn translate_stage(
     link: Option<&Link>,
     subgroup_size: u32,
 ) -> Result<Translated, StageError> {
+    if let Some(why) = link.and_then(|l| l.refusal.as_ref()) {
+        return Err(StageError::Spirv(SpirvError::Unsupported(
+            spirv::Unsupported {
+                chunk: 8,
+                op: why.clone(),
+            },
+        )));
+    }
+    if let Some(l) = link {
+        l.check_locations(32).map_err(StageError::Spirv)?;
+    }
     let rec = p.record().ok_or(StageError::NotAStage)?;
     let io = stage_io(p, targets, link).ok_or(StageError::NotAStage)?;
     refuse_entry(rec).map_err(StageError::Spirv)?;
@@ -629,6 +784,12 @@ pub fn rect_interface(
     targets: &[u32],
 ) -> Option<RectInterface> {
     let link = ps.map(|ps| link(vs, ps));
+    if link
+        .as_ref()
+        .is_some_and(|l| !l.halves.is_empty() || l.refusal.is_some())
+    {
+        return None;
+    }
     let StageIo::Vertex(v) = stage_io(vs, &[], link.as_ref())? else {
         return None;
     };

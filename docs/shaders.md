@@ -588,16 +588,75 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
 
-**As built (8, f16 interpolation)** (`spirv/emit/stage.rs`, `io::PsAttr::pack2`):
-`v_interp_p1ll_f16` / `p1lv_f16` only start the sum; `v_interp_p2_f16` reads the attribute as an
-f32 `Input`, rounds it to f16 and writes the half `op_sel[3]` names, the other half keeping the
-destination's old value. Refused: the high half of the attribute (bit 8 of the attribute
-field), a clamp or output modifier, 16-bit inputs packed in pairs (`pack2`, flag 0x10: two
-signature rows in one input, needs linking to 16-bit vertex outputs) and all inputs flagged
-16-bit, including unpacked ones: the vertex export still carries half bits in a dword and
-linking does not yet convert them to f32 before interpolation. **Historical corpus before
-these review fixes: no change** (valid 6903 on 32): every blocked program uses packed pairs
-(ps 1105, plus 422 reading the high half), so the next blocker is the packed pair.
+**As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
+`spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
+PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
+exported dword before rasterization: the low halves occupy an f32 vec4, and paired high
+halves a second f32 vec4 at a fresh location. The PS declares the same locations and
+interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
+`v_interp_p2_f16` selects the attribute half (including attribute bit 8), rounds the
+interpolated f32 with `OpFConvert` under `OpExecutionMode RoundingModeRTE 16` (requiring
+`shaderFloat16` and `shaderRoundingModeRTEFloat16`),
+and replaces only the destination half selected by
+`op_sel[3]`. Flat fp16 inputs instead share a `uint Flat` vec4: `v_interp_mov p0` reads the
+unchanged dword, and f16 interpolation extracts the requested bits without a float roundtrip.
+All conversion is shader code and interface metadata; there is no new per-draw allocation.
+RTE is set on the entry point with capability `RoundingModeRTE`, rather than the
+`FPRoundingMode` decoration: in Shader modules that decoration requires a 16-bit storage
+capability and a conversion used by a storage write, not our internal half2 bitcast.
+See [SPIR-V floating-point controls](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_float_controls.html)
+and [the shader decoration validation rules](https://github.com/KhronosGroup/SPIRV-Tools/blob/main/source/val/validate_decorations.cpp).
+**[unverified]** The console may interpolate from f16-rounded P0/P10/P20 deltas rather than
+unpacked vertex values. This can differ from this translation by about one f16 ulp, and more
+on overflow. **[unverified]** f16 denormals may flush without `shaderDenormPreserveFloat16`;
+this translation does not request denormal preservation.
+
+The link requires a unique float signature row (FLOAT32=3 or FLOAT16=6) for the lower
+semantic, producer coverage of its declared components, and matching second-row semantics
+for a packed pair. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
+precision 0. The native PS input byte called `mask` is not an xyzw component mask for fp16:
+inputs with byte 0x3 read all four physical parameter channels. Signature masks describe
+logical semantic rows, not a restriction on native interpolation operands. Missing exports are refused only when read, so unused
+fp16 declarations need no producer. Ambiguous signatures, inconsistent
+fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, an
+unpaired high-half read and standalone fp16 PS reads remain `Unsupported`. f16 interpolation
+without the fp16 input flag is refused because it reads raw parameter bits on the console.
+The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
+checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
+f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
+and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
+their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
+the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
+covering paired and unpacked inputs, both halves and a mismatched link; SPIR-V validation
+checks the resulting interfaces.
+
+`nativ64-shader --spirv --stats [--subgroup <n>] <blob.dxbc>...` keeps standalone totals and
+also reports fp16/packed PS candidates, standalone validated PS, synthetic pairs translated,
+synthetic pairs validated, and newly validated PS. Each candidate gets a synthetic VS
+exporting every declared generic input, with matching lower/upper signature rows, through
+the same semantic linker and translator as `--pair`. Both stages must pass `spirv-val`
+under Vulkan 1.2 to count as validated; the subgroup restriction is unchanged. Refusals and
+validation failures are reported separately. This measures PS coverage with a compatible
+exporter, not captured draw-pair coverage; synthetic values are never rendered.
+The report prints input rows, flags, signature types/masks and `SPI_PS_INPUT_ADDR` for
+the first example of each fp16 mode. It separately indexes real VS/mesh exporters by
+semantic, requires all generic inputs and the half link to match, and translates/validates
+one real pair per compatible PS (first compatible exporter in argument order). These are
+declaration-compatible candidates, not reconstructed draws: the corpus has no draw-to-PSO
+association. Different compatible exporters can have different translation failures.
+
+The initial 3506 synthetic refusals were a type check bug: `half_semantic` accepted only
+FLOAT32, whereas every half input in this corpus has FLOAT16 signatures. Examples (blob
+hash prefixes, native row/row2, signature masks, flags): `0001087dc1ee6f01` 4/5, 0x7/0xf,
+0x1a; `0004ad68c705f6a1` 1/2, 0xf/0xf, 0x1a; `000bb96ba80929f6` 3/4, 0x7/0xf, 0x1a.
+The observed input flags are 0x1a (linear packed fp16), 0x09 (flat fp16) and 0x0a
+(linear unpacked fp16). Multi-element half rows remain conservatively refused: their
+component mapping needs support beyond the current one-semantic-per-row link.
+Real VS and mesh signatures also declare type 6; matching a semantic alone is insufficient
+because their native output rows/packing can differ from the PS. The console driver gets
+both compiled stage records and the pipeline association and can configure/patch the
+parameter interface; a directory of independently dumped blobs does not preserve that
+association. The synthetic exporter explicitly supplies the matching physical interface.
 
 ### Wave64 on narrower subgroups
 
@@ -725,7 +784,8 @@ x/y/z/w; front face; ancillary; sample coverage; fixed pos) **[spec]**. Raising:
 `v_interp_p1` + `v_interp_p2` of `attr n` with one barycentric pair = an `Input` variable at
 that attribute's location: perspective center = default, centroid = `Centroid`, sample =
 `Sample`, linear = `NoPerspective`; `v_interp_mov p0` = `Flat` (D3D and Vulkan both take the
-first vertex as provoking); f16 forms read the half. Barycentric VGPRs used other than by
+first vertex as provoking); linked fp16 inputs are unpacked before interpolation and f16
+forms read and round the selected half (flat inputs retain their raw bits). Barycentric VGPRs used other than by
 `v_interp` = error (or `VK_KHR_fragment_shader_barycentric`, later). Position → `FragCoord`,
 front face → `FrontFacing`, ancillary → `SampleId`, coverage → `SampleMask`.
 
@@ -967,8 +1027,9 @@ it says otherwise.
      `v_interp_p1` (VINTRP and VOP3 forms) computes the whole value and `v_interp_p2` passes its
      old destination through; the decoration comes from the barycentric group of p1's VGPR
      (centroid, sample, linear = `NoPerspective`; the input's flat flag gives `Flat`);
-     `v_interp_mov p0` is `Flat`. One mode per attribute (two is `Unsupported`), f16 forms,
-     `mov p10/p20` and fp16 inputs are `Unsupported { chunk: 8 }`. A barycentric VGPR read other
+     `v_interp_mov p0` is `Flat`. One mode per attribute (two is `Unsupported`). Linked fp16
+     inputs use the transport described in "As built (8, f16 interpolation)" above;
+     `mov p10/p20` remains `Unsupported { chunk: 8 }`. A barycentric VGPR read other
      than by `v_interp` is refused; phis that only merge the entry value count as the entry value.
      An input with no vertex output of its semantic reads its default (`default & 3`: 0,0,0,0 /
      0,0,0,1 / 1,1,1,0 / 1,1,1,1, **[unverified]**, from the usual `SPI_PS_INPUT_CNTL` encoding).

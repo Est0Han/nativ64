@@ -57,6 +57,10 @@ pub(super) struct Caps {
     pub bc: bool,
     /// `geometryShader`: the rectangle lists need it (chunk 10b).
     pub geometry: bool,
+    /// `shaderFloat16` and `shaderRoundingModeRTEFloat16`: explicit RTE conversion.
+    pub float16: bool,
+    /// Shared vec4 varying locations, capped at the translator's portable ceiling.
+    pub varying_locations: u32,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -194,15 +198,19 @@ impl Gpu {
         match Self::pick_and_create(&instance, over) {
             Ok((device, queue_family, phys, name, wsi_device)) => {
                 // SAFETY: valid handles of this instance.
-                let (mem_props, import_align, ext_host, queue) = unsafe {
+                let (mem_props, import_align, ext_host, queue, float16_rte) = unsafe {
                     let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                    let mut fp = vk::PhysicalDeviceFloatControlsProperties::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default()
+                        .push_next(&mut hp)
+                        .push_next(&mut fp);
                     instance.get_physical_device_properties2(phys, &mut p2);
                     (
                         instance.get_physical_device_memory_properties(phys),
                         hp.min_imported_host_pointer_alignment as usize,
                         external_memory_host::Device::new(&instance, &device),
                         device.get_device_queue(queue_family, 0),
+                        fp.shader_rounding_mode_rte_float16 != 0,
                     )
                 };
                 // SAFETY: valid handles of this instance.
@@ -218,6 +226,10 @@ impl Gpu {
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
                     bc: have.core.texture_compression_bc != 0,
                     geometry: have.core.geometry_shader != 0,
+                    float16: have.f12.shader_float16 != 0 && float16_rte,
+                    varying_locations: (limits.max_vertex_output_components / 4)
+                        .min(limits.max_fragment_input_components / 4)
+                        .min(32),
                 };
                 // SAFETY: a valid device of this instance.
                 let memory_budget = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -334,6 +346,7 @@ impl Gpu {
             .geometry_shader(have_f.core.geometry_shader != 0);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
+            .shader_float16(have_f.f12.shader_float16 != 0)
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .descriptor_indexing(true)

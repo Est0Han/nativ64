@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use spirv::{BuiltIn, Capability, Decoration, ExecutionMode, Op, StorageClass};
 
 use super::{bad, Gen, SpirvError, Tr, R};
-use crate::shader::io::{Class, MeshIo, StageIo};
+use crate::shader::io::{Class, HalfInput, MeshIo, StageIo};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::Module;
@@ -213,11 +213,11 @@ impl<'a> Tr<'a> {
         v
     }
 
-    fn mesh_param(&mut self, location: u32) -> u32 {
+    fn mesh_param(&mut self, location: u32, class: Class) -> u32 {
         if let Some(&v) = self.st().mesh.params.get(&location) {
             return v;
         }
-        let v4 = self.vec4(Class::Float);
+        let v4 = self.vec4(class);
         let zero = self.zeroed(v4);
         let v = self.private(v4, zero, &format!("mesh_param_{location}"));
         self.st().mesh.params.insert(location, v);
@@ -225,14 +225,29 @@ impl<'a> Tr<'a> {
     }
 
     /// Stores the enabled channels into the `Private` vector or array `var`, from `base`.
-    fn mesh_store(&mut self, c: &Ctx<Gen>, var: u32, base: u32, chans: &[(u32, u32)]) -> R<()> {
+    fn mesh_store(
+        &mut self,
+        c: &Ctx<Gen>,
+        var: u32,
+        base: u32,
+        class: Class,
+        chans: &[(u32, u32)],
+    ) -> R<()> {
         self.guarded(c.active, |t| {
-            let tf = t.g.t_f32();
-            let p = t.g.t_ptr(StorageClass::Private, tf);
+            let ty = if class == Class::Uint {
+                t.g.t_u32()
+            } else {
+                t.g.t_f32()
+            };
+            let p = t.g.t_ptr(StorageClass::Private, ty);
             for &(ch, bits) in chans {
                 let k = t.g.k(base + ch);
                 let a = t.g.op(Op::AccessChain, p, &[var, k]);
-                let x = t.g.as_f32(bits);
+                let x = if class == Class::Uint {
+                    bits
+                } else {
+                    t.g.as_f32(bits)
+                };
                 t.g.store(a, x);
             }
             Ok(())
@@ -249,7 +264,7 @@ impl<'a> Tr<'a> {
         match target {
             EXP_POS0 => {
                 let var = self.mesh_position();
-                self.mesh_store(c, var, 0, chans)
+                self.mesh_store(c, var, 0, Class::Float, chans)
             }
             13 | 14 if m.clip => {
                 let base = 4 * u32::from(target - 13);
@@ -258,7 +273,7 @@ impl<'a> Tr<'a> {
                     let used = &mut self.st().mesh.clips;
                     *used = (*used).max(base + ch + 1);
                 }
-                self.mesh_store(c, var, base, chans)
+                self.mesh_store(c, var, base, Class::Float, chans)
             }
             13..=15 => unsupported("exp pos1..3 other than clip distances"),
             EXP_PRIM => {
@@ -275,8 +290,13 @@ impl<'a> Tr<'a> {
                 let Some(&loc) = m.params.get(&(target - EXP_PARAM0)) else {
                     return Ok(()); // nothing reads this parameter
                 };
-                let var = self.mesh_param(loc);
-                self.mesh_store(c, var, 0, chans)
+                for (loc, class, chans) in
+                    self.half_exports(loc, m.halves.get(&loc).copied(), chans)
+                {
+                    let var = self.mesh_param(loc, class);
+                    self.mesh_store(c, var, 0, class, &chans)?;
+                }
+                Ok(())
             }
             _ => unsupported(&format!("exp target {target} in a mesh program")),
         }
@@ -336,12 +356,26 @@ impl<'a> Tr<'a> {
             .m
             .decorate(position, Decoration::BuiltIn, &[BuiltIn::Position as u32]);
         let mut copies = vec![(position, v4, private)];
-        let locations: BTreeSet<u32> = m.params.values().copied().collect();
+        let locations: BTreeSet<u32> = m
+            .params
+            .values()
+            .copied()
+            .chain(m.halves.values().filter_map(|h| match h {
+                HalfInput::Interpolated { high } => *high,
+                _ => None,
+            }))
+            .collect();
         for loc in locations {
-            let private = self.mesh_param(loc);
-            let out = self.mesh_output(v4, m.max_vertices);
+            let flat = m.halves.get(&loc) == Some(&HalfInput::Flat);
+            let class = if flat { Class::Uint } else { Class::Float };
+            let private = self.mesh_param(loc, class);
+            let ty = self.vec4(class);
+            let out = self.mesh_output(ty, m.max_vertices);
             self.g.m.decorate(out, Decoration::Location, &[loc]);
-            copies.push((out, v4, private));
+            if flat {
+                self.g.m.decorate(out, Decoration::Flat, &[]);
+            }
+            copies.push((out, ty, private));
         }
         let clips = self.st().mesh.clips;
         let clip = (clips > 0).then(|| {

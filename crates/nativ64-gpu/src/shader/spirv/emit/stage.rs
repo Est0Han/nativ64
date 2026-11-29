@@ -5,18 +5,24 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use spirv::{BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, Op, StorageClass};
+use spirv::{
+    BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op as GL, Op,
+    StorageClass,
+};
 
 use super::mesh::MeshState;
 use super::resource::{self, Res};
 use super::{bad, Gen, Opd, SpirvError, Tr, R};
 use crate::shader::gfx10::{Enc, Operand, Slot};
-use crate::shader::io::{Class, PsAttr, PsVgpr, StageIo, VsAttr};
+use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
 
 /// How a pixel input is interpolated: `(flat, no perspective, centroid, sample)`.
 type Mode = (bool, bool, bool, bool);
+
+/// One location and its typed export channels.
+type ParamExport = (u32, Class, Vec<(u32, u32)>);
 
 /// The variables of the entry point, created on first use.
 pub(super) struct Stage<'a> {
@@ -31,7 +37,7 @@ pub(super) struct Stage<'a> {
     depth: Option<u32>,
     stencil: Option<u32>,
     mask_out: Option<u32>,
-    interps: BTreeMap<u8, (Mode, u32)>,
+    interps: BTreeMap<u32, (Mode, u32)>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
     /// A mesh program's outputs (chunk 9b).
@@ -668,7 +674,7 @@ impl<'a> Tr<'a> {
     // Pixel input
 
     /// The value of channel `chan` of a pixel input read in `mode`.
-    fn attr_value(&mut self, attr: u8, a: &PsAttr, mode: Mode, chan: u8) -> R<u32> {
+    fn attr_value(&mut self, a: &PsAttr, mode: Mode, chan: u8, high: bool) -> R<u32> {
         let Some(loc) = a.location else {
             // no vertex output feeds it: the stage data's default (0,0,0,0 / 0,0,0,1 /
             // 1,1,1,0 / 1,1,1,1)
@@ -680,11 +686,37 @@ impl<'a> Tr<'a> {
             };
             return Ok(self.g.k(if one { 0x3f80_0000 } else { 0 }));
         };
-        let var = match self.st().interps.get(&attr) {
+        if let Some(HalfInput::Interpolated { high: Some(upper) }) = a.half {
+            for location in [loc, upper] {
+                if self
+                    .st()
+                    .interps
+                    .get(&location)
+                    .is_some_and(|(m, _)| *m != mode)
+                {
+                    return unsupported("an attribute interpolated in two ways");
+                }
+            }
+        }
+        let loc = match a.half {
+            Some(HalfInput::Interpolated { high: upper }) if high => upper.ok_or_else(|| {
+                SpirvError::Unsupported(Unsupported {
+                    chunk: 8,
+                    op: "an unpaired high half".into(),
+                })
+            })?,
+            _ => loc,
+        };
+        let class = if a.half == Some(HalfInput::Flat) {
+            Class::Uint
+        } else {
+            Class::Float
+        };
+        let var = match self.st().interps.get(&loc) {
             Some(&(m, v)) if m == mode => v,
             Some(_) => return unsupported("an attribute interpolated in two ways"),
             None => {
-                let ty = self.vec4(Class::Float);
+                let ty = self.vec4(class);
                 let v = self.global(StorageClass::Input, ty);
                 self.g.m.decorate(v, Decoration::Location, &[loc]);
                 let (flat, linear, centroid, sample) = mode;
@@ -702,14 +734,14 @@ impl<'a> Tr<'a> {
                         self.g.m.decorate(v, Decoration::Sample, &[]);
                     }
                 }
-                self.st().interps.insert(attr, (mode, v));
+                self.st().interps.insert(loc, (mode, v));
                 v
             }
         };
-        let (tf, v4) = (self.g.t_f32(), self.vec4(Class::Float));
+        let (tf, v4) = (self.scalar(class), self.vec4(class));
         let all = self.g.load(v4, var);
         let x = self.g.op(Op::CompositeExtract, tf, &[all, u32::from(chan)]);
-        Ok(self.g.as_bits(x))
+        Ok(self.as_reg_bits(class, x))
     }
 
     /// `v_interp_p1` + `v_interp_p2` of one attribute channel become the channel of an `Input`
@@ -721,6 +753,15 @@ impl<'a> Tr<'a> {
             return unsupported(name);
         };
         let dst = c.inst.dsts.first().map(|d| d.0);
+        if name.ends_with("_f16")
+            && (i.mods.abs != 0
+                || i.mods.neg != 0
+                || i.mods.opsel & 7 != 0
+                || i.mods.clamp
+                || i.mods.omod != 0)
+        {
+            return unsupported("f16 interpolation with source, clamp or output modifiers");
+        }
         if name == "v_interp_p2_f32" {
             let old = c.imps.iter().find(|(r, _)| Some(*r) == dst);
             return match old {
@@ -741,22 +782,50 @@ impl<'a> Tr<'a> {
                 Operand::Imm(v) => Some(v >> 8 & 1 != 0),
                 _ => None,
             });
-        if i.enc != Enc::Vintrp && high != Some(false) {
-            return unsupported("the high half of a packed f16 pixel input");
-        }
+        let high = if i.enc == Enc::Vintrp {
+            false
+        } else {
+            match high {
+                Some(high) => high,
+                None => return unsupported("an f16 pixel input without a known half selector"),
+            }
+        };
         let Some(a) = ps.attrs.get(&attr) else {
             return unsupported("interpolation of an attribute the stage data does not list");
         };
         if a.usage != 6 {
             return unsupported("a pixel input that is not a generic attribute");
         }
-        if a.pack2 {
-            return unsupported("a packed pair of half-precision pixel inputs");
+        if high && (!a.fp16 || !a.pack2) {
+            return unsupported("the high half of an input without a packed fp16 pair");
         }
-        // The vertex export is still a dword containing half bits, not an f32 value.
-        // Linking must unpack it before the host can interpolate this input.
+        if a.pack2 && !a.fp16 {
+            return unsupported("a packed pixel input without the fp16 flag");
+        }
         if a.fp16 {
-            return unsupported("a half-precision pixel input without vertex export conversion");
+            // The native fp16 input byte is not an xyzw component mask (0x3
+            // declarations in the corpus read z/w too). The instructions select
+            // physical parameter channels; signature masks describe logical rows.
+            // The linker checks semantic coverage, and transports the raw vec4.
+            let agrees = match a.half {
+                Some(HalfInput::Flat) => a.flat,
+                Some(HalfInput::Interpolated { high }) => !a.flat && high.is_some() == a.pack2,
+                None => false,
+            };
+            if !agrees || a.location.is_none() {
+                return unsupported(
+                    "a half-precision pixel input with a missing or mismatched export link",
+                );
+            }
+            if !name.ends_with("_f16") && !(a.flat && name == "v_interp_mov_f32") {
+                return unsupported("an fp16 pixel input read by f32 interpolation");
+            }
+        } else if name.ends_with("_f16") {
+            return unsupported(
+                "f16 interpolation of a raw parameter half without the fp16 input flag",
+            );
+        } else if a.half.is_some() {
+            return unsupported("an f32 pixel input with a half-precision export link");
         }
         let mode = if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {
@@ -783,7 +852,7 @@ impl<'a> Tr<'a> {
                 _ => return unsupported("interpolation with computed barycentrics"),
             }
         };
-        let bits = self.attr_value(attr, a, mode, chan)?;
+        let bits = self.attr_value(a, mode, chan, high)?;
         if name != "v_interp_p2_f16" {
             // `p1ll` / `p1lv` only start the sum `p2_f16` completes
             return Ok(Opd::V(bits));
@@ -798,7 +867,18 @@ impl<'a> Tr<'a> {
             return bad("v_interp_p2_f16 without the old value of its destination");
         };
         let old = self.bits_of(old);
-        let h = self.g.pack_half(bits);
+        let h = if a.half == Some(HalfInput::Flat) {
+            let bits = if high {
+                let shift = self.g.k(16);
+                self.g.ibin(IBin::Shr, bits, shift)
+            } else {
+                bits
+            };
+            let mask = self.g.k(0xffff);
+            self.g.ibin(IBin::And, bits, mask)
+        } else {
+            self.g.pack_half_rte(bits)
+        };
         let (keep, new) = if m.opsel & 8 != 0 {
             let sixteen = self.g.k(16);
             (0xffff, self.g.ibin(IBin::Shl, h, sixteen))
@@ -829,6 +909,39 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(v, Decoration::Location, &[loc]);
         self.st().outputs.insert((loc, class), v);
         v
+    }
+
+    /// Convert raw export dwords according to the shared link, before rasterization.
+    pub(super) fn half_exports(
+        &mut self,
+        loc: u32,
+        half: Option<HalfInput>,
+        chans: &[(u32, u32)],
+    ) -> Vec<ParamExport> {
+        match half {
+            Some(HalfInput::Flat) => vec![(loc, Class::Uint, chans.to_vec())],
+            Some(HalfInput::Interpolated { high }) => {
+                let mut low = Vec::new();
+                let mut upper = Vec::new();
+                for &(ch, bits) in chans {
+                    let v2 = self.g.t_v2();
+                    let pair = self.g.ext(v2, GL::UnpackHalf2x16, &[bits]);
+                    let tf = self.g.t_f32();
+                    let x = self.g.op(Op::CompositeExtract, tf, &[pair, 0]);
+                    low.push((ch, self.g.as_bits(x)));
+                    if high.is_some() {
+                        let y = self.g.op(Op::CompositeExtract, tf, &[pair, 1]);
+                        upper.push((ch, self.g.as_bits(y)));
+                    }
+                }
+                let mut out = vec![(loc, Class::Float, low)];
+                if let Some(high) = high {
+                    out.push((high, Class::Float, upper));
+                }
+                out
+            }
+            None => vec![(loc, Class::Float, chans.to_vec())],
+        }
     }
 
     fn export(&mut self, c: &Ctx<Gen>) -> R<()> {
@@ -905,16 +1018,24 @@ impl<'a> Tr<'a> {
                 let Some(&loc) = vs.params.get(&(e.target - 32)) else {
                     return Ok(()); // nothing reads this parameter
                 };
-                let var = self.out_var(loc, Class::Float);
-                self.guarded(c.active, |t| {
-                    let tf = t.g.t_f32();
-                    for &(ch, bits) in &chans {
-                        let p = t.out_chan(var, tf, ch);
-                        let x = t.g.as_f32(bits);
-                        t.g.store(p, x);
+                let exports = self.half_exports(loc, vs.halves.get(&loc).copied(), &chans);
+                for (loc, class, chans) in exports {
+                    let existing = self.st().outputs.contains_key(&(loc, class));
+                    let var = self.out_var(loc, class);
+                    if class == Class::Uint && !existing {
+                        self.g.m.decorate(var, Decoration::Flat, &[]);
                     }
-                    Ok(())
-                })
+                    self.guarded(c.active, |t| {
+                        let ty = t.scalar(class);
+                        for &(ch, bits) in &chans {
+                            let p = t.out_chan(var, ty, ch);
+                            let x = t.typed_from_bits(class, bits);
+                            t.g.store(p, x);
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(())
             }
             (0..=7, StageIo::Pixel(ps)) => {
                 let class = ps

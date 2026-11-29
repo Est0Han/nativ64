@@ -86,6 +86,8 @@ pub struct Gen {
     glsl: u32,
     /// The program uses a subgroup operation: it needs maximal reconvergence.
     wave: bool,
+    /// An interpolated half is converted under an explicit entry-point RTE mode.
+    half_rte: bool,
 }
 
 impl Gen {
@@ -105,7 +107,24 @@ impl Gen {
             terminated: false,
             glsl,
             wave: false,
+            half_rte: false,
         }
+    }
+
+    /// Pack one interpolated f32 as f16 bits with an explicit ties-to-even conversion.
+    /// A half2 bitcast avoids requiring 16-bit integer arithmetic or storage features.
+    fn pack_half_rte(&mut self, bits: u32) -> u32 {
+        self.m.capability(Capability::Float16);
+        self.m.capability(Capability::RoundingModeRTE);
+        self.half_rte = true;
+        let half = self.m.global(Op::TypeFloat, None, &[16]);
+        let pair = self.m.global(Op::TypeVector, None, &[half, 2]);
+        let value = self.as_f32(bits);
+        let rounded = self.op(Op::FConvert, half, &[value]);
+        let zero = self.m.global(Op::Constant, Some(half), &[0]);
+        let packed = self.op(Op::CompositeConstruct, pair, &[rounded, zero]);
+        let u = self.t_u32();
+        self.op(Op::Bitcast, u, &[packed])
     }
 
     fn t_void(&mut self) -> u32 {
@@ -812,6 +831,9 @@ fn build<'a>(
             let size = [lanes.unwrap_or(1), 1, 1];
             t.g.m.exec_mode(main, ExecutionMode::LocalSize, &size);
         }
+    }
+    if t.g.half_rte {
+        t.g.m.exec_mode(main, ExecutionMode::RoundingModeRTE, &[16]);
     }
     if t.g.wave {
         t.g.m

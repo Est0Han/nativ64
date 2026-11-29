@@ -2598,6 +2598,7 @@ pub(crate) mod stage {
     use crate::shader::container::XDAT_NATIVE;
     use crate::shader::io::{self, Link};
     use crate::shader::native::tests::{payload, xbch};
+    use crate::shader::native::StageData;
     use crate::shader::resource::{SamplerDesc, Translated};
     use crate::shader::{parse, ParsedShader};
 
@@ -3030,13 +3031,23 @@ pub(crate) mod stage {
                 p2,
                 "exp mrt0, v3, v3, v3, v3 done",
             ];
-            let w = translate(&ps_blob(0x2, &lines), None);
+            let (vs, _) = half_pair(false, false, false, false);
+            let ps = ps_blob_attr0(0x2, &lines, 8, |_| {});
+            let w = translate(&ps, Some(&io::link(&vs, &ps)));
+            // Explicit OpFConvert under RoundingModeRTE 16, never PackHalf2x16.
+            let converts: Vec<_> = insts(&w).into_iter().filter(|(op, _)| *op == 115).collect();
+            assert_eq!(converts.len(), 1);
+            assert!(insts(&w)
+                .iter()
+                .any(|(op, o)| *op == 16
+                    && o[1..] == [spirv::ExecutionMode::RoundingModeRTE as u32, 16]));
+            assert!(!insts(&w).iter().any(|(op, o)| *op == 12 && o[3] == 58));
             // the input is read as an f32 and converted: one input at location 0
             assert_eq!(count(&w, LOCATION, &[0]), 2);
             // OpShiftLeftLogical (196) only for the high half
             assert_eq!(insts(&w).iter().any(|(op, _)| *op == 196), shl);
             // Both unpacked and paired fp16 exports need conversion in the linked VS.
-            for flags in [8, 0x18] {
+            for flags in [0, 8, 0x18] {
                 let p = ps_blob_attr0(0x2, &lines, flags, |_| {});
                 match io::translate_stage(&p, &[], None, 64) {
                     Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
@@ -3046,6 +3057,459 @@ pub(crate) mod stage {
                 }
             }
         }
+    }
+
+    /// Execute the emitted, straight-line stage in lockstep with a reference rasterizer.
+    /// This deliberately interprets SPIR-V, rather than repeating the emitter's half path.
+    fn execute_half_stage(w: &[u32], inputs: &BTreeMap<u32, Vec<u32>>) -> BTreeMap<u32, Vec<u32>> {
+        use super::super::alu::{f16_to_f32, f32_to_f16_rte};
+        let code = insts(w);
+        let mut locations = HashMap::new();
+        let mut storage = HashMap::new();
+        let mut values: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut memory: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut pointers: HashMap<u32, (u32, Option<usize>)> = HashMap::new();
+        let mut labels = HashMap::new();
+        let half_types: Vec<_> = code
+            .iter()
+            .filter(|(op, o)| *op == 22 && o[1] == 16)
+            .map(|(_, o)| o[0])
+            .collect();
+        let half_pairs: Vec<_> = code
+            .iter()
+            .filter(|(op, o)| *op == 23 && half_types.contains(&o[1]) && o[2] == 2)
+            .map(|(_, o)| o[0])
+            .collect();
+        for (k, (op, o)) in code.iter().enumerate() {
+            match *op {
+                71 if o[1] == LOCATION => {
+                    locations.insert(o[0], o[2]);
+                }
+                248 => {
+                    labels.insert(o[0], k);
+                }
+                _ => {}
+            }
+        }
+        let mut pc = 0;
+        let mut steps = 0;
+        while pc < code.len() {
+            steps += 1;
+            assert!(steps < 10000, "stage did not terminate");
+            let (op, o) = &code[pc];
+            let scalar = |id: u32| values[&id][0];
+            match *op {
+                41 => {
+                    values.insert(o[1], vec![1]);
+                }
+                42 | 46 => {
+                    values.insert(o[1], vec![0]);
+                }
+                43 => {
+                    values.insert(o[1], vec![o[2]]);
+                }
+                80 if half_pairs.contains(&o[0]) => {
+                    values.insert(o[1], vec![scalar(o[2]) | (scalar(o[3]) << 16)]);
+                }
+                115 => {
+                    assert!(code.iter().any(|(op, o)| *op == 16
+                        && o[1..] == [spirv::ExecutionMode::RoundingModeRTE as u32, 16]));
+                    values.insert(o[1], vec![f32_to_f16_rte(scalar(o[2]))]);
+                }
+                44 | 80 => {
+                    values.insert(
+                        o[1],
+                        o[2..].iter().flat_map(|id| values[id].clone()).collect(),
+                    );
+                }
+                59 => {
+                    storage.insert(o[1], o[2]);
+                    pointers.insert(o[1], (o[1], None));
+                    let initial = if o[2] == 1 {
+                        locations
+                            .get(&o[1])
+                            .and_then(|l| inputs.get(l))
+                            .cloned()
+                            .unwrap_or(vec![0; 4])
+                    } else {
+                        o.get(3).map(|id| values[id].clone()).unwrap_or(vec![0; 16])
+                    };
+                    memory.insert(o[1], initial);
+                }
+                65 => {
+                    let (root, _) = pointers[&o[2]];
+                    pointers.insert(o[1], (root, Some(scalar(*o.last().unwrap()) as usize)));
+                }
+                61 => {
+                    let (root, ch) = pointers[&o[2]];
+                    let v = match ch {
+                        Some(ch) => vec![memory[&root][ch]],
+                        None => memory[&root].clone(),
+                    };
+                    values.insert(o[1], v);
+                }
+                62 => {
+                    let (root, ch) = pointers[&o[0]];
+                    match ch {
+                        Some(ch) => memory.get_mut(&root).unwrap()[ch] = scalar(o[1]),
+                        None => {
+                            memory.insert(root, values[&o[1]].clone());
+                        }
+                    }
+                }
+                81 => {
+                    values.insert(o[1], vec![values[&o[2]][o[3] as usize]]);
+                }
+                124 => {
+                    values.insert(o[1], values[&o[2]].clone());
+                }
+                120 => {
+                    pointers.insert(o[1], (o[1], None));
+                }
+                12 => {
+                    let v = match o[3] {
+                        62 => vec![
+                            f16_to_f32(scalar(o[4]) & 0xffff),
+                            f16_to_f32(scalar(o[4]) >> 16),
+                        ],
+                        58 => {
+                            let v = &values[&o[4]];
+                            vec![f32_to_f16_rte(v[0]) | (f32_to_f16_rte(v[1]) << 16)]
+                        }
+                        _ => panic!("unhandled GLSL instruction {}", o[3]),
+                    };
+                    values.insert(o[1], v);
+                }
+                164 | 165 | 167 | 169 | 170 | 171 | 194 | 196 | 197 | 199 => {
+                    let a = scalar(o[2]);
+                    let b = scalar(o[3]);
+                    let x = match *op {
+                        164 | 170 => u32::from(a == b),
+                        165 | 171 => u32::from(a != b),
+                        167 => u32::from(a != 0 && b != 0),
+                        169 => {
+                            if a != 0 {
+                                b
+                            } else {
+                                scalar(o[4])
+                            }
+                        }
+                        194 => a >> b,
+                        196 => a << b,
+                        197 => a | b,
+                        199 => a & b,
+                        _ => unreachable!(),
+                    };
+                    values.insert(o[1], vec![x]);
+                }
+                249 => {
+                    pc = labels[&o[0]];
+                    continue;
+                }
+                250 => {
+                    pc = labels[&o[if scalar(o[0]) != 0 { 1 } else { 2 }]];
+                    continue;
+                }
+                253 => break,
+                // Declarations, function header, labels and structured merge annotations.
+                3..=11 | 14..=33 | 54 | 56 | 71 | 72 | 247 | 248 => {}
+                _ => panic!("unhandled SPIR-V instruction {op}: {o:?}"),
+            }
+            pc += 1;
+        }
+        locations
+            .into_iter()
+            .filter(|(id, _)| storage.get(id) == Some(&3))
+            .map(|(id, loc)| (loc, memory[&id][..4].to_vec()))
+            .collect()
+    }
+
+    fn half_pair(
+        flat: bool,
+        paired: bool,
+        high: bool,
+        destination_high: bool,
+    ) -> (ParsedShader, ParsedShader) {
+        let vs = blob(
+            true,
+            &prog(&[
+                "s_swappc_b64 s[4:5], s[4:5]",
+                "exp param0, v4, v5, v4, v5 done",
+            ]),
+            sig(&[("POSITION", 0, 0, 1, 0xf)]),
+            sigs(),
+            |p, e| {
+                p[e + 0x24..e + 0x29].copy_from_slice(&[1, 1, 3, 4, 1]);
+                p[e + 0xc8..e + 0xce].copy_from_slice(&[6, 1, 0, 2, 0, 0]);
+                put32(p, e + 0x188, 1);
+            },
+        );
+        let mut lines = vec!["s_mov_b32 m0, s10"];
+        if high {
+            // Read both halves in one program, so both interpolated locations must coexist.
+            lines.extend([
+                "v_interp_p1ll_f16 v3, v0, attr0.x",
+                "v_interp_p2_f16 v3, v1, attr0.x, v3",
+            ]);
+        }
+        lines.extend([
+            "v_interp_p1ll_f16 v3, v0, attr0.x",
+            if destination_high {
+                "v_interp_p2_f16 v3, v1, attr0.x, v3 op_sel:[0,0,0,1]"
+            } else {
+                "v_interp_p2_f16 v3, v1, attr0.x, v3"
+            },
+            "exp mrt0, v3, v3, v3, v3 done",
+        ]);
+        let ps = ps_blob_attr0(
+            2,
+            &lines,
+            8 | if paired { 16 } else { 0 } | u8::from(flat),
+            |p| {
+                p[PS_AT + STAGE + 0x24 + 5] = 2; // upper semantic COLOR0
+                if high {
+                    // VOP3 attribute bit 8 is src0 bit 8 (second instruction dword).
+                    for offset in [20 + 4, 20 + 8 + 4] {
+                        p[CODE_AT + 24 + offset + 1] |= 1;
+                    }
+                }
+            },
+        );
+        (vs, ps)
+    }
+
+    #[test]
+    fn linked_half_inputs_execute_in_lockstep() {
+        use super::super::alu::f16_to_f32;
+        // Two distinct halves, negative values, signed zero, subnormals and half-way rounding.
+        for flat in [false, true] {
+            for paired in [false, true] {
+                for high in [false, true] {
+                    if high && !paired {
+                        continue;
+                    }
+                    for destination_high in [false, true] {
+                        let (vs, ps) = half_pair(flat, paired, high, destination_high);
+                        let link = io::link(&vs, &ps);
+                        let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+                        validate(&v.words);
+                        validate(&p.words);
+                        let mut cases = vec![
+                            [0x4000_3c00, 0x4800_4400, 0x4c00_4600],
+                            [0x8000_0001, 0xbc00_8000, 0xc000_0400],
+                            [0x3c00_3c00, 0x3c00_3c00, 0x3c01_3c01],
+                            [0x3c01_3c01, 0x3c01_3c01, 0x3c02_3c02],
+                        ];
+                        if flat {
+                            cases.push([0x7e55_fd23; 3]);
+                        }
+                        for raw in cases {
+                            let vertices: Vec<_> = raw
+                                .into_iter()
+                                .map(|bits| {
+                                    execute_half_stage(
+                                        &v.words,
+                                        &[(0, vec![bits; 4])].into_iter().collect(),
+                                    )
+                                })
+                                .collect();
+                            let mut inputs = BTreeMap::new();
+                            for (&loc, val) in &vertices[0] {
+                                let value = if flat {
+                                    val[0]
+                                } else {
+                                    (f32::from_bits(val[0]) * 0.25
+                                        + f32::from_bits(vertices[1][&loc][0]) * 0.25
+                                        + f32::from_bits(vertices[2][&loc][0]) * 0.5)
+                                        .to_bits()
+                                };
+                                inputs.insert(loc, vec![value; 4]);
+                            }
+                            let output = execute_half_stage(&p.words, &inputs);
+                            let reference = if flat {
+                                (raw[0] >> if high { 16 } else { 0 }) & 0xffff
+                            } else {
+                                let half = |bits: u32| {
+                                    f32::from_bits(f16_to_f32(
+                                        (bits >> if high { 16 } else { 0 }) & 0xffff,
+                                    ))
+                                };
+                                super::super::alu::f32_to_f16_rte(
+                                    (half(raw[0]) * 0.25
+                                        + half(raw[1]) * 0.25
+                                        + half(raw[2]) * 0.5)
+                                        .to_bits(),
+                                )
+                            };
+                            // p1 leaves the raw input (flat), or the interpolated f32; p2 must
+                            // preserve the destination half it does not replace.
+                            let old_loc = if high && !flat {
+                                match link.halves[&0] {
+                                    io::HalfInput::Interpolated { high: Some(loc) } => loc,
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                0
+                            };
+                            let old = inputs[&old_loc][0];
+                            let expected = if destination_high {
+                                (reference << 16) | (old & 0xffff)
+                            } else {
+                                reference | (old & 0xffff_0000)
+                            };
+                            assert_eq!(
+                                output[&0][0], expected,
+                                "{flat} {paired} {high} {destination_high} {link:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_inputs_keep_the_interpolation_decorations() {
+        for (spi, decoration) in [(1, SAMPLE), (4, CENTROID), (0x20, NO_PERSPECTIVE)] {
+            let (vs, mut ps) = half_pair(false, true, true, false);
+            let crate::shader::native::StageData::Pixel(data) =
+                &mut ps.native.ps.as_mut().unwrap().data
+            else {
+                unreachable!()
+            };
+            data.spi_ps_input_addr = spi;
+            let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+            validate(&v.words);
+            validate(&p.words);
+            assert_eq!(count(&p.words, decoration, &[]), 2);
+        }
+    }
+
+    #[test]
+    fn flat_half_mov_preserves_the_exported_dword() {
+        let (vs, _) = half_pair(true, true, false, false);
+        let mut ps = ps_blob(
+            2,
+            &[
+                "s_mov_b32 m0, s10",
+                "v_interp_mov_f32 v3, p0, attr1.y",
+                "exp mrt0, v3, v3, v3, v3 done",
+            ],
+        );
+        let crate::shader::native::StageData::Pixel(data) =
+            &mut ps.native.ps.as_mut().unwrap().data
+        else {
+            unreachable!()
+        };
+        data.inputs.retain(|i| i.attr == 1);
+        data.inputs[0].row = 1;
+        data.inputs[0].row2 = 2;
+        data.inputs[0].flags = 0x19;
+        let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+        validate(&v.words);
+        validate(&p.words);
+        for bits in [0x8000_0001, 0x7e55_fd23, 0xbc00_3c00] {
+            let vertex = execute_half_stage(&v.words, &[(0, vec![bits; 4])].into_iter().collect());
+            assert_eq!(execute_half_stage(&p.words, &vertex)[&0], vec![bits; 4]);
+        }
+    }
+
+    #[test]
+    fn half_link_mismatches_are_refused() {
+        let (vs, ps) = half_pair(false, true, true, true);
+        let mut link = io::link(&vs, &ps);
+        link.halves.insert(0, io::HalfInput::Flat);
+        assert!(matches!(
+            io::translate_stage(&ps, &[], Some(&link), 64),
+            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
+        ));
+        let mut wrong = vs;
+        wrong
+            .output_signature
+            .as_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find(|e| e.register == 2)
+            .unwrap()
+            .name = "OTHER".into();
+        assert!(matches!(
+            io::translate_pair(&wrong, &ps, &[], 64),
+            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
+        ));
+    }
+
+    #[test]
+    fn half_inputs_refuse_unpaired_high_reads_and_overlapping_locations() {
+        let (vs, ps) = half_pair(false, false, true, false);
+        assert!(matches!(
+            io::translate_pair(&vs, &ps, &[], 64),
+            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
+        ));
+        let (vs, ps) = half_pair(false, true, true, false);
+        let mut link = io::link(&vs, &ps);
+        link.halves
+            .insert(0, io::HalfInput::Interpolated { high: Some(0) });
+        assert!(matches!(
+            io::translate_stage(&vs, &[], Some(&link), 64),
+            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
+        ));
+        assert!(io::rect_interface(&vs, Some(&ps), &[]).is_none());
+    }
+
+    #[test]
+    fn unused_half_input_without_export_is_allowed_but_reads_are_refused() {
+        let mut vs = vs_blob();
+        let StageData::Vertex(data) = &mut vs.native.vs.as_mut().unwrap().data else {
+            unreachable!();
+        };
+        data.outputs.retain(|o| o.usage != 6);
+        let ps = ps_blob_attr0(
+            2,
+            &["v_mov_b32 v3, 0.5", "exp mrt0, v3, v3, v3, v3 done"],
+            0x18,
+            |_| {},
+        );
+        assert!(io::link(&vs, &ps).refusal.is_none());
+        let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+        validate(&v.words);
+        validate(&p.words);
+        translate(&ps, None);
+        let (_, reading) = half_pair(false, true, false, false);
+        assert!(matches!(io::translate_pair(&vs, &reading, &[], 64),
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+            if u.op.contains("missing or mismatched export link")));
+    }
+
+    #[test]
+    fn half_locations_respect_portable_and_device_limits() {
+        let (vs, mut ps) = half_pair(false, true, false, false);
+        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+            unreachable!();
+        };
+        data.inputs.last_mut().unwrap().attr = 30;
+        let link = io::link(&vs, &ps);
+        assert_eq!(
+            link.halves[&0],
+            io::HalfInput::Interpolated { high: Some(31) }
+        );
+        assert!(link.refusal.is_none());
+        assert!(link.check_locations(32).is_ok());
+        assert!(link.check_locations(31).is_err());
+        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+            unreachable!();
+        };
+        data.inputs.last_mut().unwrap().attr = 31;
+        assert!(io::link(&vs, &ps)
+            .refusal
+            .unwrap()
+            .contains("32 vec4 locations"));
+        assert!(io::translate_pair(&vs, &ps, &[], 64).is_err());
+        // A forged link is checked again at emission.
+        let mut link = link;
+        link.halves
+            .insert(0, io::HalfInput::Interpolated { high: Some(32) });
+        assert!(io::translate_stage(&vs, &[], Some(&link), 64).is_err());
     }
 
     #[test]
@@ -3123,6 +3587,7 @@ pub(crate) mod stage {
         let l = Link {
             params: Default::default(),
             attrs: [(0, Some(0)), (1, None)].into_iter().collect(),
+            ..Default::default()
         };
         let w = translate(&ps, Some(&l));
         assert_eq!(count(&w, FLAT, &[]), 0);
@@ -4156,6 +4621,23 @@ pub(crate) mod stage {
         validate(&f.words);
         assert_eq!(count(&m.words, LOCATION, &[0]), 1);
         assert_eq!(count(&m.words, LOCATION, &[1]), 1);
+    }
+
+    #[test]
+    fn mesh_half_exports_match_the_pixel_transport() {
+        for flat in [false, true] {
+            let (_, ps) = half_pair(flat, true, true, true);
+            let mesh = mesh_blob(&mesh_lines(&[]), false, |p, e| {
+                p[e + 0xcb] = 2;
+            });
+            let (m, p) = io::translate_pair(&mesh, &ps, &[], 64).unwrap();
+            validate(&m.words);
+            validate(&p.words);
+            assert_eq!(count(&m.words, FLAT, &[]), usize::from(flat));
+            if !flat {
+                assert_eq!(count(&m.words, LOCATION, &[3]), 1);
+            }
+        }
     }
 
     #[test]

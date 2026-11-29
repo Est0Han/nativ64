@@ -292,7 +292,7 @@ pub struct SigElement {
     pub index: u32,
     /// D3D system value (0 = none, 1 = position, 6 = vertex id ...).
     pub system_value: u32,
-    /// D3D register component type (1 uint, 2 sint, 3 float).
+    /// D3D register component type (1 uint32, 2 sint32, 3 float32, 6 float16).
     pub component_type: u32,
     pub register: u32,
     pub mask: u8,

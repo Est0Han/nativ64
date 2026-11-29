@@ -9,7 +9,10 @@
 //! swizzles, masks read as data...), per stage in instructions and programs, counts the
 //! programs whose uses are all size-agnostic and the ones in a whole-wave section. `--spirv --stats` translates the
 //! structured programs to the probe module (chunk 6) and validates them with `spirv-val` when it
-//! is in PATH, listing the others by first unsupported op; `--spirv --alu-stats` counts the
+//! is in PATH, listing the others by first unsupported op. It also reports fp16/packed PS
+//! coverage linked with a synthetic matching exporter, separately from standalone totals;
+//! both stages must translate and validate, under the same subgroup restriction.
+//! `--spirv --alu-stats` counts the
 //! programs whose every ALU instruction translates; `--spirv <blob> -o out.spv` writes one
 //! module (the real entry point of a vertex or pixel blob, the probe of the others);
 //! `--spirv --pair <vs or mesh> <ps> -o out` writes both stages with their locations linked by
@@ -855,6 +858,117 @@ fn spirv_pair(vs: &str, ps: &str, out: &str) -> ExitCode {
     }
 }
 
+/// A corpus-only producer for the declared PS inputs. This uses the real semantic
+/// linker and export conversion, not a hand-built Link. It measures translation
+/// coverage under a compatible producer, not coverage of captured draw pipelines.
+fn synthetic_exporter(ps: &shader::ParsedShader) -> Result<shader::ParsedShader, String> {
+    use shader::container::ProgramKind;
+    use shader::native::{NativeProgram, StageData, VsData, VsOutput};
+    let rec = ps.record().ok_or("no pixel stage record")?;
+    let StageData::Pixel(data) = &rec.data else {
+        return Err("not a pixel shader".into());
+    };
+    let inputs: Vec<_> = data.inputs.iter().filter(|i| i.usage == 6).collect();
+    if inputs.len() > 32 {
+        return Err("synthetic exporter needs more than 32 parameter exports".into());
+    }
+    let outputs = inputs
+        .iter()
+        .enumerate()
+        .map(|(n, i)| VsOutput {
+            usage: 6,
+            row: i.row,
+            param: n as u8,
+            row2: i.row2,
+            slot: i.param_slot,
+            flags: 0,
+        })
+        .collect();
+    let mut payload = vec![0; gfx10::ENTRY];
+    // exp pos0, v0, v0, v0, v0; v0 is the entry's VertexIndex. The values are
+    // irrelevant to validation: this producer is never rendered.
+    let mut words = vec![0xf800_00cf, 0];
+    for n in 0..inputs.len() {
+        // exp paramN, v0, v0, v0, v0 (all four channels enabled).
+        words.extend([0xf800_020f | ((n as u32) << 4), 0]);
+    }
+    let last_export = words.len() - 2;
+    words[last_export] |= 1 << 11; // done
+    words.push(0xbf81_0000); // s_endpgm
+    payload.extend(words.into_iter().flat_map(u32::to_le_bytes));
+    let mut producer = rec.clone();
+    producer.at = 0;
+    producer.code_offset = 0;
+    producer.code_size = payload.len() as u64;
+    producer.flags = 0; // wave64
+    producer.lds_bytes = 0;
+    producer.vgprs = 1;
+    producer.sgprs = 0;
+    producer.layout.clear();
+    producer.used.clear();
+    producer.data = StageData::Vertex(VsData {
+        inputs: Vec::new(),
+        outputs,
+    });
+    Ok(shader::ParsedShader {
+        kind: ProgramKind::Vertex,
+        program_version: ps.program_version,
+        dxil_version: ps.dxil_version,
+        parts: Vec::new(),
+        input_signature: None,
+        output_signature: ps.input_signature.clone(),
+        native: NativeProgram {
+            payload,
+            present: vec![("vs", 0)],
+            vs: Some(producer),
+            ps: None,
+            cs: None,
+            mesh: None,
+        },
+        native_programs: 1,
+    })
+}
+
+/// Declaration-compatible candidates, not evidence that a captured draw used this pair.
+/// Require every generic input, including all components of shared signature rows.
+fn corpus_pair_matches(vs: &shader::ParsedShader, ps: &shader::ParsedShader) -> bool {
+    use shader::native::StageData;
+    let (Some(StageData::Pixel(data)), Some(input), Some(output)) = (
+        ps.record().map(|r| &r.data),
+        ps.input_signature.as_ref(),
+        vs.output_signature.as_ref(),
+    ) else {
+        return false;
+    };
+    let link = shader::io::link(vs, ps);
+    if link.refusal.is_some() {
+        return false;
+    }
+    data.inputs.iter().filter(|i| i.usage == 6).all(|i| {
+        let Some(loc) = link.attrs.get(&i.attr).copied().flatten() else {
+            return false;
+        };
+        if i.flags & 8 != 0 && !link.halves.contains_key(&loc) {
+            return false;
+        }
+        // Row numbers are local to each shader; compare semantic, type and coverage.
+        input
+            .elements
+            .iter()
+            .filter(|e| e.register == u32::from(i.row))
+            .all(|a| {
+                output.elements.iter().any(|b| {
+                    a.name.eq_ignore_ascii_case(&b.name)
+                        && a.index == b.index
+                        && a.component_type == b.component_type
+                        && a.system_value == b.system_value
+                        && a.stream == b.stream
+                        && b.mask & a.mask == a.mask
+                })
+            })
+    })
+}
+
 /// True when `spirv-val` accepts the module (`None` when it is not installed).
 fn spirv_val(words: &[u32], scratch: &std::path::Path) -> Option<Result<(), String>> {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -892,6 +1006,45 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
     let mut other: BTreeMap<String, u32> = BTreeMap::new();
     let mut invalid: Vec<(u64, String)> = Vec::new();
     let mut no_val = false;
+    // fp16/packed PS: candidates, standalone valid, pair translated, pair valid, newly valid.
+    let mut linked = [0u32; 5];
+    let mut linked_errors: BTreeMap<String, u32> = BTreeMap::new();
+    let mut linked_invalid = Vec::new();
+    let mut sampled_modes = BTreeSet::new();
+    // One deterministic real producer per PS: first compatible path in argument order.
+    // Index by semantic to avoid a Cartesian product of all corpus shaders.
+    let mut exporters = Vec::new();
+    let mut exporter_index: BTreeMap<(String, u32), Vec<usize>> = BTreeMap::new();
+    if !alu_only {
+        for f in files {
+            let Ok(bytes) = std::fs::read(f) else {
+                continue;
+            };
+            let Ok(p) = shader::parse(&bytes) else {
+                continue;
+            };
+            if !matches!(
+                p.record().map(|r| &r.data),
+                Some(shader::native::StageData::Vertex(_) | shader::native::StageData::Mesh(_))
+            ) {
+                continue;
+            }
+            if let Some(sig) = &p.output_signature {
+                let keys: BTreeSet<_> = sig
+                    .elements
+                    .iter()
+                    .filter(|e| e.system_value == 0)
+                    .map(|e| (e.name.to_ascii_uppercase(), e.index))
+                    .collect();
+                for key in keys {
+                    exporter_index.entry(key).or_default().push(exporters.len());
+                }
+            }
+            exporters.push(p);
+        }
+    }
+    let mut real = [0u32; 4]; // compatible PS, translated pairs, validated pairs, new PS
+    let mut real_errors: BTreeMap<String, u32> = BTreeMap::new();
     // ALU coverage: programs, with every ALU instruction supported, per stage
     let mut alu_ok: BTreeMap<String, [u32; 4]> = BTreeMap::new();
     let mut alu_bad: BTreeMap<(u8, String), u32> = BTreeMap::new();
@@ -903,6 +1056,11 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
         let Ok(p) = shader::parse(&bytes) else {
             continue;
         };
+        let half_ps = !alu_only
+            && matches!(p.record().map(|r| &r.data),
+            Some(shader::native::StageData::Pixel(data))
+            if data.inputs.iter().any(|i| i.flags & 0x18 != 0));
+        let mut standalone_valid = false;
         for (name, rec) in p.native.records() {
             // a program of the blob's own stage gets its real entry point
             let own = p.record().is_some_and(|r| std::ptr::eq(r, rec));
@@ -972,7 +1130,10 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                 Ok(words) => {
                     e[2] += 1;
                     match spirv_val(&words, &scratch) {
-                        Some(Ok(())) => e[3] += 1,
+                        Some(Ok(())) => {
+                            e[3] += 1;
+                            standalone_valid |= own;
+                        }
                         Some(Err(msg)) => invalid.push((
                             shader::fnv1a64(&bytes),
                             msg.lines().next().unwrap_or("").to_string(),
@@ -986,6 +1147,90 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                     *first.entry((name.to_string(), u.chunk, u.op)).or_default() += 1;
                 }
                 Err(SpirvError::Malformed(m)) => *other.entry(m).or_default() += 1,
+            }
+        }
+        if half_ps {
+            linked[0] += 1;
+            linked[1] += u32::from(standalone_valid);
+            if let Some(shader::native::StageData::Pixel(data)) = p.record().map(|r| &r.data) {
+                for i in data.inputs.iter().filter(|i| i.flags & 0x18 != 0) {
+                    if sampled_modes.insert(i.flags) {
+                        println!(
+                            "fp16 sample {:016x}: {i:?}, SPI_PS_INPUT_ADDR={:#x}",
+                            shader::fnv1a64(&bytes),
+                            data.spi_ps_input_addr
+                        );
+                        if let Some(sig) = &p.input_signature {
+                            for e in sig.elements.iter().filter(|e| {
+                                e.register == u32::from(i.row)
+                                    || (i.flags & 0x10 != 0 && e.register == u32::from(i.row2))
+                            }) {
+                                println!("  signature: {e:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            let pair = synthetic_exporter(&p).and_then(|vs| {
+                shader::io::translate_pair(&vs, &p, &[], subgroup).map_err(|e| e.to_string())
+            });
+            match pair {
+                Ok((v, p)) => {
+                    linked[2] += 1;
+                    // Count validation only when BOTH exporter and PS validate.
+                    match (spirv_val(&v.words, &scratch), spirv_val(&p.words, &scratch)) {
+                        (Some(Ok(())), Some(Ok(()))) => {
+                            linked[3] += 1;
+                            linked[4] += u32::from(!standalone_valid);
+                        }
+                        (None, _) | (_, None) => no_val = true,
+                        (Some(Err(msg)), _) | (_, Some(Err(msg))) => {
+                            linked_invalid.push((shader::fnv1a64(&bytes), msg));
+                        }
+                    }
+                }
+                Err(e) => *linked_errors.entry(e).or_default() += 1,
+            }
+            let key = match p.record().map(|r| &r.data) {
+                Some(shader::native::StageData::Pixel(data)) => data
+                    .inputs
+                    .iter()
+                    .find(|i| i.flags & 8 != 0)
+                    .and_then(|i| {
+                        p.input_signature
+                            .as_ref()?
+                            .elements
+                            .iter()
+                            .find(|e| e.register == u32::from(i.row))
+                    })
+                    .map(|e| (e.name.to_ascii_uppercase(), e.index)),
+                _ => None,
+            };
+            let producer = key
+                .as_ref()
+                .and_then(|key| exporter_index.get(key))
+                .into_iter()
+                .flatten()
+                .map(|&n| &exporters[n])
+                .find(|vs| corpus_pair_matches(vs, &p));
+            if let Some(vs) = producer {
+                real[0] += 1;
+                match shader::io::translate_pair(vs, &p, &[], subgroup) {
+                    Ok((v, p)) => {
+                        real[1] += 1;
+                        match (spirv_val(&v.words, &scratch), spirv_val(&p.words, &scratch)) {
+                            (Some(Ok(())), Some(Ok(()))) => {
+                                real[2] += 1;
+                                real[3] += u32::from(!standalone_valid);
+                            }
+                            (None, _) | (_, None) => no_val = true,
+                            (Some(Err(msg)), _) | (_, Some(Err(msg))) => {
+                                *real_errors.entry(format!("validation: {msg}")).or_default() += 1;
+                            }
+                        }
+                    }
+                    Err(e) => *real_errors.entry(e.to_string()).or_default() += 1,
+                }
             }
         }
     }
@@ -1037,6 +1282,27 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             v[0], v[1], v[2], v[3]
         );
     }
+    println!(
+        "fp16/packed PS with synthetic exporter: {} candidates, {} standalone validated, \
+         {} pairs translated, {} pairs validated, {} newly validated PS",
+        linked[0], linked[1], linked[2], linked[3], linked[4]
+    );
+    println!("synthetic pair refusals (includes subgroup restrictions):");
+    for (why, n) in top(linked_errors.into_iter().collect()) {
+        println!("{n:6}  {why}");
+    }
+    for (hash, msg) in linked_invalid.iter().take(10) {
+        println!(
+            "INVALID synthetic pair {hash:016x}: {}",
+            msg.lines().next().unwrap_or("")
+        );
+    }
+    println!("fp16/packed PS with real corpus exporters (first compatible declaration, not captured draws): \
+        {} candidates, {} pairs translated, {} pairs validated, {} newly validated PS",
+        real[0], real[1], real[2], real[3]);
+    for (why, n) in top(real_errors.into_iter().collect()) {
+        println!("{n:6}  real pair: {why}");
+    }
     if subgroup < WHOLE_WAVE {
         println!("refused for their wave size on subgroups of {subgroup}:");
         for (s, v) in &narrow {
@@ -1065,4 +1331,117 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
         println!("INVALID {hash:016x}: {msg}");
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod linked_stats_tests {
+    use super::*;
+    use shader::container::{ProgramKind, SigElement, Signature};
+    use shader::native::{NativeProgram, PsData, PsInput, Record, StageData};
+
+    #[test]
+    fn synthetic_pairs_recover_fp16_pixel_coverage() {
+        for flags in [8, 0x0a, 0x18, 0x1a, 0x19] {
+            let mut payload = vec![0; gfx10::ENTRY];
+            // Read attr0.w with native mask 1/3: these bytes do not mask xyzw.
+            // FLOAT16 (6), MinPrecision=0, and flags 0x1a reproduce corpus metadata.
+            let words: [u32; 8] = [
+                0xbefc_0308,
+                0xd742_0003,
+                0x0202_00c0,
+                0xd75a_0003,
+                0x040e_02c0,
+                0xf800_080f,
+                0x0303_0303,
+                0xbf81_0000,
+            ];
+            payload.extend(words.into_iter().flat_map(u32::to_le_bytes));
+            let record = Record {
+                at: 0,
+                code_offset: 0,
+                code_size: payload.len() as u64,
+                flags: 0,
+                lds_bytes: 0,
+                vgprs: 4,
+                sgprs: 12,
+                layout: Vec::new(),
+                used: Vec::new(),
+                data: StageData::Pixel(PsData {
+                    inputs: vec![PsInput {
+                        usage: 6,
+                        row: 1,
+                        mask: if flags & 1 != 0 {
+                            0xf
+                        } else if flags & 16 != 0 {
+                            3
+                        } else {
+                            1
+                        },
+                        attr: 0,
+                        default: 0,
+                        row2: 2,
+                        param_slot: 0,
+                        flags,
+                    }],
+                    spi_ps_input_addr: 2,
+                    db_shader_control: 0,
+                    patch_dwords: 0,
+                    patches: Vec::new(),
+                }),
+            };
+            let ps = shader::ParsedShader {
+                kind: ProgramKind::Pixel,
+                program_version: (6, 0),
+                dxil_version: 0,
+                parts: Vec::new(),
+                output_signature: None,
+                input_signature: Some(Signature {
+                    elements: (1..=2)
+                        .map(|register| SigElement {
+                            stream: 0,
+                            name: "TEXCOORD".into(),
+                            index: register - 1,
+                            system_value: 0,
+                            component_type: 6,
+                            register,
+                            mask: 0xf,
+                            rw_mask: 0xf,
+                            min_precision: 0,
+                        })
+                        .collect(),
+                }),
+                native: NativeProgram {
+                    payload,
+                    present: vec![("ps", 0)],
+                    ps: Some(record),
+                    vs: None,
+                    cs: None,
+                    mesh: None,
+                },
+                native_programs: 1,
+            };
+            assert!(shader::io::translate_stage(&ps, &[], None, 64).is_err());
+            let vs = synthetic_exporter(&ps).unwrap();
+            assert!(corpus_pair_matches(&vs, &ps));
+            let mut incomplete = synthetic_exporter(&ps).unwrap();
+            incomplete.output_signature.as_mut().unwrap().elements[0].mask = 3;
+            assert!(!corpus_pair_matches(&incomplete, &ps));
+            assert!(shader::io::translate_pair(&incomplete, &ps, &[], 64).is_err());
+            let mut ambiguous = synthetic_exporter(&ps).unwrap();
+            let sig = ambiguous.output_signature.as_mut().unwrap();
+            sig.elements.push(sig.elements[0].clone());
+            assert!(shader::io::translate_pair(&ambiguous, &ps, &[], 64).is_err());
+            let (v, p) = shader::io::translate_pair(&vs, &ps, &[], 64).unwrap();
+            let scratch = std::env::temp_dir().join(format!(
+                "nativ64-synthetic-pair-test-{}.spv",
+                std::process::id()
+            ));
+            for words in [&v.words, &p.words] {
+                if let Some(result) = spirv_val(words, &scratch) {
+                    result.unwrap();
+                }
+            }
+            let _ = std::fs::remove_file(scratch);
+        }
+    }
 }
