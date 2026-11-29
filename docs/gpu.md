@@ -14,6 +14,9 @@ APIs only (libc as its only dependency).
 
 ## What exists
 
+- `d3d12/object.rs`: private data is stored by object address and GUID, then removed on the
+  last `Release`, before the object's data destructor runs. Objects that never stored private
+  data skip the map lock on release; clearing reused addresses remains a safety net.
 - `d3d12_xs`: `D3D12ConfigureVirtualMemoryX` (E_INVALIDARG on null, else the out range is all
   of user space, `0x10000..0x7fff_fffe_ffff`: GPU addresses are CPU addresses).
 - `d3d12_xs`: `D3D12XboxCreateDevice` (`d3d12/device.rs`): version 0x00020004 only

@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 pub use nativ64::com::{Guid, E_NOINTERFACE, E_POINTER, HRESULT, IID_IUNKNOWN, S_OK};
 
@@ -195,6 +195,8 @@ impl<const N: usize> SlotTable<N> {
 #[repr(C)]
 pub struct Prefix {
     refs: AtomicU32,
+    /// Sticky once private data has been stored; untouched objects need no map lock on release.
+    pub(crate) has_private_data: AtomicBool,
     iface: Iface,
     iids: &'static [Guid],
 }
@@ -241,6 +243,7 @@ impl<T> XObject<T> {
         let block = Box::into_raw(Box::new(Block {
             prefix: Prefix {
                 refs: AtomicU32::new(1),
+                has_private_data: AtomicBool::new(false),
                 iface,
                 iids,
             },
@@ -283,7 +286,8 @@ impl<T> XObject<T> {
         Self::prefix(obj).refs.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// Drops a reference; at zero drops `T` and frees the allocation. Returns the new count.
+    /// Drops a reference; at zero removes private data, drops `T` and frees the allocation.
+    /// Returns the new count.
     ///
     /// # Safety
     /// As [`XObject::prefix`]; the caller owns the reference.
@@ -291,6 +295,11 @@ impl<T> XObject<T> {
         let left = Self::prefix(obj).refs.fetch_sub(1, Ordering::Release) - 1;
         if left == 0 {
             fence(Ordering::Acquire);
+            if Self::prefix(obj).has_private_data.load(Ordering::Relaxed) {
+                // Release holds no locks here. Finish cleanup before dropping T, whose
+                // destructor may take registry or memory locks.
+                crate::d3d12::object::remove_private_data(obj);
+            }
             drop(Box::from_raw(
                 obj.cast::<u8>().sub(PREFIX_SIZE) as *mut Block<T>
             ));

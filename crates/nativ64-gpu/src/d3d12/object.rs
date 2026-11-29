@@ -1,12 +1,13 @@
 //! What every console D3D12 object shares: `ID3D12Object` (private data, name),
 //! `ID3D12DeviceChild::GetDevice`, and handing a new object to the title.
 //!
-//! Shortcuts: private data lives in one process-wide map keyed by object address and is not
-//! freed when the object dies (a new object at a reused address starts clean, see
-//! [`hand_out`]); names only reach the log.
+//! Private data lives in one process-wide map keyed by object address and is removed on the
+//! last release; objects that never stored any skip the map lock. Reused addresses also start
+//! clean as a safety net (see [`hand_out`]). Names only reach the log.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use crate::d3d12::device::{self, E_INVALIDARG};
@@ -57,10 +58,17 @@ fn with_private<R>(f: impl FnOnce(&mut HashMap<Key, Vec<u8>>) -> R) -> R {
     f(g.get_or_insert_with(HashMap::new))
 }
 
+/// Removes all private data before an object's allocation is freed. Holds no other locks
+/// and releases the map lock before the object's data destructor runs.
+pub(crate) fn remove_private_data(obj: *mut c_void) {
+    with_private(|m| m.retain(|k, _| k.0 != obj as usize));
+}
+
 /// `ID3D12Object::GetPrivateData(guid, *size, data)` (slot 3).
 ///
 /// # Safety
-/// `id` and `size` are NULL or valid; `data` is NULL or has `*size` bytes.
+/// `this` is a live `XObject`; `id` and `size` are NULL or valid;
+/// `data` is NULL or has `*size` bytes.
 pub unsafe extern "win64" fn get_private_data(
     this: *mut c_void,
     id: *const Guid,
@@ -91,7 +99,7 @@ pub unsafe extern "win64" fn get_private_data(
 /// `ID3D12Object::SetPrivateData(guid, size, data)` (slot 4); NULL data removes the entry.
 ///
 /// # Safety
-/// `id` is NULL or valid; `data` is NULL or has `size` bytes.
+/// `this` is a live `XObject`; `id` is NULL or valid; `data` is NULL or has `size` bytes.
 pub unsafe extern "win64" fn set_private_data(
     this: *mut c_void,
     id: *const Guid,
@@ -109,6 +117,11 @@ pub unsafe extern "win64" fn set_private_data(
                 (this as usize, id),
                 std::slice::from_raw_parts(data, size as usize).to_vec(),
             );
+            // The caller owns a live reference. The final Release's acquire fence makes
+            // this sticky flag visible before teardown, even after individual removals.
+            XObject::<()>::prefix(this)
+                .has_private_data
+                .store(true, Ordering::Relaxed);
         }
     });
     S_OK
@@ -192,7 +205,7 @@ pub unsafe fn hand_out<T, const N: usize>(
         return S_FALSE;
     }
     let obj = XObject::create(table, iface, iids, data());
-    with_private(|m| m.retain(|k, _| k.0 != obj as usize));
+    remove_private_data(obj);
     *out = obj;
     S_OK
 }
@@ -302,6 +315,52 @@ mod tests {
             );
             XObject::<Data>::release(o);
         }
+    }
+
+    #[test]
+    fn last_release_removes_private_data() {
+        unsafe {
+            let o = make();
+            let other = make();
+            let ids = [guid(8, 8, 8, [8; 8]), guid(9, 9, 9, [9; 8])];
+            for id in &ids {
+                assert_eq!(set_private_data(o, id, 3, [1u8, 2, 3].as_ptr()), S_OK);
+            }
+            assert_eq!(set_private_data(other, &ids[0], 1, [4u8].as_ptr()), S_OK);
+            assert_eq!(XObject::<Data>::add_ref(o), 2);
+            assert_eq!(XObject::<Data>::release(o), 1);
+            with_private(|m| {
+                for id in &ids {
+                    assert!(m.contains_key(&(o as usize, *id)));
+                }
+            });
+            assert_eq!(XObject::<Data>::release(o), 0);
+            with_private(|m| {
+                for id in &ids {
+                    assert!(!m.contains_key(&(o as usize, *id)));
+                }
+                assert_eq!(m.get(&(other as usize, ids[0])).unwrap(), &[4]);
+            });
+            assert_eq!(XObject::<Data>::release(other), 0);
+        }
+    }
+
+    #[test]
+    fn release_without_private_data_skips_map_lock() {
+        let o = make() as usize;
+        // Keep the map locked until the release has completed. Use a worker and a timeout
+        // so a regression reports a failure instead of deadlocking the test process.
+        let guard = PRIVATE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // SAFETY: the worker owns the object's only reference.
+            let left = unsafe { XObject::<Data>::release(o as *mut c_void) };
+            tx.send(left).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), 0);
     }
 
     #[test]
