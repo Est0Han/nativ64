@@ -12,13 +12,14 @@
 //! `textures.rs` when it is sampled or copied from) until it has been a render or depth target,
 //! a clear or copy destination (then the GPU's: its host memory is stale and never read again).
 
+use super::bindless::buffer_view;
 use super::draw::ClearValue;
 use super::format::{self, FormatInfo};
 use super::imgheap::{ImageHeap, ImageMem};
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
+use crate::d3d12::descriptor::{depth_stencil_view, render_target_view, view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
 use crate::texture::Layout;
 use ash::{vk, Device};
@@ -361,6 +362,49 @@ fn covers(rects: &[Rect], w: u32, h: u32) -> bool {
         || rects
             .iter()
             .any(|r| r[0] <= 0 && r[1] <= 0 && r[2] >= w as i32 && r[3] >= h as i32)
+}
+
+/// The dword a buffer UAV clear fills with: all values zero, or a view whose elements are one
+/// 32-bit channel (raw, `R32_*`), or one whose 32-bit channels all get the same value. A float
+/// clear of an integer view converts the value; anything else gets None.
+pub(super) fn fill_word(format: u32, float: bool, values: [u32; 4]) -> Option<u32> {
+    if values == [0; 4] {
+        return Some(0);
+    }
+    // DXGI: R32G32B32A32 (1-4), R32G32B32 (5-8), R32G32 (15-18), R32 (39-43).
+    let (channels, integer) = match format {
+        0 | 39 | 41 => (1, false),
+        42 | 43 => (1, true),
+        1 | 2 | 5 | 6 | 15 | 16 => (4, false),
+        3 | 4 | 7 | 8 | 17 | 18 => (4, true),
+        _ => return None,
+    };
+    if channels > 1 && values.iter().any(|&v| v != values[0]) {
+        return None;
+    }
+    let v = values[0];
+    Some(match (float, integer, format) {
+        (true, true, 43 | 4 | 8 | 18) => f32::from_bits(v) as i32 as u32,
+        (true, true, _) => f32::from_bits(v) as u32,
+        _ => v,
+    })
+}
+
+/// The mip, first layer and layer count a texture UAV description names (`{format, dimension,
+/// mip, ...}`: 1D and 2D arrays add the first layer and count); a 3D view clears every slice.
+pub(super) fn uav_range(img: Img, desc: Option<[u32; 10]>) -> (u32, u32, u32) {
+    let Some(w) = desc else {
+        return (0, 0, img.layers);
+    };
+    let mip = w[2].min(img.mips - 1);
+    match w[1] {
+        3 | 5 => {
+            let first = w[3].min(img.layers - 1);
+            (mip, first, w[4].min(img.layers - first).max(1))
+        }
+        2 | 4 | 8 => (mip, 0, 1),
+        _ => (0, 0, img.layers),
+    }
 }
 
 /// The mips and layers a render or depth view names, from its description words
@@ -1168,6 +1212,27 @@ impl<'g> VkBackend<'g> {
                 };
                 self.stats.clears += 1;
             }
+            C::ClearUav {
+                float,
+                gpu_handle,
+                cpu_handle,
+                resource,
+                values,
+                rects,
+            } => {
+                let found = [*cpu_handle, *gpu_handle]
+                    .into_iter()
+                    .find_map(|h| match view(h) {
+                        Some(View::Unordered(r, _, w)) => Some((r, w)),
+                        _ => None,
+                    });
+                let res = match (*resource, found) {
+                    (0, Some((r, _))) => r,
+                    (r, _) => r,
+                };
+                let desc = found.and_then(|(_, w)| w);
+                self.clear_uav(d, cb, c, res, desc, (*float, *values), rects);
+            }
             C::ClearDepthStencil {
                 handle,
                 flags,
@@ -1329,11 +1394,82 @@ impl<'g> VkBackend<'g> {
             C::ResolveSubresource { .. }
             | C::WriteBottom { .. }
             | C::WaitValue { .. }
-            | C::ClearUav { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
         }
+    }
+
+    /// `ClearUnorderedAccessView{Uint,Float}`: a buffer view's range is filled with one dword
+    /// (`fill_word`), a texture view's subresources cleared whole (a partial clear is skipped).
+    #[allow(clippy::too_many_arguments)]
+    fn clear_uav(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        c: &Command,
+        res: usize,
+        desc: Option<[u32; 10]>,
+        (float, values): (bool, [u32; 4]),
+        rects: &[Rect],
+    ) {
+        // SAFETY: `res` was recorded by a list method from a resource of ours (or is 0).
+        let Some((rd, _)) = (res != 0)
+            .then(|| unsafe { info_of(res as *mut _) })
+            .flatten()
+        else {
+            return self.skip(c, "no resource of ours");
+        };
+        if rd.dimension == 1 {
+            let Some((format, address, size, _)) = buffer_view(&View::Unordered(res, 0, desc))
+            else {
+                return self.skip(c, "a buffer view we cannot read");
+            };
+            let Some(word) = fill_word(format, float, values) else {
+                return self.skip(c, "a buffer clear of a pattern wider than a dword");
+            };
+            let size = size & !3;
+            if size == 0 {
+                return;
+            }
+            let Some(m) = self.draw.mem.translate(address, size) else {
+                return self.skip(c, "buffer memory we cannot import");
+            };
+            if m.offset % 4 != 0 {
+                return self.skip(c, "a buffer view not aligned to a dword");
+            }
+            // SAFETY: `cb` is recording; the range lies in the import `translate` returned.
+            unsafe { d.cmd_fill_buffer(cb, m.buffer, m.offset, size, word) };
+            self.stats.clears += 1;
+            return;
+        }
+        let Some(img) = self.image(d, cb, res) else {
+            return self.skip(c, "the resource has no image");
+        };
+        if img.info.aspect != vk::ImageAspectFlags::COLOR {
+            return self.skip(c, "a UAV clear of a depth image");
+        }
+        self.own(res);
+        let (mip, layer, n) = uav_range(img, desc);
+        if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
+            return self.skip(c, "a partial UAV clear");
+        }
+        let color = if float {
+            format::clear_color(img.info.format, values.map(f32::from_bits))
+        } else {
+            vk::ClearColorValue { uint32: values }
+        };
+        // SAFETY: `cb` is recording; the image is in GENERAL.
+        unsafe {
+            d.cmd_clear_color_image(
+                cb,
+                img.image,
+                vk::ImageLayout::GENERAL,
+                &color,
+                &[range(vk::ImageAspectFlags::COLOR, mip, 1, layer, n)],
+            )
+        };
+        self.stats.clears += 1;
     }
 
     fn copy_resource(
@@ -1827,6 +1963,107 @@ pub(super) mod tests {
         b.execute(&[vec![clear([0.0, 1.0, 0.0, 1.0])]]);
         let r = b.read_back(res).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn fill_words_of_buffer_uav_clears() {
+        let one = 1.0f32.to_bits();
+        assert_eq!(fill_word(28, false, [0; 4]), Some(0));
+        assert_eq!(fill_word(0, false, [7, 0, 0, 0]), Some(7));
+        assert_eq!(fill_word(41, true, [one, 0, 0, 0]), Some(one));
+        // A float clear of an integer view converts the value.
+        assert_eq!(fill_word(42, true, [3.0f32.to_bits(), 0, 0, 0]), Some(3));
+        assert_eq!(
+            fill_word(43, true, [(-2.0f32).to_bits(), 0, 0, 0]),
+            Some(-2i32 as u32)
+        );
+        assert_eq!(fill_word(3, false, [5; 4]), Some(5));
+        assert_eq!(fill_word(3, false, [5, 6, 5, 5]), None);
+        // RGBA8: four values cannot be one dword pattern.
+        assert_eq!(fill_word(28, false, [1, 1, 1, 1]), None);
+    }
+
+    #[test]
+    fn uav_ranges_follow_the_view_description() {
+        let img = Img {
+            image: vk::Image::null(),
+            info: format::lookup(28, 0).unwrap(),
+            width: 64,
+            height: 32,
+            mips: 4,
+            layers: 6,
+            depth: 1,
+        };
+        assert_eq!(uav_range(img, None), (0, 0, 6));
+        let w = |dim, a, b, c| Some([28, dim, a, b, c, 0, 0, 0, 0, 0]);
+        assert_eq!(uav_range(img, w(4, 2, 0, 0)), (2, 0, 1));
+        assert_eq!(uav_range(img, w(5, 1, 2, 3)), (1, 2, 3));
+        // Clamped to the image.
+        assert_eq!(uav_range(img, w(5, 9, 5, 9)), (3, 5, 1));
+    }
+
+    #[test]
+    fn uav_clears_fill_textures_and_buffers() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let tex = texture(8, 4, 28, 4);
+        let base = super::super::draw::tests::title_memory(&[0xffu8; 4096]);
+        // SAFETY: committed title memory of 4096 bytes.
+        let buf = buffer(unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 4096) });
+        let slot = Box::leak(Box::new([0u8; 64])).as_mut_ptr() as u64;
+        // A raw view of dwords 4..12 (first element 4, 8 elements, raw flag).
+        let desc = [1u32, 1, 4, 0, 8, 0, 0, 0, 1, 0];
+        // SAFETY: a live resource, a valid description, a 64-byte slot.
+        unsafe {
+            crate::d3d12::descriptor::create_unordered_access_view(
+                std::ptr::null_mut(),
+                buf as *mut _,
+                std::ptr::null_mut(),
+                desc.as_ptr().cast(),
+                slot,
+            )
+        };
+        let f = |x: f32| x.to_bits();
+        b.execute(&[vec![
+            Command::ClearUav {
+                float: true,
+                gpu_handle: 0,
+                cpu_handle: 0,
+                resource: tex,
+                values: [f(1.0), f(0.0), f(0.2), f(1.0)],
+                rects: vec![],
+            },
+            Command::ClearUav {
+                float: false,
+                gpu_handle: slot,
+                cpu_handle: slot,
+                resource: buf,
+                values: [0x1234_5678; 4],
+                rects: vec![],
+            },
+            Command::Barriers(vec![]),
+        ]]);
+        assert_eq!(b.stats.clears, 2);
+        let r = b.read_back(tex).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == [255, 0, 51, 255]));
+        // SAFETY: the title memory made above.
+        let words = unsafe { std::slice::from_raw_parts(base as *const u32, 16) };
+        assert!(words[..4]
+            .iter()
+            .chain(&words[12..])
+            .all(|&w| w == u32::MAX));
+        assert!(words[4..12].iter().all(|&w| w == 0x1234_5678), "{words:x?}");
+        // A partial clear of a texture is skipped.
+        b.execute(&[vec![Command::ClearUav {
+            float: false,
+            gpu_handle: 0,
+            cpu_handle: 0,
+            resource: tex,
+            values: [0; 4],
+            rects: vec![[0, 0, 2, 2]],
+        }]]);
+        assert_eq!(b.stats.clears, 2);
     }
 
     #[test]

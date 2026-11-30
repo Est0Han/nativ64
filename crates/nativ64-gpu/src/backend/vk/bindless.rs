@@ -574,7 +574,7 @@ fn element(format: u32, stride: u32, raw: bool) -> (u64, u32) {
 }
 
 /// `(dxgi format, title address, size in bytes, stride)` of a view of a buffer.
-fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
+pub(super) fn buffer_view(view: &View) -> Option<(u32, u64, u64, u32)> {
     Some(match view {
         // a constant buffer is read by vec4 index (`idxen`): the console runtime gives its V# a
         // stride of 16
