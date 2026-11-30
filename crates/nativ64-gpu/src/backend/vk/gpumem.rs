@@ -139,7 +139,10 @@ const IDLE_SUBMISSIONS: u64 = 300;
 /// An import used in the submission that just finished or the one before it is never dropped
 /// for the cap, and does not count toward it: the next submission translates it again, and
 /// dropping it made every frame import (and rewrite the view records of) what the last one
-/// had imported.
+/// had imported. Nor is one used since the previous frame began (`end_frame`): a frame of
+/// dozens of submissions has a working set above the cap in heavy scenes, and dropping the
+/// part its first submissions used made each frame import thousands of windows again
+/// (seconds per frame).
 const PROTECTED_SUBMISSIONS: u64 = 1;
 /// Most bytes kept imported across submissions beyond the protected imports (see
 /// `PROTECTED_SUBMISSIONS`): past it, the least recently used of the others go.
@@ -170,6 +173,11 @@ pub struct GpuMemory<'g> {
     changed: Vec<(usize, usize)>,
     /// The `(start, end)` title ranges of the imports the last `sync` dropped.
     dropped: Vec<(usize, usize)>,
+    /// The `epoch` the frame in progress began at (`end_frame`).
+    frame_start: u64,
+    /// The `epoch` the previous frame began at: imports used since are protected from the cap
+    /// (None before two frames ended).
+    last_frame_start: Option<u64>,
 }
 
 impl<'g> GpuMemory<'g> {
@@ -183,7 +191,15 @@ impl<'g> GpuMemory<'g> {
             epoch: 0,
             changed: Vec::new(),
             dropped: Vec::new(),
+            frame_start: 0,
+            last_frame_start: None,
         }
+    }
+
+    /// A frame was presented: the imports it and the next one use are kept over the cap.
+    pub fn end_frame(&mut self) {
+        self.last_frame_start = Some(self.frame_start);
+        self.frame_start = self.epoch;
     }
 
     /// The title ranges `(start, end)` of the imports the last `sync` dropped: what was
@@ -204,7 +220,8 @@ impl<'g> GpuMemory<'g> {
 
     /// Drops the imports not used for `idle` submissions, then the least recently used while
     /// more than `cap` bytes are imported, not counting (and never dropping) the imports used in
-    /// the last `PROTECTED_SUBMISSIONS + 1` submissions. True when any went.
+    /// the last `PROTECTED_SUBMISSIONS + 1` submissions or since the previous frame began.
+    /// True when any went.
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
         let before = self.imports.len();
@@ -216,7 +233,8 @@ impl<'g> GpuMemory<'g> {
             }
             keep
         });
-        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS;
+        let since = self.last_frame_start.unwrap_or(u64::MAX);
+        let protected = |i: &Import<'_>| epoch - i.used <= PROTECTED_SUBMISSIONS || i.used >= since;
         let mut bytes: usize = self
             .imports
             .values()
@@ -601,6 +619,73 @@ mod tests {
         // an access across a window's end gets an import covering it
         let across = m.translate((a + WINDOW - 8) as u64, 16).unwrap();
         assert_eq!(across.offset, WINDOW as u64 - 8);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn accesses_across_a_window_end_settle_on_one_import() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let run = 2 * WINDOW;
+        let a = table::alloc(0, run, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, run);
+        // a frame's accesses: across the first window's end, in the second window, in the first
+        let frame = |m: &mut GpuMemory| {
+            m.translate((a + WINDOW - 8) as u64, 16).unwrap();
+            m.translate((a + WINDOW + 0x2000) as u64, 4).unwrap();
+            m.translate(a as u64 + 0x100, 16).unwrap();
+        };
+        frame(&mut m);
+        m.sync();
+        let imports = m.imports();
+        // the next frames translate the same addresses: no import replaces another
+        for _ in 0..3 {
+            frame(&mut m);
+            assert_eq!(m.retired(), 0, "an import was replaced again");
+            assert_eq!(m.imports(), imports);
+            assert!(!m.sync(), "the imports changed");
+        }
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_frame_of_many_submissions_keeps_its_imports_over_the_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        // each frame: four submissions, one window each; a cap of one window
+        let frame = |m: &mut GpuMemory| {
+            for w in 0..4 {
+                m.translate(at(w), 4).unwrap();
+                m.sync_keeping(|_| Vec::new());
+                m.retire(IDLE_SUBMISSIONS, WINDOW);
+            }
+            m.end_frame();
+        };
+        frame(&mut m);
+        frame(&mut m);
+        let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
+        for _ in 0..3 {
+            frame(&mut m);
+            assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
+            for (w, f) in first.iter().enumerate() {
+                assert_eq!(m.translate(at(w), 4).unwrap(), *f);
+            }
+        }
+        // frames that only use the first window: the others go once two frames passed
+        for _ in 0..3 {
+            m.translate(at(0), 4).unwrap();
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, 0);
+            m.end_frame();
+        }
+        assert_eq!(m.imports(), 1);
         table::release(a).unwrap();
         m.sync();
     }

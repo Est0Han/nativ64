@@ -89,6 +89,7 @@ impl<'g> VkBackend<'g> {
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
+        self.draw.mem.end_frame();
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
