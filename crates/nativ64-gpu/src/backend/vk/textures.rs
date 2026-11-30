@@ -1783,13 +1783,14 @@ mod tests {
             ),
             (28, 29, DEFAULT_MAPPING, &base, [255, 0, 55, 0]),
             (29, 28, DEFAULT_MAPPING, &base, [255, 0, 128, 0]),
-            // 0x40 is positive in SNORM (64/127, about 0.5): a real value, not a hole
+            // 0x20 is positive in SNORM (32/127, 64.25 in UNORM8): a real value, not a hole.
+            // Not 0x40: 128.504 sits on a rounding boundary, where drivers disagree.
             (
                 28,
                 31,
                 DEFAULT_MAPPING,
-                &vec![0x40, 0, 0x40, 0],
-                [128, 0, 128, 0],
+                &vec![0x20, 0, 0x20, 0],
+                [64, 0, 64, 0],
             ),
             // an unsupported integer view of the same texel size reads the resource's format
             (28, 30, DEFAULT_MAPPING, &base, [255, 0, 128, 0]),
