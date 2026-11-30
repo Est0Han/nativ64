@@ -45,6 +45,11 @@ nativ64::win32! {
         unsafe { crate::d3d12::rootsig::serialize_versioned(desc, blob, error) }
     }
 
+    Native fn D3D12CreateRootSignatureDeserializer(blob: *const u8, size: usize, iid: *const nativ64::com::Guid, out: *mut *mut c_void) -> i32 {
+        // SAFETY: the title passes a blob and output pointers; each is checked inside.
+        unsafe { crate::d3d12::deserializer::create_deserializer(blob, size, iid, out) }
+    }
+
     Native fn D3D12SerializeRootSignature(desc: *const c_void, version: u32, blob: *mut *mut c_void, error: *mut *mut c_void) -> i32 {
         // SAFETY: as above.
         unsafe { crate::d3d12::rootsig::serialize(desc, version, blob, error) }

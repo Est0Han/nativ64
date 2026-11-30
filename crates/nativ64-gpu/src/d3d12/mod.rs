@@ -18,6 +18,7 @@ pub mod allocator;
 pub mod blob;
 pub mod command;
 pub mod descriptor;
+pub mod deserializer;
 pub mod device;
 pub mod display;
 pub mod fence;
