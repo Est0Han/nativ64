@@ -4,14 +4,21 @@
 //! any call (a submit, a present) returns `VK_ERROR_DEVICE_LOST`,
 //! `report` prints the markers the queue reached and, with `VK_EXT_device_fault`, the faulting
 //! addresses. Off (and free) without the variable or the extensions.
+//!
+//! An MMU fault (Xid 13) does not always lose the device: the faulting warps die and the queue
+//! goes on. `SIGUSR2` (sent by whoever watches the kernel log) asks for the report then; it
+//! adds the pipelines of the last `RECENT` markers, since the faulting one is already behind
+//! the queue's position by the time the signal arrives.
 
 use ash::vk;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Notes kept, by marker modulo this.
 const RING: usize = 1 << 16;
+/// Markers before the last reached one whose pipelines a report sums up.
+const RECENT: u64 = 8192;
 
 pub(super) struct Fault {
     checkpoints: ash::nv::device_diagnostic_checkpoints::Device,
@@ -60,6 +67,34 @@ pub(super) fn install(instance: &ash::Instance, device: &ash::Device, family: u3
         device: device.handle(),
     });
     eprintln!("nativ64-gpu: NATIV64_VK_FAULT: checkpoints on (device fault info: {fault})");
+    watch_signal();
+}
+
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: i32) {
+    SIGNALLED.store(true, Ordering::Relaxed);
+}
+
+/// `SIGUSR2` reports (see the module comment): the handler only sets a flag, a thread polls it.
+fn watch_signal() {
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as extern "C" fn(i32) as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
+    }
+    let _ = std::thread::Builder::new()
+        .name("nativ64-fault".into())
+        .spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            if SIGNALLED.swap(false, Ordering::Relaxed) {
+                eprintln!("nativ64-gpu: fault report asked by SIGUSR2");
+                report(vk::Result::ERROR_DEVICE_LOST);
+                return;
+            }
+        });
 }
 
 /// Sets a checkpoint before the next command of `cb`, noted `note()`.
@@ -122,10 +157,20 @@ pub(super) fn report(err: vk::Result) {
             note_of(m)
         );
     }
-    let lo = marks.iter().map(|m| m.1).min().unwrap_or(0);
-    let hi = marks.iter().map(|m| m.1).max().unwrap_or(0);
+    // Without checkpoint data (the device is not lost), the last marker set stands in.
+    let last = NEXT.load(Ordering::Relaxed).saturating_sub(1);
+    let lo = marks.iter().map(|m| m.1).min().unwrap_or(last);
+    let hi = marks.iter().map(|m| m.1).max().unwrap_or(last);
     for m in lo.max(hi.saturating_sub(24))..=hi {
         eprintln!("nativ64-gpu: fault in flight: marker {m}: {}", note_of(m));
+    }
+    let recent: Vec<(u64, String)> = (hi.saturating_sub(RECENT)..=hi)
+        .map(|m| (m, note_of(m)))
+        .collect();
+    for (pipeline, count, first, last) in pipelines_of(&recent) {
+        eprintln!(
+            "nativ64-gpu: fault recent pipeline {pipeline}: {count} markers, {first}..={last}"
+        );
     }
     let Some(df) = &f.fault else { return };
     // SAFETY: the extension is enabled; the arrays are sized by the first call.
@@ -172,6 +217,31 @@ pub(super) fn report(err: vk::Result) {
     }
 }
 
+/// The `pipeline` field of each note (`... pipeline <p> root ...`), with how many of `notes`
+/// name it and the first and last of their markers, the latest first.
+fn pipelines_of(notes: &[(u64, String)]) -> Vec<(String, usize, u64, u64)> {
+    let mut by: std::collections::HashMap<&str, (usize, u64, u64)> = Default::default();
+    for (m, n) in notes {
+        let Some(p) = n
+            .split_once(" pipeline ")
+            .and_then(|(_, r)| r.split_once(" root "))
+            .map(|(p, _)| p)
+        else {
+            continue;
+        };
+        let e = by.entry(p).or_insert((0, *m, *m));
+        e.0 += 1;
+        e.1 = e.1.min(*m);
+        e.2 = e.2.max(*m);
+    }
+    let mut out: Vec<(String, usize, u64, u64)> = by
+        .into_iter()
+        .map(|(p, (c, a, b))| (p.to_string(), c, a, b))
+        .collect();
+    out.sort_by_key(|e| std::cmp::Reverse(e.3));
+    out
+}
+
 /// The non-zero words of a root block: `u[n]=` user dwords, `t[n]=` table bases, `v=` view table.
 pub(super) fn block_note(b: &[u8]) -> String {
     use super::rootblock::USER_DWORDS;
@@ -208,6 +278,29 @@ mod tests {
         ] {
             assert!(!super::is_lost(e));
         }
+    }
+
+    #[test]
+    fn recent_notes_sum_up_by_pipeline_latest_first() {
+        let notes: Vec<(u64, String)> = [
+            (1, "frame 3 draw D pipeline #7 [vs=1 ps=2] root 0 block v=0"),
+            (
+                2,
+                "frame 3 dispatch [1, 1] pipeline #9 [cs=3] root 0 block v=0",
+            ),
+            (3, "(note gone)"),
+            (4, "frame 3 draw D pipeline #7 [vs=1 ps=2] root 0 block v=0"),
+        ]
+        .into_iter()
+        .map(|(m, n)| (m, n.to_string()))
+        .collect();
+        assert_eq!(
+            super::pipelines_of(&notes),
+            vec![
+                ("#7 [vs=1 ps=2]".to_string(), 2, 1, 4),
+                ("#9 [cs=3]".to_string(), 1, 2, 2),
+            ]
+        );
     }
 
     #[test]
