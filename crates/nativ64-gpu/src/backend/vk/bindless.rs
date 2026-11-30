@@ -211,6 +211,9 @@ impl<'g> Bindless<'g> {
             let n = [
                 p12.max_per_stage_descriptor_update_after_bind_sampled_images,
                 p12.max_descriptor_set_update_after_bind_sampled_images,
+                // the three image bindings (1, 3 and the sampled ones) all count against the
+                // per-stage resources
+                p12.max_per_stage_update_after_bind_resources / 3,
                 shared,
             ]
             .into_iter()
