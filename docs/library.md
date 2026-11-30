@@ -109,7 +109,15 @@ connected; device callbacks enumerate it, readings answer `GetGamepadState`). Bu
 `NATIV64_INPUT_SCRIPT` (`<mask hex>@<seconds>[+<duration>]`, comma separated, seconds from the
 first reading query, default hold 0.3 s: `4@25,4@35` presses A twice) and from
 `gameinput::set_keyboard_buttons`, which the Wayland window backend calls from its keyboard
-events (OR-ed with the script and physical gamepad). Keys are raw evdev codes, i.e. physical
+events (OR-ed with the script and physical gamepad).
+`NATIV64_INPUT_FIFO=<path>` injects presses live for unattended runs: the named pipe is created at
+startup if missing and read by a background thread. Each line is `<mask hex>[+<seconds>]` (the
+script syntax without `@time`, default hold 0.3 s); several events per line, space or comma
+separated, are pressed in sequence with 0.3 s gaps, after any press still queued. Bad lines are
+logged once and ignored. Presses are OR-ed like the others and logged with a `(fifo)` suffix.
+Usage: `echo 8 > $NATIV64_INPUT_FIFO` (B), `echo "4 4" > $FIFO`, `echo 20+1 > $FIFO`.
+Masks: Menu 0x1, View 0x2, A 0x4, B 0x8, X 0x10, Y 0x20, dpad up 0x40 / down 0x80 / left 0x100 /
+right 0x200, left / right shoulder 0x400 / 0x800. Keys are raw evdev codes, i.e. physical
 positions of a QWERTY layout (the keymap is ignored); key repeat is ignored and focus loss
 releases keyboard buttons.
 Enter / Space = A; Escape / Backspace = B; X = X; Y = Y; arrows = dpad; Tab = View; M = Menu;

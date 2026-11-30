@@ -13,13 +13,16 @@
 //! The one device is a gamepad, always connected (status `0x3`: connected, input enabled), so a
 //! title that registers a device callback with an enumeration is told about it once: inline for a
 //! blocking enumeration, on a thread of ours for an asynchronous one. Its readings (an
-//! `IGameInputReading` of kind gamepad, with `GetGamepadState`) combine buttons from three
-//! sources, OR-ed:
+//! `IGameInputReading` of kind gamepad, with `GetGamepadState`) combine buttons from several
+//! sources (four with the FIFO), OR-ed:
 //! - `NATIV64_INPUT_SCRIPT`, comma-separated `<mask hex>@<seconds>[+<duration>]` presses, the
 //!   seconds counted from the first reading query, the duration 0.3 s by default
 //!   (`4@25,20@30+1`: A at 25 s for 0.3 s, X at 30 s for one second). Bits: Menu 0x1, View 0x2,
 //!   A 0x4, B 0x8, X 0x10, Y 0x20, dpad up/down/left/right 0x40/0x80/0x100/0x200. Bad entries are
 //!   logged and skipped.
+//! - `NATIV64_INPUT_FIFO=<path>`, a named pipe (created if missing) whose lines
+//!   `<mask hex>[+<seconds>]` (several per line, space or comma separated) are pressed live; see
+//!   the `fifo` module.
 //! - [`set_keyboard_buttons`], for a window backend that turns key events into buttons (the
 //!   Wayland one does; its key map is in `docs/library.md`). Shoulders are 0x400 / 0x800.
 //! - A physical Linux evdev gamepad, including sticks and triggers (unless `NATIV64_GAMEPAD=0`).
@@ -31,6 +34,8 @@
 //! microseconds on `CLOCK_MONOTONIC`.
 
 mod evdev;
+#[path = "gameinput_fifo.rs"]
+mod fifo;
 
 use crate::com::{add_ref, ComObject, Guid, IUnknownVtbl, E_INVALIDARG, E_NOTIMPL, HRESULT, S_OK};
 use crate::xgameruntime::{table, Table};
@@ -207,6 +212,7 @@ impl Default for State {
 impl State {
     pub fn new(script: Script) -> State {
         evdev::start();
+        fifo::start();
         State {
             next_token: AtomicU64::new(0),
             regs: Arc::default(),
@@ -254,6 +260,8 @@ impl State {
         mut pad: PadState,
     ) -> Entry {
         pad.buttons |= self.buttons_at(elapsed.as_secs_f64());
+        let (live, was_live) = fifo::sample();
+        pad.buttons |= live;
         let buttons = pad.buttons;
         match history.last() {
             Some(last) if last.pad == pad => *last,
@@ -266,8 +274,13 @@ impl State {
                 };
                 let before = history.last().map_or(0, |last| last.buttons);
                 if history.is_empty() || before != buttons {
+                    let tag = if live != 0 || was_live != 0 {
+                        " (fifo)"
+                    } else {
+                        ""
+                    };
                     eprintln!(
-                        "{}",
+                        "{}{tag}",
                         change_line(before, buttons, elapsed.as_secs_f64(), presented_frame())
                     );
                 }
