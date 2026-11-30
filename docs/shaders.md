@@ -135,6 +135,35 @@ two (bad operands for `v_nop`) **[seen, llvm]**. The program ends at `s_endpgm`,
 found by following control flow from offset 0, never by a linear sweep, and `v_nop` decodes
 whatever its operand bits say.
 
+**`ACCC` instead of `DXIL`** **[VIctory, seen]**. The compute programs of a vendor upscaler
+library (29 in its DLL; the title creates them in the Series S mode only) are containers
+`SFI0 ISG1 OSG1 PSV0 RTS0 HASH ACCC` with no `DXIL` part: the `ACCC` data is an `FSPX`
+program another compiler made, always compute.
+
+```
++0x00 "FSPX", u32 version (1), u32 entry count (4), u32 size
++0x10 entries of 16 bytes: u32 kind, u32 offset, u32 size, u32 0 (offsets from "FSPX")
+kind 0  register packet (0x1c bytes): +0x0c u16 x3 group size, +0x12 u16 flags (bit 4
+        wave32), +0x14 COMPUTE_PGM_RSRC1, +0x18 COMPUTE_PGM_RSRC2 (LDS size in bits 15-23,
+        512-byte granules)
+kind 1  a hash (0x14 bytes); kind 6 the GFX10 code
+kind 7  metadata: u32 0x403, u32 size - 0x14, u32 code dwords, u64 0, u8 0x40, u8 first
+        user dword, u8 resource records, u8 0; then 32-byte records from +0x18:
+  0x41  a resource the code reads: u8 kind (as the used-resource table), u8 root type,
+        u16 0, u32 table dword, u32 register, u32 view dimension, u8 descriptor dwords,
+        u8 user dword, u8 root slot, u8 0, u32 -1, u32 0
+  0x42  a view declaration (class, kind, register): skipped
+  0x43  the shader hash: the last record
+```
+
+Root types seen: 3 (table, one user SGPR), 1 (root descriptor, two), 4 (static sampler, its
+words in the code). `NativeProgram::from_fspx` builds the compute record from it: one layout
+row per root slot, the used rows as they are, VGPRs from RSRC1 (granules of 8 in wave32, 4 in
+wave64); root constants or an unknown record are refused (no count is given). The code
+starts with three 12-byte VOP3 `v_nop` marker words (all 29 programs), one more than the
+console compiler's: the record's code range starts after the first, so the instructions sit at
+the usual entry (+24, `s_inst_prefetch 3`).
+
 **Decisions.** One `Container` parser (DXBC) and one `NativeProgram` reader (XDAT → XBCH →
 `miniz_oxide` inflate → FSSM → records), refusing any unknown version or an unpacked size over 16 MiB. A VS may carry two kind-0x0d
 programs, compiled with and without a geometry stage **[VIctory]**: take the one with a VS
