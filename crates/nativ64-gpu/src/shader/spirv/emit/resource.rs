@@ -20,7 +20,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
-use crate::shader::structure::LaneUse;
+use crate::shader::structure::{Guard, LaneUse};
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -1542,7 +1542,7 @@ impl<'a> Tr<'a> {
             // depth compare at level 0
             "image_sample_c_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
-            "image_gather4_lz" => (true, true),
+            "image_gather4_lz" | "image_gather4_lz_o" => (true, true),
             // explicit gradients, no level
             "image_sample_d" => (true, false),
             // the level an implicit sample would take
@@ -1550,7 +1550,8 @@ impl<'a> Tr<'a> {
             _ => return Ok(None),
         };
         let grad = name == "image_sample_d";
-        let gather = name == "image_gather4_lz";
+        let gather = matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
+        let offset = name == "image_gather4_lz_o";
         let cmp = name == "image_sample_c_lz";
         let query = name == "image_get_lod";
         let m = i.img;
@@ -1564,6 +1565,9 @@ impl<'a> Tr<'a> {
         // a gather reads the four texels of a 2D footprint: not on a 1D or 3D image; SPIR-V has
         // no depth compare on a 3D image
         if (gather && !matches!(m.dim, 1 | 3 | 5)) || (cmp && m.dim == 2) {
+            return refuse(&format!("{name} on dimension {}", m.dim));
+        }
+        if offset && m.dim == 3 {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
         let ns = c.srcs.len();
@@ -1585,12 +1589,29 @@ impl<'a> Tr<'a> {
         // compare value and the gradients keep their dwords (16-bit gradients are the `_g16`
         // opcodes; llvm-mc takes 5 dwords for a 2D `image_sample_d ... a16`)
         let extra = usize::from(cmp);
-        let at_coord = extra + 2 * ngrad;
+        let at_coord = usize::from(offset) + extra + 2 * ngrad;
         let ncl = ncoord + nlod;
         let addr = &c.srcs[ns - 3];
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
+        let texel_offset = if offset {
+            let Some(word) = self.image_constant(c.inst.srcs[ns - 3][0], c.inst, 0) else {
+                return refuse(&format!("{name} with a nonconstant texel offset"));
+            };
+            // RDNA packs signed six-bit offsets in successive bytes. ConstOffset needs
+            // no optional gather feature; keep to Vulkan's portable [-8, 7] range.
+            let xy = [0, 8].map(|shift| ((word << (26 - shift)) as i32) >> 26);
+            if xy.iter().any(|&x| !(-8..=7).contains(&x)) {
+                return refuse(&format!("{name} with a texel offset outside -8..7"));
+            }
+            let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+            let v2 = self.g.m.global(Op::TypeVector, None, &[ti, 2]);
+            let ks = xy.map(|x| self.g.m.global(Op::Constant, Some(ti), &[x as u32]));
+            Some(self.g.m.global(Op::ConstantComposite, Some(v2), &ks))
+        } else {
+            None
+        };
         let is_vertex = matches!(self.io(), StageIo::Vertex(_));
         if is_vertex && !explicit {
             return refuse("image_sample in a vertex stage");
@@ -1673,7 +1694,10 @@ impl<'a> Tr<'a> {
             self.g.op(Op::CompositeConstruct, v4, &[x, y, zero, zero])
         } else if gather {
             let comp = self.g.k(chans[0]);
-            self.g.op(Op::ImageGather, v4, &[si, coord, comp])
+            match texel_offset {
+                Some(off) => self.g.op(Op::ImageGather, v4, &[si, coord, comp, 8, off]),
+                None => self.g.op(Op::ImageGather, v4, &[si, coord, comp]),
+            }
         } else if cmp {
             let bits = self.bits_of(addr[0]);
             let dref = self.g.as_f32(bits);
@@ -1729,6 +1753,37 @@ impl<'a> Tr<'a> {
             "an image sample"
         };
         Ok(Some(self.image_results(c, vals, m.d16, what)?))
+    }
+
+    /// A constant address word, including a VGPR copy that the sampling lanes all wrote.
+    /// A predicated move can keep an old value: only use it when its EXEC is the sample's,
+    /// or the structurer proved its write active on every path through the definition.
+    fn image_constant(&self, s: Src, sample: &Inst, depth: u32) -> Option<u32> {
+        if let Src::Const(k) = s {
+            return Some(k);
+        }
+        let Src::Val(v) = s else { return None };
+        if depth >= 24 {
+            return None;
+        }
+        let ValDef::Inst { block, index } = self.f.vals[v.0 as usize].def else {
+            return None;
+        };
+        let i = &self.f.blocks[block].insts[index];
+        if i.instr.name() != "v_mov_b32" || i.instr.dpp.is_some() || i.instr.sdwa.is_some() {
+            return None;
+        }
+        let exec = |i: &Inst| {
+            i.imps
+                .iter()
+                .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if self.s.guards[block][index] != Guard::Proved && exec(i) != exec(sample) {
+            return None;
+        }
+        self.image_constant(*i.srcs.first()?.first()?, sample, depth + 1)
     }
 
     // -----------------------------------------------------------------------------------

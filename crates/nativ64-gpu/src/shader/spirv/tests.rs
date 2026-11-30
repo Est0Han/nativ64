@@ -4087,6 +4087,62 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_gather4_lz_o_keeps_signed_offsets_separate_from_coordinates() {
+        for gather in [
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+            "image_gather4_lz_o v[4:7], [v1, v2, v3], s[0:7], s[12:15] dmask:0x4 dim:SQ_RSRC_IMG_2D",
+            "image_gather4_lz_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_gather4_lz_o v[4:5], v[1:2], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_2D a16 d16",
+        ] {
+            for (mov, xy) in [
+                ("v_mov_b32 v1, 0x3e01", [1, -2]),
+                ("v_mov_b32 v1, 0x738", [-8, 7]),
+            ] {
+                let words = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[mov, gather])), None);
+                let insts = insts(&words);
+                let g = &insts.iter().find(|(op, _)| *op == OP_IMAGE_GATHER).unwrap().1;
+                assert_eq!(g[5], 8); // ConstOffset
+                let off = &insts.iter().find(|(op, o)| *op == 44 && o[1] == g[6]).unwrap().1;
+                for (id, expected) in off[2..].iter().zip(xy) {
+                    let k = &insts.iter().find(|(op, o)| *op == 43 && o[1] == *id).unwrap().1;
+                    assert_eq!(k[2], expected as u32);
+                    assert!(insts.iter().any(|(op, o)| *op == 21 && *o == [k[0], 32, 1]));
+                }
+                assert!(!insts.iter().any(|(op, o)| *op == 17 && o[0] == 25));
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_constant_gather_offset_is_followed() {
+        let gather =
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D";
+        let words = translate(
+            &ps_tables(&ps_after(
+                &TEX_CONST_SAMPLER,
+                &["v_mov_b32 v2, 0x3e01", "v_mov_b32 v1, v2", gather],
+            )),
+            None,
+        );
+        assert_eq!(count_op(&words, OP_IMAGE_GATHER), 1);
+    }
+
+    #[test]
+    fn gather_offsets_that_need_more_support_stay_refused_by_name() {
+        let gather =
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D";
+        for (body, reason) in [
+            (vec!["v_mov_b32 v1, 8", gather], "outside -8..7"),
+            (vec!["v_mov_b32 v1, s8", gather], "nonconstant texel offset"),
+            (vec!["s_mov_b32 exec_lo, 0", "v_mov_b32 v1, 0x3e01", "s_mov_b32 exec_lo, -1", gather], "nonconstant texel offset"),
+            (vec!["v_mov_b32 v1, 0x3e01", "image_gather4_lz_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE"], "on dimension 3"),
+        ] {
+            let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &body)));
+            assert!(op.contains("image_gather4_lz_o") && op.contains(reason), "{op}");
+        }
+    }
+
+    #[test]
     fn image_sample_d_samples_with_explicit_gradients() {
         for sample in [
             "image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",

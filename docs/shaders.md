@@ -1800,7 +1800,12 @@ it says otherwise.
      SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
      (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
      `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
-     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_get_lod`
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component).
+     `image_gather4_lz_o`: 2D and 2D array, a signed six-bit offset per byte of the
+     first address dword, then coordinates (`a16`/`d16` supported). Constant VGPR copies
+     proven written for the sampling lanes become `ConstOffset`, restricted to Vulkan's
+     portable [-8, 7] range. Dynamic offsets, larger offsets and cubes remain refused.
+     `image_get_lod`
      (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
      {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and
      `...Unclamped`; an array's layer and the cube face are not part of the coordinate (a cube
