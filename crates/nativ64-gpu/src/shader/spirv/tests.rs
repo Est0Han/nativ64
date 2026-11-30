@@ -5846,6 +5846,358 @@ pub(crate) mod stage {
         }
     }
 
+    /// Replace a fixture's literal without introducing runtime assembly into the tests.
+    fn fixture_literal(code: &mut [u8], instruction: &str, value: u32) {
+        let bytes = encoding(instruction);
+        let at = code.windows(bytes.len()).position(|w| w == bytes).unwrap();
+        put32(code, at + bytes.len() - 4, value);
+    }
+
+    /// A single-thread format access to byte 256, with four source values and a run-time V#.
+    fn cs_format_access(word3: u32, data: [u32; 4], access: &[&str]) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_mov_b32 v4, 0x12345678",
+            "v_mov_b32 v5, 0x12345679",
+            "v_mov_b32 v6, 0x1234567a",
+            "v_mov_b32 v7, 0x1234567b",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:256",
+            "s_mov_b32 s15, 0x1038fac",
+        ]);
+        lines.extend_from_slice(access);
+        let mut code = prog(&lines);
+        fixture_literal(&mut code, "s_mov_b32 s15, 0x1038fac", word3);
+        for (instruction, value) in [
+            "v_mov_b32 v4, 0x12345678",
+            "v_mov_b32 v5, 0x12345679",
+            "v_mov_b32 v6, 0x1234567a",
+            "v_mov_b32 v7, 0x1234567b",
+        ]
+        .into_iter()
+        .zip(data)
+        {
+            fixture_literal(&mut code, instruction, value);
+        }
+        cs_program(&code, &CsSpec::new(4 << 1, [1, 1, 1]))
+    }
+
+    const FORMAT_STORE: [&str; 4] = [
+        "buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256",
+        "s_mov_b32 s15, 0x11014fac",
+        "buffer_load_dwordx4 v[8:11], off, s[12:15], 0 offset:256",
+        "buffer_store_dwordx4 v[8:11], off, s[12:15], 0",
+    ];
+
+    #[test]
+    fn format_stores_encode_descriptor_formats_and_channel_selection() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // UNORM, SNORM, UINT, SINT, f16, f32 and packed 10:10:10:2. Both resource levels.
+        for (format, legacy, data, expected) in [
+            (
+                56,
+                10 << 3,
+                [
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                    0.5f32.to_bits(),
+                    2.0f32.to_bits(),
+                ],
+                vec![0xff80ff00],
+            ),
+            (
+                57,
+                10 << 3 | 1,
+                [
+                    (-2.0f32).to_bits(),
+                    (-1.0f32).to_bits(),
+                    0.0f32.to_bits(),
+                    1.0f32.to_bits(),
+                ],
+                vec![0x7f008181],
+            ),
+            (60, 10 << 3 | 4, [17, 34, 256, u32::MAX], vec![0xffff2211]),
+            (
+                61,
+                10 << 3 | 5,
+                [(-129i32) as u32, (-1i32) as u32, 127, 128],
+                vec![0x7f7fff80],
+            ),
+            (
+                71,
+                12 << 3 | 7,
+                [1.0f32.to_bits(), (-2.0f32).to_bits(), 0.5f32.to_bits(), 0],
+                vec![0xc0003c00, 0x00003800],
+            ),
+            (
+                77,
+                14 << 3 | 7,
+                [1.0f32.to_bits(), (-2.0f32).to_bits(), 0.5f32.to_bits(), 0],
+                vec![0x3f800000, 0xc0000000, 0x3f000000, 0],
+            ),
+            (
+                50,
+                9 << 3,
+                [0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+                vec![0xc00ffc00],
+            ),
+        ] {
+            for field in [format | 1 << 12, legacy] {
+                let p = cs_format_access(field << 12 | 0xfac, data, &FORMAT_STORE);
+                let t = translate_full(&p, None);
+                // AtomicCompareExchange protects distinct subword writes sharing one word.
+                assert_eq!(count_op(&t.words, 230), 4);
+                if let Some(g) = gpu {
+                    let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                    assert_eq!(
+                        &out[..expected.len()],
+                        &expected,
+                        "format {format}, field {field:#x}"
+                    );
+                }
+            }
+        }
+        // The two-channel store rule selects x,w for identity DST_SEL; X,Y,0,1 selects x,y.
+        for (format, selectors, expected) in [
+            (62, 0xfac, vec![17, 68]),
+            (62, 0x22c, vec![17, 34]),
+            (75, 0x977, vec![68, 51, 34, 17]), // W,Z,Y,X
+            (75, 0x20c, vec![1, 0, 0, 68]),    // X,0,0,1
+            (20, 0xfad, vec![68]),             // a one-channel store whose DST_SEL_X is not X
+        ] {
+            let t = translate_full(
+                &cs_format_access(
+                    1 << 24 | format << 12 | selectors,
+                    [17, 34, 51, 68],
+                    &FORMAT_STORE,
+                ),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(
+                    &out[..expected.len()],
+                    &expected,
+                    "format {format}, selectors {selectors:#x}"
+                );
+            }
+        }
+        // Loaded descriptors use the typed decoding stored in the view record.
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "v_mov_b32 v4, 0",
+            "v_mov_b32 v5, 1.0",
+            "v_mov_b32 v6, 0.5",
+            "v_mov_b32 v7, 0",
+            "buffer_store_format_xyzw v[4:7], v0, s[4:7], 0 idxen",
+        ]);
+        translate_full(&vs_with(&lines, one_table), None);
+    }
+
+    #[test]
+    fn d16_format_loads_pack_numeric_results_and_preserve_odd_high_halves() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let accesses = [
+            "buffer_load_format_d16_xyzw v[8:9], off, s[12:15], 0 offset:256",
+            "buffer_store_dwordx2 v[8:9], off, s[12:15], 0",
+            "v_mov_b32 v8, 0x12345678",
+            "buffer_load_format_d16_x v8, off, s[12:15], 0 offset:256",
+            "buffer_store_dword v8, off, s[12:15], 0 offset:8",
+            "v_mov_b32 v9, 0x12345679",
+            "buffer_load_format_d16_xyz v[8:9], off, s[12:15], 0 offset:256",
+            "buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:12",
+        ];
+        for (format, data, expected) in [
+            (56, [0x8000ff00, 0, 0, 0], [0x3c000000, 0x38040000]),
+            (60, [0x80402010, 0, 0, 0], [0x00200010, 0x00800040]),
+            (61, [0x80402010, 0, 0, 0], [0x00200010, 0xff800040]),
+            (71, [0xc0003c00, 0x00003800, 0, 0], [0xc0003c00, 0x00003800]),
+            (75, [65536, u32::MAX, 17, 65535], [0xffffffff, 0xffff0011]),
+            (
+                76,
+                [32768, (-32769i32) as u32, (-1i32) as u32, 0],
+                [0x80007fff, 0x0000ffff],
+            ),
+            (
+                77,
+                [
+                    1.0f32.to_bits(),
+                    (-2.0f32).to_bits(),
+                    0.5f32.to_bits(),
+                    f32::INFINITY.to_bits(),
+                ],
+                [0xc0003c00, 0x7c003800],
+            ),
+            // Direct RNE from normalized integers: f32 intermediates double-round these.
+            (65, [0xffefffaf, 0x0000ffff, 0, 0], [0x3bff3bfd, 0x00003c00]),
+            (66, [0x80097ff7, 0x00008000, 0, 0], [0xbbff3bff, 0x0000bc00]),
+        ] {
+            let p = cs_format_access(1 << 24 | format << 12 | 0xfac, data, &accesses);
+            let t = translate_full(&p, None);
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(&out[..2], &expected, "format {format}");
+                assert_eq!(
+                    out[2],
+                    0x12340000 | expected[0] & 0xffff,
+                    "d16_x format {format}"
+                );
+                assert_eq!(out[3], expected[0]);
+                assert_eq!(
+                    out[4],
+                    0x12340000 | expected[1] & 0xffff,
+                    "d16_xyz format {format}"
+                );
+            }
+        }
+        // The destination selectors are applied before packing; ONE has the numeric type.
+        for (format, expected) in [(56, 0x3c003804), (60, 0x00010080)] {
+            let access = [
+                "buffer_load_format_d16_xy v8, off, s[12:15], 0 offset:256",
+                "buffer_store_dword v8, off, s[12:15], 0",
+            ];
+            let t = translate_full(
+                &cs_format_access(
+                    1 << 24 | format << 12 | 0x80f,
+                    [0x80402010, 0, 0, 0],
+                    &access,
+                ),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(out[0], expected);
+            }
+        }
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "buffer_load_format_d16_xyzw v[8:9], v0, s[4:7], 0 idxen",
+        ]);
+        translate_full(&vs_with(&lines, one_table), None);
+    }
+
+    #[test]
+    fn format_accesses_keep_bounds_and_exec_guards() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cases: &[(&[&str], u32)] = &[
+            (
+                &[
+                    "s_mov_b32 s14, 0x103", // only three bytes of the formatted element fit
+                    "buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256",
+                    "s_mov_b32 s14, -1",
+                ],
+                0x00332211,
+            ),
+            (
+                &[
+                    "s_mov_b64 exec, 0",
+                    "buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256",
+                    "s_mov_b64 exec, -1",
+                ],
+                17,
+            ),
+        ];
+        for &(access, expected) in cases {
+            let mut lines = access.to_vec();
+            lines.extend([
+                "buffer_load_dwordx4 v[8:11], off, s[12:15], 0 offset:256",
+                "buffer_store_dwordx4 v[8:11], off, s[12:15], 0",
+            ]);
+            let t = translate_full(
+                &cs_format_access(1 << 24 | 60 << 12 | 0xfac, [17, 34, 51, 68], &lines),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(&out[..4], &[expected, 34, 51, 68]);
+            }
+        }
+        for access in [vec!["s_mov_b32 s14, 0x103"], vec!["s_mov_b64 exec, 0"]] {
+            let inactive = access[0].contains("exec");
+            let mut lines = access;
+            lines.extend([
+                "v_mov_b32 v8, 0x12345678",
+                "buffer_load_format_d16_xyzw v[8:9], off, s[12:15], 0 offset:256",
+                "s_mov_b64 exec, -1",
+                "buffer_store_dwordx2 v[8:9], off, s[12:15], 0",
+            ]);
+            // Initialize both destination words before disabling EXEC.
+            if inactive {
+                lines.remove(1);
+                lines.insert(0, "v_mov_b32 v8, 0x12345678");
+                lines.insert(1, "v_mov_b32 v9, 0x12345679");
+            }
+            let t = translate_full(
+                &cs_format_access(1 << 24 | 60 << 12 | 0xfac, [0x44332211, 0, 0, 0], &lines),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(
+                    &out[..2],
+                    if inactive {
+                        &[0x12345678, 0x12345679]
+                    } else {
+                        &[0x00220011, 0x00000033]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mtbuf_format_accesses_override_the_descriptor_format_and_selectors() {
+        let accesses = [
+            "tbuffer_load_format_d16_xyzw v[8:9], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256",
+            "buffer_store_dwordx2 v[8:9], off, s[12:15], 0",
+            "tbuffer_store_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256",
+            "buffer_load_dword v8, off, s[12:15], 0 offset:256",
+            "buffer_store_dword v8, off, s[12:15], 0 offset:8",
+        ];
+        // A FLOAT V# with all selectors ZERO must not affect either MTBUF instruction.
+        let t = translate_full(
+            &cs_format_access(1 << 24 | 77 << 12, [17, 34, 51, 68], &accesses),
+            None,
+        );
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+        assert_eq!(&out[..3], &[0x00000011, 0x00000000, 0x44332211]);
+    }
+
+    #[test]
+    fn typed_subword_stores_from_adjacent_lanes_preserve_the_other_bytes() {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_mov_b32 s15, 0x1038fac",
+            "v_mov_b32 v4, v0",
+            "v_mov_b32 v5, 0",
+            "v_mov_b32 v6, 0",
+            "v_mov_b32 v7, 0",
+            "buffer_store_format_xyzw v[4:7], v0, s[12:15], 0 idxen offset:256",
+        ]);
+        let mut code = prog(&lines);
+        fixture_literal(
+            &mut code,
+            "s_mov_b32 s15, 0x1038fac",
+            1 << 24 | 5 << 12 | 0xfac,
+        );
+        let t = translate_full(&cs_program(&code, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 80).unwrap();
+        for j in 0..16u32 {
+            assert_eq!(
+                out[64 + j as usize],
+                (0x03020100u32).wrapping_add(j * 0x04040404)
+            );
+        }
+    }
+
     // ---- Mesh (chunk 9b): synthetic mesh blobs, never game bytes ----
 
     const MESH_AT: usize = 0x1600;

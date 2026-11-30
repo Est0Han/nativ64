@@ -1400,8 +1400,30 @@ it says otherwise.
    (`R10G10B10A2`, hardware name `2_10_10_10`) is decoded. Not decoded (a built or loaded
    buffer reads 0, an MTBUF is refused): the other packed ones (10_11_11, 11_11_10...),
    scaled and BGRA formats.
-   The `d16` forms and typed stores are still refused. Tests: conversions run on a device
-   (`NATIV64_SPIRV_RUN=1`), translation for loaded buffers, records in the backend.
+   `buffer_store_format_xyzw` and its MTBUF counterpart now encode these same formats,
+   using the descriptor's unified or legacy data/numeric format for MUBUF and the
+   instruction's format for MTBUF. Float, normalized and integer values are converted
+   and saturated to the component width; normalized stores round to nearest even.
+   MUBUF stores apply the component-swap rules measured on desktop RDNA2 (facts only:
+   [AnyPS5, StoreTexel](https://github.com/boykopovar/AnyPS5/blob/c8b83bac8b/docs/dev/debt/shader.md),
+   not measured here on gfx1013). MTBUF accesses use identity selectors. Aligned dword
+   stores use the existing device-address path; subword and 10:10:10:2 writes use a
+   relaxed device-scope compare-exchange loop to preserve neighboring components even
+   when different invocations update the same dword. Bounds and EXEC guard each write.
+   Other format-store widths and d16 stores remain refused.
+
+   `buffer_load_format_d16_x..xyzw` and the MTBUF forms share the existing load conversion
+   and selectors, returning two 16-bit components per VGPR, low half first. UINT/SINT
+   saturate to 16 bits; floats round to half. UNORM/SNORM use an integer quotient and
+   remainder to round directly to half, avoiding an intermediate f32's double rounding.
+   Odd component counts preserve the final VGPR's upper half, and inactive lanes keep
+   their old destination. The buffer/d16 layout is documented in the
+   [RDNA2 ISA, section 8.1.4](https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna2-shader-instruction-set-architecture.pdf).
+   Tests validate synthetic modules with `spirv-val`; optional device tests
+   (`NATIV64_SPIRV_RUN=1`) check raw encoded words, numeric boundaries, selection, bounds,
+   EXEC and neighboring-lane byte writes. Loaded descriptors use the existing view
+   record; no buffer allocation or cache is added. GPU execution and corpus validation
+   remain separate from the local translation tests.
 10. **Vulkan pipelines, draws and dispatches** (`backend/vk/pipeline.rs`): bindless set and view
    table upkeep at submit, root block per draw, graphics (VS+PS) and mesh (MS+PS,
    `VK_EXT_mesh_shader`) pipelines from translated stages + `GraphicsState`, compute pipelines,

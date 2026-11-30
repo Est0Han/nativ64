@@ -786,3 +786,31 @@ f902927df2008404	v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD
 84101034	v_lshlrev_b32 v8, 4, v8
 001078e008040380	buffer_store_dwordx4 v[4:7], v8, s[12:15], 0 offen
 0303febe	s_mov_b32 exec_lo, s3
+ff02087e78563412	v_mov_b32 v4, 0x12345678
+ff020a7e79563412	v_mov_b32 v5, 0x12345679
+ff020c7e7a563412	v_mov_b32 v6, 0x1234567a
+ff020e7e7b563412	v_mov_b32 v7, 0x1234567b
+000178e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:256
+00011ce000040380	buffer_store_format_xyzw v[4:7], off, s[12:15], 0 offset:256
+000138e000080380	buffer_load_dwordx4 v[8:11], off, s[12:15], 0 offset:256
+000078e000080380	buffer_store_dwordx4 v[8:11], off, s[12:15], 0
+f0020c7e	v_mov_b32 v6, 0.5
+00201ce000040180	buffer_store_format_xyzw v[4:7], v0, s[4:7], 0 idxen
+00010ce200080380	buffer_load_format_d16_xyzw v[8:9], off, s[12:15], 0 offset:256
+000074e000080380	buffer_store_dwordx2 v[8:9], off, s[12:15], 0
+ff02107e78563412	v_mov_b32 v8, 0x12345678
+000100e200080380	buffer_load_format_d16_x v8, off, s[12:15], 0 offset:256
+080070e000080380	buffer_store_dword v8, off, s[12:15], 0 offset:8
+ff02127e79563412	v_mov_b32 v9, 0x12345679
+000108e200080380	buffer_load_format_d16_xyz v[8:9], off, s[12:15], 0 offset:256
+0c0074e000080380	buffer_store_dwordx2 v[8:9], off, s[12:15], 0 offset:12
+000104e200080380	buffer_load_format_d16_xy v8, off, s[12:15], 0 offset:256
+000070e000080380	buffer_store_dword v8, off, s[12:15], 0
+00200ce200080180	buffer_load_format_d16_xyzw v[8:9], v0, s[4:7], 0 idxen
+0003087e	v_mov_b32 v4, v0
+00211ce000040380	buffer_store_format_xyzw v[4:7], v0, s[12:15], 0 idxen offset:256
+ff038ebe03010000	s_mov_b32 s14, 0x103
+8004febe	s_mov_b64 exec, 0
+0001e3e900082380	tbuffer_load_format_d16_xyzw v[8:9], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256
+0001e7e900040380	tbuffer_store_format_xyzw v[4:7], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256
+000130e000080380	buffer_load_dword v8, off, s[12:15], 0 offset:256

@@ -962,17 +962,18 @@ impl<'a> Tr<'a> {
     }
 
     /// Component `j` of the element of decoding `format` at byte `off` of `buf` (address
-    /// `at`), as the register's bits: converted from its numeric type; a component the format
+    /// `at`; `address` is `(off, at)`), as the register's bits: converted from its numeric type; a component the format
     /// has not is 0, or 1 for the fourth; one outside the buffer reads as 0 bytes.
     fn typed_load(
         &mut self,
         buf: &Buf,
-        off: u32,
-        at: u32,
+        address: (u32, u32),
         format: u32,
         j: u32,
         active: Option<u32>,
+        d16: bool,
     ) -> R<u32> {
+        let (off, at) = address;
         let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
         let field = |t: &mut Self, shift: u32, mask: u32| {
             let (s, m) = (t.g.k(shift), t.g.k(mask));
@@ -1040,12 +1041,15 @@ impl<'a> Tr<'a> {
             let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
             value = self.g.select(is, v, value);
         }
+        if d16 {
+            value = self.typed_half(raw, bits, numeric, value);
+        }
         // the default of a component the format has not
         let missing = if j == 3 {
             // uint (2) and sint (3) are the numeric types whose half is 1
             let half = self.g.op(Op::ShiftRightLogical, tu, &[numeric, one]);
             let integer = self.g.op(Op::IEqual, tb, &[half, one]);
-            let float_one = self.g.k(1.0f32.to_bits());
+            let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
             let v = self.g.select(integer, one, float_one);
             let any = self.g.op(Op::INotEqual, tb, &[count, zero]);
             self.g.select(any, v, zero)
@@ -1053,6 +1057,262 @@ impl<'a> Tr<'a> {
             zero
         };
         Ok(self.g.select(present, value, missing))
+    }
+
+    /// Convert a decoded channel to the d16 register representation. Normalized integers
+    /// round directly to half: an intermediate f32 can double-round a 16-bit UNORM/SNORM.
+    fn typed_half(&mut self, raw: u32, bits: u32, numeric: u32, value: u32) -> u32 {
+        let (tu, tb, t64) = (self.g.t_u32(), self.g.t_bool(), self.t64());
+        let (zero, one) = (self.g.k(0), self.g.k(1));
+        let signed = self.g.op(Op::BitFieldSExtract, tu, &[raw, zero, bits]);
+        let max_u16 = self.g.k(0xffff);
+        let uint = self.g.ext(tu, GL::UMin, &[value, max_u16]);
+        let (min_i16, max_i16) = (self.g.k((-32768i32) as u32), self.g.k(32767));
+        let sint = self.g.ext(tu, GL::SClamp, &[value, min_i16, max_i16]);
+        let sint = self.g.op(Op::BitwiseAnd, tu, &[sint, max_u16]);
+        let float = self.g.pack_half(value);
+        let is_signed = self.g.op(Op::IEqual, tb, &[numeric, one]);
+        let negative = self.g.op(Op::SLessThan, tb, &[signed, zero]);
+        let abs = self.g.ext(tu, GL::SAbs, &[signed]);
+        let magnitude = self.g.select(is_signed, abs, raw);
+        let signed_bits = self.g.op(Op::ISub, tu, &[bits, one]);
+        let width = self.g.select(is_signed, signed_bits, bits);
+        let sixteen = self.g.k(16);
+        let width = self.g.ext(tu, GL::UMin, &[width, sixteen]);
+        let max = self.g.op(Op::ShiftLeftLogical, tu, &[one, width]);
+        let max = self.g.op(Op::ISub, tu, &[max, one]);
+        let magnitude = self.g.ext(tu, GL::UMin, &[magnitude, max]);
+        let msb = self.g.ext(tu, GL::FindUMsb, &[magnitude]);
+        let shift = self.g.op(Op::ISub, tu, &[width, msb]);
+        let ten = self.g.k(10);
+        let shift = self.g.op(Op::IAdd, tu, &[shift, ten]);
+        let twenty_four = self.g.k(24);
+        let shift = self.g.ext(tu, GL::UMin, &[shift, twenty_four]);
+        let mag64 = self.zext(magnitude);
+        let scaled = self.g.op(Op::ShiftLeftLogical, t64, &[mag64, shift]);
+        let max64 = self.zext(max);
+        let q = self.g.op(Op::UDiv, t64, &[scaled, max64]);
+        let rem = self.g.op(Op::UMod, t64, &[scaled, max64]);
+        let twice = self.g.op(Op::ShiftLeftLogical, t64, &[rem, one]);
+        let above = self.g.op(Op::UGreaterThan, tb, &[twice, max64]);
+        let tie = self.g.op(Op::IEqual, tb, &[twice, max64]);
+        let q = self.g.op(Op::UConvert, tu, &[q]);
+        let odd = self.g.op(Op::BitwiseAnd, tu, &[q, one]);
+        let odd = self.g.op(Op::INotEqual, tb, &[odd, zero]);
+        let tie_odd = self.g.op(Op::LogicalAnd, tb, &[tie, odd]);
+        let up = self.g.op(Op::LogicalOr, tb, &[above, tie_odd]);
+        let up = self.g.select(up, one, zero);
+        let q = self.g.op(Op::IAdd, tu, &[q, up]);
+        let exponent = self.g.op(Op::ISub, tu, &[twenty_four, shift]);
+        let exponent = self.g.op(Op::ShiftLeftLogical, tu, &[exponent, ten]);
+        let norm = self.g.op(Op::IAdd, tu, &[exponent, q]);
+        let is_zero = self.g.op(Op::IEqual, tb, &[magnitude, zero]);
+        let norm = self.g.select(is_zero, zero, norm);
+        let sign = self.g.op(Op::LogicalAnd, tb, &[is_signed, negative]);
+        let sign_bit = self.g.k(0x8000);
+        let sign = self.g.select(sign, sign_bit, zero);
+        let norm = self.g.op(Op::BitwiseOr, tu, &[norm, sign]);
+        let mut result = norm;
+        for (kind, v) in [(2, uint), (3, sint), (4, float)] {
+            let k = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, k]);
+            result = self.g.select(is, v, result);
+        }
+        // PackHalf2x16 already supplies a zero upper half.
+        result
+    }
+
+    /// Format-store selection is a component-swap rule, rather than the inverse of a load
+    /// swizzle. Facts: RDNA2 hardware measurements in AnyPS5's docs/dev/debt/shader.md,
+    /// StoreTexel (commit c8b83bac8b); no implementation code used.
+    fn typed_store_channels(&mut self, c: &Ctx<Gen>, format: u32, selectors: u32) -> R<[u32; 4]> {
+        if c.srcs[0].len() != 4 {
+            return bad("a format store with fewer than four data dwords");
+        }
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (zero, one, four, five, seven) = (
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(4),
+            self.g.k(5),
+            self.g.k(7),
+        );
+        let data = [0, 1, 2, 3].map(|k| self.bits_of(c.srcs[0][k]));
+        let count = self.g.op(Op::BitwiseAnd, tu, &[format, seven]);
+        let six = self.g.k(6);
+        let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
+        let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
+        let float_one = self.g.k(1.0f32.to_bits());
+        let constant_one = self.g.select(integer, one, float_one);
+        let sels = [0, 1, 2, 3].map(|j| {
+            let shift = self.g.k(3 * j);
+            let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
+            self.g.op(Op::BitwiseAnd, tu, &[sel, seven])
+        });
+        let x = self.g.op(Op::IEqual, tb, &[sels[0], four]);
+        let forward = self.g.op(Op::IEqual, tb, &[sels[1], five]);
+        let y_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sels[1], four]);
+        let z_constant = self.g.op(Op::ULessThanEqual, tb, &[sels[2], one]);
+        let use_y = self.g.op(Op::LogicalAnd, tb, &[y_channel, z_constant]);
+        let z_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sels[2], four]);
+        let reversed = self.g.op(Op::LogicalOr, tb, &[use_y, z_channel]);
+        let single = self.g.op(Op::IEqual, tb, &[count, one]);
+        let two = self.g.k(2);
+        let pair = self.g.op(Op::IEqual, tb, &[count, two]);
+        let three = self.g.k(3);
+        let vector_ty = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
+        let vector = self.g.op(Op::CompositeConstruct, vector_ty, &data);
+        Ok([0, 1, 2, 3].map(|j| {
+            let sel = self.g.select(forward, sels[j], sels[3 - j]);
+            let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
+            let rev = self.g.op(Op::ISub, tu, &[three, index]);
+            let index = self.g.select(forward, index, rev);
+            let channel = self.g.op(Op::VectorExtractDynamic, tu, &[vector, index]);
+            let is_channel = self.g.op(Op::UGreaterThanEqual, tb, &[sel, four]);
+            let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
+            let constant = self.g.select(is_one, constant_one, zero);
+            let value = self.g.select(is_channel, channel, constant);
+            let single_value = self.g.select(x, data[0], data[3]);
+            let other = self.g.select(use_y, data[1], data[3]);
+            let pair_value = if j == 0 {
+                let rev = self.g.select(reversed, other, data[0]);
+                self.g.select(x, data[0], rev)
+            } else {
+                let rev = self.g.select(reversed, data[0], data[3]);
+                self.g.select(x, other, rev)
+            };
+            let value = self.g.select(pair, pair_value, value);
+            self.g.select(single, single_value, value)
+        }))
+    }
+
+    /// Encode one component using the same descriptor formats as typed_load. Subword
+    /// updates use CAS so adjacent lanes can write distinct bytes/halves of one dword.
+    /// `address` is the byte offset in the buffer and its device address.
+    fn typed_store(
+        &mut self,
+        buf: &Buf,
+        address: (u32, u32),
+        format: u32,
+        j: u32,
+        value: u32,
+        active: Option<u32>,
+    ) -> R<()> {
+        let (off, at) = address;
+        let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
+        let field = |t: &mut Self, shift: u32, mask: u32| {
+            let (s, m) = (t.g.k(shift), t.g.k(mask));
+            let x = t.g.op(Op::ShiftRightLogical, tu, &[format, s]);
+            t.g.op(Op::BitwiseAnd, tu, &[x, m])
+        };
+        let count = field(self, 0, 7);
+        let log2 = field(self, 3, 3);
+        let numeric = field(self, 5, 7);
+        let (zero, one, jj) = (self.g.k(0), self.g.k(1), self.g.k(j));
+        let present = self.g.op(Op::ULessThan, tb, &[jj, count]);
+        let packed_log2 = self.g.k(PACKED);
+        let packed = self.g.op(Op::IEqual, tb, &[log2, packed_log2]);
+        let four = self.g.k(4);
+        let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+        let size = self.g.select(packed, four, size);
+        let skip = self.g.op(Op::IMul, tu, &[jj, size]);
+        let skip = self.g.select(packed, zero, skip);
+        let skip64 = self.zext(skip);
+        let from = self.add64(off, skip64);
+        let size64 = self.zext(size);
+        let end = self.add64(from, size64);
+        let inside = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+        let valid = self.g.op(Op::LogicalAnd, tb, &[present, inside]);
+        let valid = self.and(valid, active);
+        let at = self.add64(at, skip64);
+        let align = self.k64(!3);
+        let aligned = self.g.op(Op::BitwiseAnd, t64, &[at, align]);
+        let low = self.g.op(Op::UConvert, tu, &[at]);
+        let (three, eight, all) = (self.g.k(3), self.g.k(8), self.g.k(u32::MAX));
+        let byte = self.g.op(Op::BitwiseAnd, tu, &[low, three]);
+        let shift = self.g.op(Op::IMul, tu, &[byte, eight]);
+        let packed_shift = self.g.k(10 * j);
+        let shift = self.g.select(packed, packed_shift, shift);
+        let bits = self.g.op(Op::ShiftLeftLogical, tu, &[eight, log2]);
+        let packed_bits = self.g.k(if j == 3 { 2 } else { 10 });
+        let bits = self.g.select(packed, packed_bits, bits);
+        let thirty_two = self.g.k(32);
+        let unused = self.g.op(Op::ISub, tu, &[thirty_two, bits]);
+        let ones = self.g.op(Op::ShiftRightLogical, tu, &[all, unused]);
+        let half_max = self.g.op(Op::ShiftRightLogical, tu, &[ones, one]);
+        let min = self.g.op(Op::Not, tu, &[half_max]);
+        let sint = self.g.ext(tu, GL::SClamp, &[value, min, half_max]);
+        let uint = self.g.ext(tu, GL::UMin, &[value, ones]);
+        let f = self.g.as_f32(value);
+        let (fzero, fone, flow) = (self.g.fconst(0.0), self.g.fconst(1.0), self.g.fconst(-1.0));
+        // NaNs become zero before either normalized conversion.
+        let nan = self.g.op(Op::IsNan, tb, &[f]);
+        let f = self.g.op(Op::Select, tf, &[nan, fzero, f]);
+        let u = self.g.ext(tf, GL::FClamp, &[f, fzero, fone]);
+        let maxf = self.g.op(Op::ConvertUToF, tf, &[ones]);
+        let u = self.g.op(Op::FMul, tf, &[u, maxf]);
+        let u = self.g.ext(tf, GL::RoundEven, &[u]);
+        let unorm = self.g.op(Op::ConvertFToU, tu, &[u]);
+        let sn = self.g.ext(tf, GL::FClamp, &[f, flow, fone]);
+        let maxf = self.g.op(Op::ConvertUToF, tf, &[half_max]);
+        let sn = self.g.op(Op::FMul, tf, &[sn, maxf]);
+        let sn = self.g.ext(tf, GL::RoundEven, &[sn]);
+        let snorm = self.g.op(Op::ConvertFToS, tu, &[sn]);
+        let half = self.g.pack_half(value);
+        let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
+        let float = self.g.select(is_half, half, value);
+        let mut raw = uint;
+        for (kind, v) in [(0, unorm), (1, snorm), (3, sint), (4, float)] {
+            let kind = self.g.k(kind);
+            let is = self.g.op(Op::IEqual, tb, &[numeric, kind]);
+            raw = self.g.select(is, v, raw);
+        }
+        let raw = self.g.op(Op::BitwiseAnd, tu, &[raw, ones]);
+        let raw = self.g.op(Op::ShiftLeftLogical, tu, &[raw, shift]);
+        let mask = self.g.op(Op::ShiftLeftLogical, tu, &[ones, shift]);
+        let keep = self.g.op(Op::Not, tu, &[mask]);
+        self.guarded(Some(valid), |t| {
+            let full = t.g.op(Op::IEqual, tb, &[bits, thirty_two]);
+            t.guarded(Some(full), |t| {
+                t.bda_store_u32(aligned, raw);
+                Ok(())
+            })?;
+            let subword = t.g.bnot(full);
+            t.guarded(Some(subword), |t| t.bda_store_bits(aligned, keep, raw))
+        })
+    }
+
+    /// Atomically replace the selected bits of an aligned dword, with relaxed device scope.
+    fn bda_store_bits(&mut self, at: u32, keep: u32, value: u32) -> R<()> {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let ptr = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+        let ptr = self.g.op(Op::ConvertUToPtr, ptr, &[at]);
+        let (scope, relaxed) = (self.g.k(1), self.g.k(0));
+        let tmp = self.tmp_var();
+        let old = self.g.op(Op::AtomicLoad, tu, &[ptr, scope, relaxed]);
+        self.g.store(tmp, old);
+        let (header, body, cont, merge) =
+            (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.branch(header);
+        self.g.label(header);
+        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        self.g.term(Op::Branch, &[body]);
+        self.g.label(body);
+        let old = self.g.load(tu, tmp);
+        let new = self.g.op(Op::BitwiseAnd, tu, &[old, keep]);
+        let new = self.g.op(Op::BitwiseOr, tu, &[new, value]);
+        let seen = self.g.op(
+            Op::AtomicCompareExchange,
+            tu,
+            &[ptr, scope, relaxed, relaxed, new, old],
+        );
+        self.g.store(tmp, seen);
+        let done = self.g.op(Op::IEqual, tb, &[seen, old]);
+        self.g.term(Op::BranchConditional, &[done, merge, cont]);
+        self.g.label(cont);
+        self.g.branch(header);
+        self.g.label(merge);
+        Ok(())
     }
 
     /// Whether the dword at byte `off + 4 * k` of `buf` is inside it.
@@ -1214,14 +1474,17 @@ impl<'a> Tr<'a> {
     fn mubuf(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
-        // `[t]buffer_load_format_x..xyzw`: the components converted from a format
-        let typed = name
-            .strip_prefix('t')
-            .unwrap_or(name)
-            .strip_prefix("buffer_load_format_")
-            .and_then(|c| ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == c));
+        // d16 counts components, while the IR counts packed VGPR dwords.
+        let tail = name.strip_prefix('t').unwrap_or(name);
+        let store_format = tail == "buffer_store_format_xyzw";
+        let typed = tail.strip_prefix("buffer_load_format_").and_then(|tail| {
+            let tail = tail.strip_prefix("d16_").unwrap_or(tail);
+            ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == tail)
+        });
+        let d16 = tail.starts_with("buffer_load_format_d16_");
         let (load, n) = match name {
             _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
+            _ if store_format => (false, 4),
             "buffer_load_dword" => (true, 1),
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
@@ -1237,7 +1500,8 @@ impl<'a> Tr<'a> {
             return refuse(&format!("{name} with tfe"));
         }
         let ns = c.srcs.len();
-        if ns < 2 || (load && c.inst.dsts.len() != n) {
+        let ndst = if d16 { n.div_ceil(2) } else { n };
+        if ns < 2 || (load && c.inst.dsts.len() != ndst) {
             return bad("a buffer instruction whose operands do not match its width");
         }
         let buf = self.buffer_of(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
@@ -1271,7 +1535,7 @@ impl<'a> Tr<'a> {
         }
         let base = self.add64(buf.base, off);
         let mut out = Vec::new();
-        if typed.is_some() {
+        if typed.is_some() || store_format {
             let format = if i.enc == Enc::Mtbuf {
                 // the instruction's format overrides the resource's
                 let code = unified_typed(m.format);
@@ -1282,11 +1546,31 @@ impl<'a> Tr<'a> {
             } else {
                 self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
+            if store_format {
+                let selectors = if i.enc == Enc::Mtbuf {
+                    self.g.k(0xfac) // MTBUF uses identity selection
+                } else {
+                    self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+                };
+                let data = if i.enc == Enc::Mtbuf {
+                    [0, 1, 2, 3].map(|j| self.bits_of(c.srcs[0][j]))
+                } else {
+                    self.typed_store_channels(c, format, selectors)?
+                };
+                for (j, value) in data.into_iter().enumerate() {
+                    self.typed_store(&buf, (off, base), format, j as u32, value, c.active)?;
+                }
+                return Ok(Some(out));
+            }
             // Decode before swizzling: even an x-only load can select w or a constant.
-            let selectors = self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?;
+            let selectors = if i.enc == Enc::Mtbuf {
+                self.g.k(0xfac)
+            } else {
+                self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
+            };
             let mut decoded = Vec::new();
             for j in 0..4 {
-                decoded.push(self.typed_load(&buf, off, base, format, j, c.active)?);
+                decoded.push(self.typed_load(&buf, (off, base), format, j, c.active, d16)?);
             }
             let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
             let tv = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
@@ -1301,8 +1585,9 @@ impl<'a> Tr<'a> {
             let six = self.g.k(6);
             let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
             let integer = self.g.op(Op::IEqual, tb, &[numeric, one]);
-            let float_one = self.g.k(1.0f32.to_bits());
+            let float_one = self.g.k(if d16 { 0x3c00 } else { 1.0f32.to_bits() });
             let constant_one = self.g.select(integer, one, float_one);
+            let mut values = Vec::new();
             for j in 0..n {
                 let shift = self.g.k(3 * j as u32);
                 let sel = self.g.op(Op::ShiftRightLogical, tu, &[selectors, shift]);
@@ -1313,7 +1598,33 @@ impl<'a> Tr<'a> {
                 let is_one = self.g.op(Op::IEqual, tb, &[sel, one]);
                 let constant = self.g.select(is_one, constant_one, zero);
                 let v = self.g.select(is_channel, channel, constant);
-                out.push(self.lane_result(c, j, v));
+                values.push(v);
+            }
+            if d16 {
+                let sixteen = self.g.k(16);
+                let high_mask = self.g.k(0xffff0000);
+                for (j, pair) in values.chunks(2).enumerate() {
+                    let high = match pair.get(1) {
+                        Some(&v) => self.g.op(Op::ShiftLeftLogical, tu, &[v, sixteen]),
+                        None => {
+                            // Odd component counts leave the last VGPR's upper half intact.
+                            let reg = c.inst.dsts[j].0;
+                            let old = c
+                                .imps
+                                .iter()
+                                .find(|(r, _)| *r == reg)
+                                .map(|(_, v)| self.bits_of(*v))
+                                .unwrap_or(zero);
+                            self.g.op(Op::BitwiseAnd, tu, &[old, high_mask])
+                        }
+                    };
+                    let packed = self.g.op(Op::BitwiseOr, tu, &[pair[0], high]);
+                    out.push(self.lane_result(c, j, packed));
+                }
+            } else {
+                for (j, value) in values.into_iter().enumerate() {
+                    out.push(self.lane_result(c, j, value));
+                }
             }
             return Ok(Some(out));
         }
