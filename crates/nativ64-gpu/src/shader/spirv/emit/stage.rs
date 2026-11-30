@@ -425,7 +425,7 @@ impl<'a> Tr<'a> {
         let array = match self.swizzle_exchange {
             Some(v) => v,
             None => {
-                let arr = self.g.m.global(Op::TypeArray, None, &[tu, size]);
+                let arr = self.g.m.fresh_array(tu, size);
                 let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
                 let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
                 self.g.m.name(v, "ds_swizzle_sources");

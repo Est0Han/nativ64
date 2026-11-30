@@ -1463,7 +1463,7 @@ impl Tr<'_> {
             None => {
                 let width = if self.f.wave32 { 32 } else { 64 };
                 let count = self.g.k(2 * lanes.div_ceil(width));
-                let arr = self.g.m.global(Op::TypeArray, None, &[tu, count]);
+                let arr = self.g.m.fresh_array(tu, count);
                 let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
                 let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
                 self.g.m.name(v, "wave_mask");

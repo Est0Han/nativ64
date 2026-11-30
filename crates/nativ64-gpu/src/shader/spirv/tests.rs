@@ -8479,6 +8479,38 @@ fn mask_word_moves_exchange_both_halves_and_keep_inactive_destinations() {
 }
 
 #[test]
+fn console_exchange_arrays_do_not_inherit_the_root_layout() {
+    use crate::shader::io::{refuse_wave, CsIo, StageIo};
+
+    for (lines, lanes) in [
+        (vec!["ds_swizzle_b32 v1, v0 offset:16415"], 32),
+        (
+            vec!["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"],
+            512,
+        ),
+    ] {
+        let regs = EntryRegs::new().with_vgprs(0..1);
+        let f = build(&code(&lines), 0, true, &regs).unwrap();
+        let mut st = structure(&f).unwrap();
+        st.exchange = refuse_wave(&f, &st, 32, false).unwrap();
+        assert_eq!(st.exchange.len(), 1);
+        let io = StageIo::Compute(CsIo {
+            user: 0..0,
+            tables: Default::default(),
+            group: [lanes, 1, 1],
+            group_ids: Vec::new(),
+            thread_ids: 1,
+            used: Vec::new(),
+            lds_bytes: 0,
+        });
+        // Both exchanges need 32 uints, like the explicitly laid out root data.
+        // Probes lack that root block, so validate a real compute entry point.
+        let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
+        validate(&t.words);
+    }
+}
+
+#[test]
 fn ds_swizzles_follow_the_isa_offset_modes_in_each_half() {
     let fft = [
         0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3,
