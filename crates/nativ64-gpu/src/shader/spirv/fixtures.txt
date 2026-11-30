@@ -672,3 +672,6 @@ fa02047e0111015f	[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf
 02ff0387ffff0000	s_and_b32 s3, s2, 0xffff
 000001d501050e00	v_cndmask_b32 v0, v1, v2, s3
 0302027e	v_mov_b32 v1, s3
+0f0000f802030405	exp mrt0, v2, v3, v4, v5
+1f0800f802030405	exp mrt1, v2, v3, v4, v5 done
+2f0800f802030405	exp mrt2, v2, v3, v4, v5 done

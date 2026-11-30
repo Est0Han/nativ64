@@ -165,6 +165,8 @@ pub struct PsIo {
     pub targets: Vec<Class>,
     /// Targets of format A8_UNORM (stored as R8: the exported alpha lands in red, see `a8_target`).
     pub a8: Vec<bool>,
+    /// MRT1 is the second source for target 0, rather than a separate render target.
+    pub dual_source: bool,
 }
 
 /// A used-resource row of a compute program: a descriptor at a byte offset of the table the
@@ -602,6 +604,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
         attrs,
         targets: targets.iter().map(|&f| dxgi_class(f)).collect(),
         a8: targets.iter().map(|&f| a8_target(f)).collect(),
+        dual_source: false,
     })
 }
 
@@ -818,6 +821,17 @@ pub fn translate_stage_on(
     subgroup_size: u32,
     host: Host,
 ) -> Result<Translated, StageError> {
+    translate_stage_blend_on(p, targets, link, subgroup_size, host, false)
+}
+
+fn translate_stage_blend_on(
+    p: &ParsedShader,
+    targets: &[u32],
+    link: Option<&Link>,
+    subgroup_size: u32,
+    host: Host,
+    dual_source: bool,
+) -> Result<Translated, StageError> {
     if let Some(why) = link.and_then(|l| l.refusal.as_ref()) {
         return Err(StageError::Spirv(SpirvError::Unsupported(
             spirv::Unsupported {
@@ -830,7 +844,10 @@ pub fn translate_stage_on(
         l.check_locations(32).map_err(StageError::Spirv)?;
     }
     let rec = p.record().ok_or(StageError::NotAStage)?;
-    let io = stage_io(p, targets, link).ok_or(StageError::NotAStage)?;
+    let mut io = stage_io(p, targets, link).ok_or(StageError::NotAStage)?;
+    if let StageIo::Pixel(ps) = &mut io {
+        ps.dual_source = dual_source;
+    }
     refuse_entry(rec).map_err(StageError::Spirv)?;
     let code = stage_code(p, rec);
     let regs = EntryRegs::from_stage(rec);
@@ -850,20 +867,22 @@ pub fn translate_pair(
     targets: &[u32],
     subgroup_size: u32,
 ) -> Result<(Translated, Translated), StageError> {
-    translate_pair_on(vs, ps, targets, subgroup_size, Host::default())
+    translate_pair_on(vs, ps, targets, subgroup_size, Host::default(), false)
 }
 
 /// `translate_pair` for a host that may lack what the default one has (`Host`).
+/// `dual_source` maps the PS's MRT1 export to target 0's second blend source.
 pub fn translate_pair_on(
     vs: &ParsedShader,
     ps: &ParsedShader,
     targets: &[u32],
     subgroup_size: u32,
     host: Host,
+    dual_source: bool,
 ) -> Result<(Translated, Translated), StageError> {
     let l = link(vs, ps);
     let mut v = translate_stage_on(vs, targets, Some(&l), subgroup_size, host)?;
-    let mut p = translate_stage_on(ps, targets, Some(&l), subgroup_size, host)?;
+    let mut p = translate_stage_blend_on(ps, targets, Some(&l), subgroup_size, host, dual_source)?;
     let mut shared = v.samplers.clone();
     let renumber: Vec<u32> = p
         .samplers

@@ -844,6 +844,22 @@ the location linked below. PS `exp mrt n` (after the 32_ABGR patch: raw 32-bit c
 the UNORM/FP16 conversion); `exp mrtz` → `FragDepth` / stencil (`SPV_EXT_shader_stencil_export`)
 / `SampleMask` per its enable mask; `exp null` → nothing.
 
+**Dual-source blending.** The pipeline's fixed state uses `D3D12_BLEND` values:
+16/17 = SRC1_COLOR / INV_SRC1_COLOR, 18/19 = SRC1_ALPHA / INV_SRC1_ALPHA
+([Microsoft enum](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_blend)).
+These are not the CB_BLEND hardware codes (SRC1 starts at 15 there; X2W
+`src/startup_stubs/cb_blend.h`). The second source is the MRT1 export (EXP target 1):
+AMD RDNA2 section 11.1 identifies targets 0..7 as MRT0..7, X2W
+`tools/startup/gfx2hlsl.py` maps MRT1 to SV_Target1, and Microsoft's
+[dual-source contract](https://learn.microsoft.com/en-us/windows/win32/direct3d11/d3d10-graphics-programming-guide-output-merger-stage#dual-source-color-blending)
+feeds outputs 0 and 1 to the single target at slot 0. Facts only; no reference code copied.
+For an enabled SRC1 blend factor, the backend enables the optional `dualSrcBlend` device
+feature when supported and requests a PS variant: MRT0/MRT1 become `Location 0` with
+`Index 0/1`, both using target 0's type and A8 conversion. Ordinary MRT exports keep their
+locations. Missing device support, multiple targets, or an export beyond MRT1 refuse the
+pipeline. The [Vulkan dual-source rules](https://docs.vulkan.org/spec/latest/chapters/framebuffer.html#framebuffer-ds-blending)
+define the Index binding. Synthetic tests cover the factors, refusals and both export modes.
+
 **Linking.** Pipelines are translated per VS+PS pair, so locations are assigned once: each VS
 output row (`OSG1`) is matched by semantic name and index with a PS input row (`ISG1`), both
 sides get the same location; an unmatched PS input reads its stage-data default.

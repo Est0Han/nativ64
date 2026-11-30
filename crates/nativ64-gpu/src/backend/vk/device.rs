@@ -89,6 +89,8 @@ pub(super) struct Caps {
     pub bc: bool,
     /// `geometryShader`: the rectangle lists need it (chunk 10b).
     pub geometry: bool,
+    /// `dualSrcBlend`: MRT1 can supply the second blend source for target 0.
+    pub dual_src_blend: bool,
     /// `shaderFloat16` and `shaderRoundingModeRTEFloat16`: explicit RTE conversion.
     pub float16: bool,
     /// Shared vec4 varying locations, capped at the translator's portable ceiling.
@@ -271,6 +273,7 @@ impl Gpu {
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
                     bc: have.core.texture_compression_bc != 0,
                     geometry: have.core.geometry_shader != 0,
+                    dual_src_blend: have.core.dual_src_blend != 0,
                     float16: have.f12.shader_float16 != 0 && float16_rte,
                     varying_locations: (limits.max_vertex_output_components / 4)
                         .min(limits.max_fragment_input_components / 4)
@@ -392,6 +395,7 @@ impl Gpu {
             .shader_storage_image_write_without_format(true)
             .depth_clamp(true)
             .independent_blend(true)
+            .dual_src_blend(have_f.core.dual_src_blend != 0)
             .shader_clip_distance(have_f.core.shader_clip_distance != 0)
             .sample_rate_shading(have_f.core.sample_rate_shading != 0)
             .fill_mode_non_solid(have_f.core.fill_mode_non_solid != 0)

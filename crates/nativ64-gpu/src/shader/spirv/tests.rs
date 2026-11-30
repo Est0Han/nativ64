@@ -3064,6 +3064,73 @@ pub(crate) mod stage {
         insts(w).iter().find(|i| i.0 == 15).unwrap().1[0]
     }
 
+    #[test]
+    fn dual_source_exports_share_location_zero_with_distinct_indices() {
+        use spirv::Decoration::{Index, Location};
+        let mut lines = VREGS.to_vec();
+        lines.extend(["exp mrt0, v2, v3, v4, v5", "exp mrt1, v2, v3, v4, v5 done"]);
+        let ps = ps_blob(0, &lines);
+        // The ordinary MRT path still writes two separate locations without an Index.
+        let (_, ordinary) = io::translate_pair(&vs_blob(), &ps, &[28, 28], 64).unwrap();
+        validate(&ordinary.words);
+        assert_eq!(count(&ordinary.words, Location as u32, &[0]), 1);
+        assert_eq!(count(&ordinary.words, Location as u32, &[1]), 1);
+        assert!(!decorations(&ordinary.words)
+            .iter()
+            .any(|d| d.1 == Index as u32));
+        // The second source inherits target 0's type and A8 conversion as well.
+        for format in [28, 65] {
+            let (v, p) = io::translate_pair_on(
+                &vs_blob(),
+                &ps,
+                &[format],
+                64,
+                super::super::Host::default(),
+                true,
+            )
+            .unwrap();
+            validate(&v.words);
+            validate(&p.words);
+            let d = decorations(&p.words);
+            let mut vars = Vec::new();
+            for index in [0, 1] {
+                let id = d
+                    .iter()
+                    .find(|d| d.1 == Index as u32 && d.2 == [index])
+                    .unwrap()
+                    .0;
+                assert!(d
+                    .iter()
+                    .any(|d| d.0 == id && d.1 == Location as u32 && d.2 == [0]));
+                vars.push(id);
+            }
+            assert_ne!(vars[0], vars[1]);
+            for var in vars {
+                let channels = insts(&p.words)
+                    .iter()
+                    .filter(|(op, args)| *op == spirv::Op::AccessChain as u32 && args[2] == var)
+                    .count();
+                assert_eq!(channels, if format == 65 { 2 } else { 4 });
+            }
+            assert_eq!(count(&p.words, Location as u32, &[1]), 0);
+            assert_eq!(count(&v.words, Index as u32, &[1]), 0);
+        }
+        lines.pop();
+        lines.push("exp mrt2, v2, v3, v4, v5 done");
+        let refused = io::translate_pair_on(
+            &vs_blob(),
+            &ps_blob(0, &lines),
+            &[28],
+            64,
+            super::super::Host::default(),
+            true,
+        );
+        assert!(
+            matches!(refused, Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+            if u.op.contains("beyond MRT1"))
+        );
+    }
+
     fn translate(p: &ParsedShader, link: Option<&Link>) -> Vec<u32> {
         translate_full(p, link).words
     }

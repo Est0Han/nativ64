@@ -7,7 +7,8 @@
 //! A pipeline is built at the first draw that uses it and cached by its serial with its outcome:
 //! `Built`, or `Failed(reason)` logged once, after which its draws are skipped. A pipeline is
 //! refused (with the reason) when it has an unsupported stage, reads
-//! an address the backend cannot translate, uses a logic op, dual-source blending, conservative
+//! an address the backend cannot translate, uses a logic op, dual-source blending without
+//! `dualSrcBlend` or with multiple targets, conservative
 //! rasterization without `VK_EXT_conservative_rasterization` (with it: overestimation),
 //! multisampling, a patch or adjacency topology, an instance step rate above 1,
 //! or a format with no Vulkan mapping. A rectangle list (list topology 17) uses a second variant
@@ -287,11 +288,34 @@ fn blend_factor(f: u32) -> Result<vk::BlendFactor, String> {
         11 => B::SRC_ALPHA_SATURATE,
         14 => B::CONSTANT_COLOR,
         15 => B::ONE_MINUS_CONSTANT_COLOR,
+        // D3D12_BLEND values, not the CB_BLEND hardware encoding (whose SRC1 starts at 15).
+        16 => B::SRC1_COLOR,
+        17 => B::ONE_MINUS_SRC1_COLOR,
+        18 => B::SRC1_ALPHA,
+        19 => B::ONE_MINUS_SRC1_ALPHA,
         20 => B::CONSTANT_ALPHA,
         21 => B::ONE_MINUS_CONSTANT_ALPHA,
-        16..=19 => return Err("dual-source blending".into()),
         _ => return Err(format!("blend factor {f}")),
     })
+}
+
+/// Dual-source mode changes the meaning of the PS's MRT1 export. Only effective, enabled
+/// blend state counts; D3D12 supports this mode on target 0 alone.
+fn dual_source(f: &FixedState, targets: usize, supported: bool) -> Result<bool, String> {
+    let dual = (0..targets).any(|i| {
+        let b = &f.targets[if f.independent_blend { i } else { 0 }];
+        b.enable
+            && [b.src, b.dst, b.src_alpha, b.dst_alpha]
+                .iter()
+                .any(|v| (16..=19).contains(v))
+    });
+    if dual && !supported {
+        return Err("dual-source blending needs dualSrcBlend, which this device lacks".into());
+    }
+    if dual && targets != 1 {
+        return Err("dual-source blending needs a single color target at slot 0".into());
+    }
+    Ok(dual)
 }
 
 fn blend_op(o: u32) -> Result<vk::BlendOp, String> {
@@ -583,6 +607,7 @@ fn build(
     let vs_bytes = stage(pd, producer).ok_or("no vertex or mesh stage")?;
     let fixed = fixed_state(g)?;
     check_fixed(&fixed, g, gpu.caps.conservative)?;
+    let dual_source = dual_source(&fixed, g.target_formats.len(), gpu.caps.dual_src_blend)?;
     let vs = parse_stage(vs_bytes, producer)?;
     let vio = io::stage_io(&vs, &[], None).ok_or("the producer stage has no I/O")?;
     match (&vio, support) {
@@ -623,9 +648,15 @@ fn build(
                     s.varying_locations.min(gpu.caps.varying_locations)
                 }))
                 .map_err(|e| e.to_string())?;
-            let (a, b) =
-                io::translate_pair_on(&vs, ps, &g.target_formats, gpu.subgroups.size, gpu.host())
-                    .map_err(|e| e.to_string())?;
+            let (a, b) = io::translate_pair_on(
+                &vs,
+                ps,
+                &g.target_formats,
+                gpu.subgroups.size,
+                gpu.host(),
+                dual_source,
+            )
+            .map_err(|e| e.to_string())?;
             (a, Some(b))
         }
         None => (
@@ -1078,6 +1109,68 @@ pub fn srgb_twin(dxgi: u32) -> Option<u32> {
 #[cfg(test)]
 mod a8_tests {
     use super::*;
+
+    #[test]
+    fn dual_source_factors_follow_d3d12_order() {
+        for (f, expected) in [
+            (16, vk::BlendFactor::SRC1_COLOR),
+            (17, vk::BlendFactor::ONE_MINUS_SRC1_COLOR),
+            (18, vk::BlendFactor::SRC1_ALPHA),
+            (19, vk::BlendFactor::ONE_MINUS_SRC1_ALPHA),
+        ] {
+            assert_eq!(blend_factor(f).unwrap(), expected);
+            for slot in 0..4 {
+                let mut b = Blend {
+                    enable: true,
+                    ..Blend::default()
+                };
+                match slot {
+                    0 => b.src = f,
+                    1 => b.dst = f,
+                    2 => b.src_alpha = f,
+                    _ => b.dst_alpha = f,
+                }
+                let a = attachment(&b).unwrap();
+                assert_eq!(
+                    [
+                        a.src_color_blend_factor,
+                        a.dst_color_blend_factor,
+                        a.src_alpha_blend_factor,
+                        a.dst_alpha_blend_factor
+                    ][slot],
+                    expected
+                );
+                let mut fixed = FixedState::default();
+                fixed.targets[0] = b;
+                assert_eq!(dual_source(&fixed, 1, true), Ok(true));
+                assert!(dual_source(&fixed, 1, false)
+                    .unwrap_err()
+                    .contains("dualSrcBlend"));
+                assert!(dual_source(&fixed, 2, true)
+                    .unwrap_err()
+                    .contains("single color target"));
+                fixed.targets[0].enable = false;
+                assert_eq!(dual_source(&fixed, 1, false), Ok(false));
+            }
+        }
+        assert!(blend_factor(12).is_err());
+        assert!(blend_factor(22).is_err());
+    }
+
+    #[test]
+    fn dual_source_uses_only_effective_blend_targets() {
+        let mut f = FixedState::default();
+        f.targets[1] = Blend {
+            enable: true,
+            src: 16,
+            ..Blend::default()
+        };
+        assert_eq!(dual_source(&f, 2, false), Ok(false));
+        f.independent_blend = true;
+        assert_eq!(dual_source(&f, 1, false), Ok(false));
+        assert_eq!(dual_source(&f, 0, false), Ok(false));
+        assert!(dual_source(&f, 2, true).is_err());
+    }
 
     #[test]
     fn a8_blend_uses_the_alpha_state_for_the_one_channel() {

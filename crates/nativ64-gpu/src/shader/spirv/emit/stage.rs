@@ -938,7 +938,13 @@ impl<'a> Tr<'a> {
         }
         let ty = self.vec4(class);
         let v = self.global(StorageClass::Output, ty);
-        self.g.m.decorate(v, Decoration::Location, &[loc]);
+        if matches!(self.io(), StageIo::Pixel(ps) if ps.dual_source) {
+            // GFX10 MRT1 supplies source 1 of MRT0 in dual-source mode (see docs/shaders.md).
+            self.g.m.decorate(v, Decoration::Location, &[0]);
+            self.g.m.decorate(v, Decoration::Index, &[loc]);
+        } else {
+            self.g.m.decorate(v, Decoration::Location, &[loc]);
+        }
         self.st().outputs.insert((loc, class), v);
         v
     }
@@ -1070,12 +1076,12 @@ impl<'a> Tr<'a> {
                 Ok(())
             }
             (0..=7, StageIo::Pixel(ps)) => {
-                let class = ps
-                    .targets
-                    .get(e.target as usize)
-                    .copied()
-                    .unwrap_or(Class::Float);
-                let a8 = ps.a8.get(e.target as usize).copied().unwrap_or(false);
+                if ps.dual_source && e.target > 1 {
+                    return unsupported("dual-source blending with an export beyond MRT1");
+                }
+                let target = if ps.dual_source { 0 } else { e.target as usize };
+                let class = ps.targets.get(target).copied().unwrap_or(Class::Float);
+                let a8 = ps.a8.get(target).copied().unwrap_or(false);
                 let var = self.out_var(u32::from(e.target), class);
                 self.guarded(c.active, |t| {
                     let ty = t.scalar(class);
