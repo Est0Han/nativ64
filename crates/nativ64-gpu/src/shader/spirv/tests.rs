@@ -5649,6 +5649,28 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn buffer_atomic_or_uses_a_guarded_device_atomic_and_returns_with_glc() {
+        for line in [
+            "buffer_atomic_or v2, off, s[12:15], 0 offset:16",
+            "buffer_atomic_or v2, v1, s[12:15], 0 offen offset:16 glc",
+            "buffer_atomic_or v2, v[0:1], s[12:15], 0 idxen offen glc",
+        ] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend(["v_mov_b32 v1, 0", "v_mov_b32 v2, -1", line]);
+            lines.push("buffer_store_dword v2, off, s[12:15], 0 offset:256");
+            let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+            let ops = insts(&t.words);
+            let atomics: Vec<_> = ops.iter().filter(|(op, _)| *op == 241).collect();
+            assert_eq!(atomics.len(), 1, "{line}");
+            // AtomicOr %uint %result %pointer %Device %Relaxed %data
+            let a = &atomics[0].1;
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[3], 1]));
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[4], 0]));
+            assert!(count_op(&t.words, 250) > 0); // guarded by bounds and EXEC
+        }
+    }
+
+    #[test]
     fn workgroup_memory_and_the_barrier_translate() {
         let t = translate_full(&cs_lds_mirror(), None);
         assert_eq!(count_op(&t.words, OP_CONTROL_BARRIER), 1);

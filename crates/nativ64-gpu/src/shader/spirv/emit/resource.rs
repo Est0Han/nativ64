@@ -1482,6 +1482,7 @@ impl<'a> Tr<'a> {
             ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == tail)
         });
         let d16 = tail.starts_with("buffer_load_format_d16_");
+        let atomic_or = name == "buffer_atomic_or";
         let (load, n) = match name {
             _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
             _ if store_format => (false, 4),
@@ -1489,7 +1490,7 @@ impl<'a> Tr<'a> {
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
             "buffer_load_dwordx4" => (true, 4),
-            "buffer_store_dword" => (false, 1),
+            "buffer_store_dword" | "buffer_atomic_or" => (false, 1),
             "buffer_store_dwordx2" => (false, 2),
             "buffer_store_dwordx3" => (false, 3),
             "buffer_store_dwordx4" => (false, 4),
@@ -1535,6 +1536,32 @@ impl<'a> Tr<'a> {
         }
         let base = self.add64(buf.base, off);
         let mut out = Vec::new();
+        if atomic_or {
+            let Some(&data) = c.srcs[0].first() else {
+                return bad("a buffer atomic without data");
+            };
+            let data = self.bits_of(data);
+            let tu = self.g.t_u32();
+            let tmp = self.tmp_var();
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+            let valid = self.in_range(&buf, off, 0);
+            let ok = self.and(valid, c.active);
+            self.guarded(Some(ok), |t| {
+                let pt = t.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
+                let ptr = t.g.op(Op::ConvertUToPtr, pt, &[base]);
+                // Device scope, relaxed, as for image atomics. glc only controls the result.
+                let (scope, sem) = (t.g.k(1), t.g.k(0));
+                let old = t.g.op(Op::AtomicOr, tu, &[ptr, scope, sem, data]);
+                t.g.store(tmp, old);
+                Ok(())
+            })?;
+            if !c.inst.dsts.is_empty() {
+                let old = self.g.load(tu, tmp);
+                out.push(self.lane_result(c, 0, old));
+            }
+            return Ok(Some(out));
+        }
         if typed.is_some() || store_format {
             let format = if i.enc == Enc::Mtbuf {
                 // the instruction's format overrides the resource's

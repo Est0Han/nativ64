@@ -2051,6 +2051,15 @@ it says otherwise.
      * Not verified: the real cs 1e32f251 (needs part 1), real hardware (only llvmpipe), the
        windowed scripted run of frames 565-700.
 
+### Additional integer atomics
+
+`buffer_atomic_or` uses `OpAtomicOr` on the same physical-storage-buffer address as
+raw buffer loads and stores (scalar offset, immediate, optional vector offset and
+index times stride). The whole dword must be in bounds and EXEC must enable the
+lane. `glc` returns the old dword; without it only memory changes. Scope is Device,
+with relaxed memory semantics, as for image atomics. Synthetic fixtures cover the
+address forms and returned data; their modules run through `spirv-val`.
+
 ## Open questions
 
 - Unverified ALU semantics (no hardware data, the table follows the ISA text / LLVM): sign of
