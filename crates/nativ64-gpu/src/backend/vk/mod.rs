@@ -20,6 +20,8 @@ mod mesh;
 #[cfg(test)]
 mod mesh_tests;
 mod pipeline;
+#[cfg(test)]
+mod pool_chunks_probe;
 mod present;
 mod profile;
 mod replay;
