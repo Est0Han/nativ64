@@ -99,6 +99,29 @@ pub fn set_keyboard_buttons(mask: u32) {
     KEYBOARD_BUTTONS.store(mask, Ordering::Relaxed);
 }
 
+/// Frames presented so far, set by the graphics side at each present (0 before the first).
+static PRESENTED_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Records the number of frames presented so far, for the input log.
+pub fn set_presented_frame(frame: u64) {
+    PRESENTED_FRAME.store(frame, Ordering::Relaxed);
+}
+
+fn presented_frame() -> u64 {
+    PRESENTED_FRAME.load(Ordering::Relaxed)
+}
+
+/// The log line of a button change: what was pressed and released, the script time and the
+/// presented frame, so a walk script can be timed against the screens.
+fn change_line(before: u32, after: u32, seconds: f64, frame: u64) -> String {
+    format!(
+        "nativ64: gamepad buttons {after:#x} (press {:#x}, release {:#x}) at {seconds:.2} s \
+         after the first query, presented frame {frame}",
+        after & !before,
+        before & !after
+    )
+}
+
 /// Scripted presses: (button mask, start seconds, duration seconds).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Script(Vec<(u32, f64, f64)>);
@@ -241,10 +264,11 @@ impl State {
                     buttons,
                     pad,
                 };
-                if history.last().is_none_or(|last| last.buttons != buttons) {
+                let before = history.last().map_or(0, |last| last.buttons);
+                if history.is_empty() || before != buttons {
                     eprintln!(
-                        "nativ64: gamepad buttons {buttons:#x} at {:.2} s after the first query",
-                        elapsed.as_secs_f64()
+                        "{}",
+                        change_line(before, buttons, elapsed.as_secs_f64(), presented_frame())
                     );
                 }
                 history.push(entry);
@@ -892,6 +916,22 @@ mod tests {
         let rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
             crate::xgameruntime::method(reading, 2);
         rel(reading)
+    }
+
+    #[test]
+    fn change_line_names_presses_releases_time_and_frame() {
+        assert_eq!(
+            change_line(A, A | DOWN, 31.256, 1834),
+            "nativ64: gamepad buttons 0x84 (press 0x80, release 0x0) at 31.26 s after the first \
+             query, presented frame 1834"
+        );
+        assert_eq!(
+            change_line(A | DOWN, DOWN, 32.0, 1900),
+            "nativ64: gamepad buttons 0x80 (press 0x0, release 0x4) at 32.00 s after the first \
+             query, presented frame 1900"
+        );
+        set_presented_frame(77);
+        assert_eq!(presented_frame(), 77);
     }
 
     #[test]

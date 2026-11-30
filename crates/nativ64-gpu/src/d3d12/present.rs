@@ -106,6 +106,7 @@ pub(crate) unsafe fn present_x(
     let count = plane.add(8).cast::<u32>().read_unaligned();
     let resources = plane.add(0x10).cast::<*mut *mut c_void>().read_unaligned();
     st.frames += 1;
+    nativ64::gameinput::set_presented_frame(st.frames);
     if st.ring.len() == RING {
         st.ring.pop_front();
     }
