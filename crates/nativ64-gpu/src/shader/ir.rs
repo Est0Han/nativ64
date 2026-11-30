@@ -1191,6 +1191,18 @@ fn fold(i: &Instr, srcs: &[Vec<Src>], scc_in: Option<Src>, code: &[u8]) -> Optio
             let r = ((all[0] as i32) >> (all[1] & 31)) as u32;
             Some(fold1(r, r != 0))
         }
+        // a bit reversal leaves SCC alone; the 64-bit form swaps the halves
+        ("s_brev_b32", _) => Some(Folded {
+            vals: vec![Src::Const(all[0].reverse_bits())],
+            scc: None,
+        }),
+        ("s_brev_b64", _) if all.len() == 2 => Some(Folded {
+            vals: vec![
+                Src::Const(all[1].reverse_bits()),
+                Src::Const(all[0].reverse_bits()),
+            ],
+            scc: None,
+        }),
         ("s_mul_i32", _) => Some(Folded {
             vals: vec![Src::Const(all[0].wrapping_mul(all[1]))],
             scc: None,

@@ -4010,6 +4010,27 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_sampler_word_built_by_a_bit_reversal_is_constant() {
+        // the compiler writes a high-bit S# word as the reversal of an inline constant
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre[4] = "s_brev_b32 s14, 40";
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])), None);
+        assert_eq!(
+            t.samplers,
+            [SamplerDesc::from_words([0x400, 0xc0_0000, 0x1400_0000, 0])]
+        );
+        // the 64-bit form reverses the pair: the low word is the reversed high one
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre[4] = "s_mov_b32 s15, 0";
+        pre[5] = "s_brev_b64 s[14:15], 40";
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])), None);
+        assert_eq!(
+            t.samplers,
+            [SamplerDesc::from_words([0x400, 0xc0_0000, 0, 0x1400_0000])]
+        );
+    }
+
+    #[test]
     fn a_sampler_neither_constant_nor_loaded_is_refused() {
         let mut pre = TEX_CONST_SAMPLER.to_vec();
         pre[2] = "s_mov_b32 s12, s8"; // a word of user data
