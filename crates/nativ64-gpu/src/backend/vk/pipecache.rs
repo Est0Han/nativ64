@@ -300,7 +300,7 @@ impl PipelineCache {
         });
         let theirs = shared.clone();
         let saver = std::thread::Builder::new()
-            .name("nativ64-pipecache".into())
+            .name("n64-pipecache".into())
             .spawn(move || theirs.run())
             .map_err(|e| log_once(format!("no pipeline cache saver thread: {e}")))
             .ok();

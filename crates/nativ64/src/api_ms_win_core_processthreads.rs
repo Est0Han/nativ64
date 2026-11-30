@@ -199,6 +199,11 @@ win32! {
     // Only threads that have not entered their start routine can be suspended.
     Native fn SuspendThread(h: usize) -> u32 { handles::suspend_thread(h) }
     Native fn SetThreadPriority(h: usize, p: i32) -> i32 { handles::set_priority(h, p) }
+    // Returns an HRESULT; the description only becomes the Linux thread name (15 ASCII chars).
+    Native fn SetThreadDescription(h: usize, desc: *const u16) -> i32 {
+        let text = unsafe { handles::name_w(desc) }.unwrap_or_default();
+        if handles::set_description(h, &text) { 0 } else { 0x8007_0006u32 as i32 }
+    }
     Native fn GetThreadPriority(h: usize) -> i32 { handles::get_priority(h) }
     Native fn SetThreadAffinityMask(h: usize, mask: usize) -> usize { handles::set_affinity(h, mask) }
     // `out` is a GROUP_AFFINITY (16 bytes).

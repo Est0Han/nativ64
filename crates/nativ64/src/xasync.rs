@@ -131,11 +131,11 @@ impl Port {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => {
-                std::thread::spawn(move || task.run(false));
+                spawn_named("n64-xtask", move || task.run(false));
             }
             Mode::Serialized => {
                 let port = self.clone();
-                std::thread::spawn(move || {
+                spawn_named("n64-xserial", move || {
                     let _one_at_a_time = lock(&port.serial);
                     task.run(false);
                 });
@@ -195,7 +195,7 @@ impl Queue {
         if delay_ms == 0 {
             port.submit(task);
         } else {
-            std::thread::spawn(move || {
+            spawn_named("n64-xdelay", move || {
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
                 port.submit(task);
             });
@@ -820,6 +820,14 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
 /// The provider's object for `QueryApiImpl`.
 pub fn query(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     (*api == PROVIDER && *iid == PROVIDER).then(|| new_object(&VTBL, &IIDS))
+}
+
+/// A detached thread with a Linux name (`top -H`); falls back to a panic like `thread::spawn`.
+fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(f)
+        .expect("failed to spawn thread");
 }
 
 #[cfg(test)]

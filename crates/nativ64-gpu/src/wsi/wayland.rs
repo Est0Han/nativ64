@@ -258,15 +258,17 @@ fn arm_close_exit(armed: &AtomicBool, grace: std::time::Duration) -> bool {
     if armed.swap(true, Ordering::SeqCst) {
         return false;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(grace);
-        let msg = b"nativ64: window closed\n";
-        // SAFETY: async-signal-safe write of a static buffer, then immediate process exit.
-        unsafe {
-            libc::write(2, msg.as_ptr().cast(), msg.len());
-            libc::_exit(0)
-        }
-    });
+    let _ = std::thread::Builder::new()
+        .name("n64-closetimer".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            let msg = b"nativ64: window closed\n";
+            // SAFETY: async-signal-safe write of a static buffer, then immediate process exit.
+            unsafe {
+                libc::write(2, msg.as_ptr().cast(), msg.len());
+                libc::_exit(0)
+            }
+        });
     true
 }
 

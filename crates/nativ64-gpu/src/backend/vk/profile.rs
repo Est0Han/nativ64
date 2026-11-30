@@ -532,7 +532,7 @@ pub(super) fn call(present: bool, first: Step) -> CallGuard {
     static WATCHER: OnceLock<()> = OnceLock::new();
     WATCHER.get_or_init(|| {
         let _ = std::thread::Builder::new()
-            .name("nativ64-gpu-watch".into())
+            .name("n64-gpu-watch".into())
             .spawn(watch);
     });
     CALL_KIND.store(present as u8, Relaxed);

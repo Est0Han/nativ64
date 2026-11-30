@@ -318,7 +318,10 @@ fn detile_with(
                 if y0 + n == rows {
                     job.run(y0, n, layer, band);
                 } else {
-                    s.spawn(move || job.run(y0, n, layer, band));
+                    let _ = std::thread::Builder::new()
+                        .name("n64-detile".into())
+                        .spawn_scoped(s, move || job.run(y0, n, layer, band))
+                        .map_err(|_| unreachable!("thread spawn failed"));
                 }
                 y0 += n;
             }
