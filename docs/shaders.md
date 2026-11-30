@@ -930,6 +930,15 @@ record's LDS size (compute later).
   it writes depth, `EarlyFragmentTests` from `DB_SHADER_CONTROL`, later), CS → `GLCompute`
   (later). Wave64 and wave32 translate the same; the wave size only sizes masks.
 
+**f16 compares.** `v_cmp_*_f16` and `v_cmpx_*_f16` in VOPC/VOP3 widen the low half
+with `UnpackHalf2x16`, then use the f32 ordered/unordered predicates, with abs/neg after
+widening. Inline float selectors are narrowed from the IR's f32 constants first; registers
+and literals retain raw half bits. SDWA selects the high word when requested. LLVM gfx1013
+accepts those SDWA forms but rejects VOP3 `op_sel` on these compares. `class_f16` instead
+classifies the half bits directly, retaining subnormal and signalling/quiet NaN classes
+(AMD RDNA2 section 12.9). Synthetic fixtures cover every predicate and class in both
+encodings, cmpx EXEC, modifiers, inline/literal inputs, zeros, infinities and subnormals.
+
 ## Validation and cache
 
 - **Tests**: every translation test runs `spirv-val --target-env vulkan1.2` when it is in

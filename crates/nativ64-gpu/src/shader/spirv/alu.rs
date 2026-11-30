@@ -7,7 +7,7 @@
 //! tested on the CPU are the semantics of the emitted code. `Dry` runs the table with no
 //! values, to ask whether an opcode is supported.
 
-use crate::shader::gfx10::{Enc, Instr, Mods, Sdwa};
+use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
 use crate::shader::ir::{Inst, Reg, Src};
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
@@ -704,7 +704,18 @@ impl<K: Backend> X<'_, K> {
 
     /// Source `i` as a float: abs then neg applied.
     fn fsrc(&mut self, i: usize) -> R<K::V> {
-        let mut a = self.v(i)?;
+        self.float_src(i, false)
+    }
+
+    /// Widen the selected f16 before applying float modifiers. `half_src` selects the SDWA
+    /// word; GFX10 f16 compares have no VOP3 op_sel (LLVM gfx1013).
+    fn float_src(&mut self, i: usize, half: bool) -> R<K::V> {
+        let mut a = if half {
+            let bits = self.half_src(i)?;
+            self.b.unpack_half(bits)
+        } else {
+            self.v(i)?
+        };
         let mods = self.mods;
         if mods.abs >> i & 1 != 0 {
             let m = self.k(ABS);
@@ -715,6 +726,37 @@ impl<K: Backend> X<'_, K> {
             a = self.b.ibin(IBin::Xor, a, m);
         }
         Ok(a)
+    }
+
+    fn half_src(&mut self, i: usize) -> R<K::V> {
+        let o = self.src(i, 0)?;
+        let mut a = self.as_v(o);
+        // IR stores inline float selectors as f32 bits. Register values and literals
+        // instead carry the raw half bits, even if SSA has folded them to a constant.
+        let inline = self
+            .i
+            .info
+            .slots
+            .iter()
+            .zip(&self.i.operands)
+            .filter(|(slot, _)| matches!(slot, Slot::Src0(_) | Slot::Src1(_) | Slot::VSrc1(_)))
+            .nth(i)
+            .is_some_and(|(_, op)| {
+                matches!(
+                    op,
+                    Operand::Reg {
+                        code: 240..=248,
+                        ..
+                    }
+                )
+            });
+        if inline {
+            a = self.b.pack_half(a);
+        }
+        Ok(match self.i.sdwa {
+            Some(sd) if i < 2 => self.sdwa_src(a, sd, i),
+            _ => a,
+        })
     }
 
     fn imp(&self, r: Reg) -> Option<Opd<K>> {
@@ -1018,26 +1060,31 @@ impl<K: Backend> X<'_, K> {
         self.ib(IBin::Or, r, sign)
     }
 
-    fn cmp_class(&mut self, a: K::V, mask: K::V) -> K::B {
-        let e = self.shr_k(a, 23);
-        let e = self.and_k(e, 0xff);
-        let m = self.and_k(a, 0x7f_ffff);
+    fn cmp_class(&mut self, a: K::V, mask: K::V, half: bool) -> K::B {
+        let (mantissa, exponent, sign) = if half {
+            (10, 31, 0x8000)
+        } else {
+            (23, 255, SIGN)
+        };
+        let e = self.shr_k(a, mantissa);
+        let e = self.and_k(e, exponent);
+        let m = self.and_k(a, (1 << mantissa) - 1);
         let neg = {
-            let s = self.and_k(a, SIGN);
+            let s = self.and_k(a, sign);
             let z = self.k(0);
             self.ic(ICmp::Ne, s, z)
         };
         let zero = self.k(0);
-        let e255 = self.ick(ICmp::Eq, e, 255);
+        let emax = self.ick(ICmp::Eq, e, exponent);
         let e0 = self.ick(ICmp::Eq, e, 0);
         let m0 = self.ic(ICmp::Eq, m, zero);
         let m_nz = self.b.bnot(m0);
-        let nan = self.b.band(e255, m_nz);
+        let nan = self.b.band(emax, m_nz);
         let quiet = {
-            let q = self.and_k(m, 0x40_0000);
+            let q = self.and_k(m, 1 << (mantissa - 1));
             self.ic(ICmp::Ne, q, zero)
         };
-        let inf = self.b.band(e255, m0);
+        let inf = self.b.band(emax, m0);
         let z = self.b.band(e0, m0);
         let den = self.b.band(e0, m_nz);
         // bit index: nan 0 (signalling) / 1 (quiet); negative 2 inf, 3 normal, 4 denormal,
@@ -1825,14 +1872,32 @@ impl<K: Backend> X<'_, K> {
             Some(r) => r,
             None => return Ok(None),
         };
-        if rest == "class_f32" {
-            let a = self.fsrc(0)?;
-            let mask = self.v(1)?;
-            return Ok(Some(Res::b(self.cmp_class(a, mask))));
+        if rest == "class_f16" || rest == "class_f32" {
+            let half = rest == "class_f16";
+            let a = if half {
+                if self.mods.opsel != 0 {
+                    return Err(self.un());
+                }
+                let mut a = self.half_src(0)?;
+                if self.mods.abs & 1 != 0 {
+                    a = self.and_k(a, 0x7fff);
+                }
+                if self.mods.neg & 1 != 0 {
+                    a = self.ibk(IBin::Xor, a, 0x8000);
+                }
+                a
+            } else {
+                self.fsrc(0)?
+            };
+            let mask = if half { self.half_src(1)? } else { self.v(1)? };
+            return Ok(Some(Res::b(self.cmp_class(a, mask, half))));
         }
         let (op, ty) = rest.split_once('_').ok_or_else(|| self.un())?;
         let c = match ty {
-            "f32" => {
+            "f16" | "f32" => {
+                if ty == "f16" && self.mods.opsel != 0 {
+                    return Err(self.un());
+                }
                 if op == "f" || op == "tru" {
                     let c = self.b.kb(op == "tru");
                     return Ok(Some(Res::b(c)));
@@ -1854,7 +1919,10 @@ impl<K: Backend> X<'_, K> {
                     "nlt" => FCmp::UGe,
                     _ => return Err(self.un()),
                 };
-                let (a, b) = (self.fsrc(0)?, self.fsrc(1)?);
+                let (a, b) = (
+                    self.float_src(0, ty == "f16")?,
+                    self.float_src(1, ty == "f16")?,
+                );
                 self.fc(o, a, b)
             }
             "i32" | "u32" | "i16" | "u16" => {

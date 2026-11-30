@@ -1428,6 +1428,186 @@ fn float_compares() {
 }
 
 #[test]
+fn half_float_compares() {
+    let table = [
+        ("f", [0, 0, 0, 0, 0]),
+        ("lt", [1, 0, 0, 0, 0]),
+        ("eq", [0, 0, 1, 0, 0]),
+        ("le", [1, 0, 1, 0, 0]),
+        ("gt", [0, 1, 0, 0, 0]),
+        ("lg", [1, 1, 0, 0, 0]),
+        ("ge", [0, 1, 1, 0, 0]),
+        ("o", [1, 1, 1, 0, 0]),
+        ("u", [0, 0, 0, 1, 1]),
+        ("nge", [1, 0, 0, 1, 1]),
+        ("nlg", [0, 0, 1, 1, 1]),
+        ("ngt", [1, 0, 1, 1, 1]),
+        ("nle", [0, 1, 0, 1, 1]),
+        ("neq", [1, 1, 0, 1, 1]),
+        ("nlt", [0, 1, 1, 1, 1]),
+        ("tru", [1, 1, 1, 1, 1]),
+    ];
+    // 1 < 2, 2 > 1, equality, quiet NaN, signalling NaN. The unused high halves
+    // carry contradictory values (NaNs and zero), so a dword/f32 comparison cannot pass.
+    let pairs = [
+        (0x7e00_3c00, 0x0000_4000),
+        (0x0000_4000, 0x7e00_3c00),
+        (0x7e00_3c00, 0x0000_3c00),
+        (0x0000_7e00, 0x7e00_3c00),
+        (0x7e00_3c00, 0x0000_7c01),
+    ];
+    for (op, truth) in table {
+        for (asm, dst) in [
+            (format!("v_cmp_{op}_f16 vcc_lo, v0, v1"), VCC),
+            (format!("v_cmp_{op}_f16_e64 s2, v0, v1"), S2),
+            (format!("v_cmpx_{op}_f16 v0, v1"), EXEC),
+            (format!("v_cmpx_{op}_f16_e64 v0, v1"), EXEC),
+        ] {
+            let fun = func(&[&asm]);
+            let s = structure(&fun).unwrap();
+            let p = translate(&fun, &s).unwrap();
+            validate(&p.words);
+            let run = runner(&p);
+            for ((a, b), expected) in pairs.into_iter().zip(truth) {
+                let ins = [(V0, a), (V1, b)];
+                let out = interp(&fun, &s, &ins).unwrap();
+                assert_eq!(get(&out, dst), expected, "{asm}: {a:#x}, {b:#x}");
+                on_gpu(&run, &p, &[&asm], &ins, &out);
+            }
+        }
+    }
+}
+
+#[test]
+fn half_float_compare_classes() {
+    // Class bits 0..9: sNaN, qNaN, -inf, -normal, -subnormal, -0,
+    // +0, +subnormal, +normal, +inf. Widening first would lose the subnormal class.
+    let values = [
+        0x7c01, 0x7e00, 0xfc00, 0xbc00, 0x8001, 0x8000, 0, 1, 0x3c00, 0x7c00,
+    ];
+    for (asm, dst) in [
+        ("v_cmp_class_f16 vcc_lo, v0, v1", VCC),
+        ("v_cmp_class_f16_e64 s2, v0, v1", S2),
+        ("v_cmpx_class_f16 v0, v1", EXEC),
+        ("v_cmpx_class_f16_e64 v0, v1", EXEC),
+    ] {
+        let fun = func(&[asm]);
+        let s = structure(&fun).unwrap();
+        let p = translate(&fun, &s).unwrap();
+        validate(&p.words);
+        let run = runner(&p);
+        for (class, value) in values.into_iter().enumerate() {
+            for mask in [0, 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 0x3ff, 0xffff_fc00] {
+                let ins = [(V0, 0x7e00_0000 | value), (V1, mask)];
+                let out = interp(&fun, &s, &ins).unwrap();
+                assert_eq!(
+                    get(&out, dst),
+                    (mask >> class) & 1,
+                    "{asm}: {value:#x}, {mask:#x}"
+                );
+                on_gpu(&run, &p, &[asm], &ins, &out);
+            }
+        }
+    }
+    check(
+        &["v_cmp_class_f16_e64 s2, 1.0, v1"],
+        &[(&[(V1, 1 << 8)], &[(S2, 1)]), (&[(V1, 1 << 6)], &[(S2, 0)])],
+    );
+    // The inline 1/(2*pi) selector is 0x3118 as f16; class masks use its bits too.
+    check(
+        &["v_cmp_class_f16_e64 s2, v0, 0.15915494"],
+        &[(&[(V0, 0x8001)], &[(S2, 1)]), (&[(V0, 0x7c01)], &[(S2, 0)])],
+    );
+}
+
+#[test]
+fn half_float_compare_operands_and_exec() {
+    check(
+        &["v_cmp_lt_f16 vcc_lo, v0, v1"],
+        &[
+            (&[(V0, 0x8000), (V1, 0)], &[(VCC, 0)]),      // signed zeros
+            (&[(V0, 0xfc00), (V1, 0x7c00)], &[(VCC, 1)]), // infinities
+            (&[(V0, 0x7c00), (V1, 0x7c00)], &[(VCC, 0)]),
+            (&[(V0, 0xc000), (V1, 0xbc00)], &[(VCC, 1)]), // -2 < -1
+            (&[(V0, 0x8001), (V1, 0x8000)], &[(VCC, 1)]), // negative subnormal
+            (&[(V0, 0), (V1, 1)], &[(VCC, 1)]),           // positive subnormal
+        ],
+    );
+    check(
+        &["v_cmp_class_f16_e64 s2, -v0, v1"],
+        &[
+            (&[(V0, 0x8001), (V1, 1 << 7)], &[(S2, 1)]),
+            (&[(V0, 0), (V1, 1 << 5)], &[(S2, 1)]),
+        ],
+    );
+    check(
+        &["v_cmp_class_f16_e64 s2, |v0|, v1"],
+        &[(&[(V0, 0xfc00), (V1, 1 << 9)], &[(S2, 1)])],
+    );
+    check(
+        &["v_cmp_eq_f16 vcc_lo, v0, v1"],
+        &[(&[(V0, 0x8000), (V1, 0)], &[(VCC, 1)])],
+    );
+    check(
+        &["v_cmp_lt_f16_e64 s2, -v0, |v1|"],
+        &[
+            (&[(V0, 0xc000), (V1, 0xc200)], &[(S2, 1)]), // 2 < 3
+            (&[(V0, 0x4000), (V1, 0x4200)], &[(S2, 1)]), // -2 < 3
+            (&[(V0, 0xc000), (V1, 0x3c00)], &[(S2, 0)]),
+        ],
+    );
+    check(
+        &["v_cmp_eq_f16_sdwa vcc_lo, v0, v1 src0_sel:WORD_1 src1_sel:WORD_0"],
+        &[
+            (&[(V0, 0x4000_3c00), (V1, 0x7e00_4000)], &[(VCC, 1)]),
+            (&[(V0, 0x3c00_4000), (V1, 0x7e00_4000)], &[(VCC, 0)]),
+        ],
+    );
+    check(
+        &["v_cmp_lt_f16_sdwa vcc_lo, -|v0|, v1 src0_sel:WORD_1 src1_sel:WORD_1"],
+        &[(&[(V0, 0xc200_7e00), (V1, 0xc000_7e00)], &[(VCC, 1)])],
+    );
+    for asm in [
+        "v_cmp_lt_f16 vcc_lo, 1.0, v1",
+        "v_cmp_lt_f16_e64 s2, v0, 2.0",
+        "v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD_0",
+    ] {
+        let dst = if asm.contains("e64") { S2 } else { VCC };
+        check(&[asm], &[(&[(V0, 0x3c00), (V1, 0x4000)], &[(dst, 1)])]);
+    }
+    check(
+        &["v_cmp_lt_f16 vcc_lo, 0x3555, v1"],
+        &[(&[(V1, 0x3c00)], &[(VCC, 1)])],
+    );
+    for asm in ["v_cmpx_lt_f16 v0, v1", "v_cmpx_lt_f16_e64 v0, v1"] {
+        check(
+            &[asm, "v_mov_b32 v3, 1.0"],
+            &[
+                (
+                    &[(V0, 0x3c00), (V1, 0x4000), (V3, 7)],
+                    &[(EXEC, 1), (V3, f(1.0))],
+                ),
+                (
+                    &[(V0, 0x4000), (V1, 0x3c00), (V3, 7)],
+                    &[(EXEC, 0), (V3, 7)],
+                ),
+            ],
+        );
+    }
+    check(
+        &["[w64] v_cmp_lt_f16 vcc, v0, v1"],
+        &[(&[(V0, 0x3c00), (V1, 0x4000)], &[(VCC, 1), (Reg::VccHi, 1)])],
+    );
+    check(
+        &["[w64] v_cmpx_lt_f16_e64 v0, v1"],
+        &[(
+            &[(V0, 0x4000), (V1, 0x3c00)],
+            &[(EXEC, 0), (Reg::ExecHi, 0)],
+        )],
+    );
+}
+
+#[test]
 fn integer_compares_and_class() {
     let pairs: [(u32, u32); 5] = [(1, 2), (2, 1), (5, 5), (0xffff_ffff, 1), (1, 0xffff_ffff)];
     type Cmp = fn(u32, u32) -> bool;

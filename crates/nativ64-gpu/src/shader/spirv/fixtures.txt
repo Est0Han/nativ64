@@ -675,3 +675,85 @@ fa02047e0111015f	[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf
 0f0000f802030405	exp mrt0, v2, v3, v4, v5
 1f0800f802030405	exp mrt1, v2, v3, v4, v5 done
 2f0800f802030405	exp mrt2, v2, v3, v4, v5 done
+0003907d	v_cmp_f_f16 vcc_lo, v0, v1
+0200c8d400030202	v_cmp_f_f16_e64 s2, v0, v1
+0003b07d	v_cmpx_f_f16 v0, v1
+7e00d8d400030202	v_cmpx_f_f16_e64 v0, v1
+0003927d	v_cmp_lt_f16 vcc_lo, v0, v1
+0200c9d400030202	v_cmp_lt_f16_e64 s2, v0, v1
+0003b27d	v_cmpx_lt_f16 v0, v1
+7e00d9d400030202	v_cmpx_lt_f16_e64 v0, v1
+0003947d	v_cmp_eq_f16 vcc_lo, v0, v1
+0200cad400030202	v_cmp_eq_f16_e64 s2, v0, v1
+0003b47d	v_cmpx_eq_f16 v0, v1
+7e00dad400030202	v_cmpx_eq_f16_e64 v0, v1
+0003967d	v_cmp_le_f16 vcc_lo, v0, v1
+0200cbd400030202	v_cmp_le_f16_e64 s2, v0, v1
+0003b67d	v_cmpx_le_f16 v0, v1
+7e00dbd400030202	v_cmpx_le_f16_e64 v0, v1
+0003987d	v_cmp_gt_f16 vcc_lo, v0, v1
+0200ccd400030202	v_cmp_gt_f16_e64 s2, v0, v1
+0003b87d	v_cmpx_gt_f16 v0, v1
+7e00dcd400030202	v_cmpx_gt_f16_e64 v0, v1
+00039a7d	v_cmp_lg_f16 vcc_lo, v0, v1
+0200cdd400030202	v_cmp_lg_f16_e64 s2, v0, v1
+0003ba7d	v_cmpx_lg_f16 v0, v1
+7e00ddd400030202	v_cmpx_lg_f16_e64 v0, v1
+00039c7d	v_cmp_ge_f16 vcc_lo, v0, v1
+0200ced400030202	v_cmp_ge_f16_e64 s2, v0, v1
+0003bc7d	v_cmpx_ge_f16 v0, v1
+7e00ded400030202	v_cmpx_ge_f16_e64 v0, v1
+00039e7d	v_cmp_o_f16 vcc_lo, v0, v1
+0200cfd400030202	v_cmp_o_f16_e64 s2, v0, v1
+0003be7d	v_cmpx_o_f16 v0, v1
+7e00dfd400030202	v_cmpx_o_f16_e64 v0, v1
+0003d07d	v_cmp_u_f16 vcc_lo, v0, v1
+0200e8d400030202	v_cmp_u_f16_e64 s2, v0, v1
+0003f07d	v_cmpx_u_f16 v0, v1
+7e00f8d400030202	v_cmpx_u_f16_e64 v0, v1
+0003d27d	v_cmp_nge_f16 vcc_lo, v0, v1
+0200e9d400030202	v_cmp_nge_f16_e64 s2, v0, v1
+0003f27d	v_cmpx_nge_f16 v0, v1
+7e00f9d400030202	v_cmpx_nge_f16_e64 v0, v1
+0003d47d	v_cmp_nlg_f16 vcc_lo, v0, v1
+0200ead400030202	v_cmp_nlg_f16_e64 s2, v0, v1
+0003f47d	v_cmpx_nlg_f16 v0, v1
+7e00fad400030202	v_cmpx_nlg_f16_e64 v0, v1
+0003d67d	v_cmp_ngt_f16 vcc_lo, v0, v1
+0200ebd400030202	v_cmp_ngt_f16_e64 s2, v0, v1
+0003f67d	v_cmpx_ngt_f16 v0, v1
+7e00fbd400030202	v_cmpx_ngt_f16_e64 v0, v1
+0003d87d	v_cmp_nle_f16 vcc_lo, v0, v1
+0200ecd400030202	v_cmp_nle_f16_e64 s2, v0, v1
+0003f87d	v_cmpx_nle_f16 v0, v1
+7e00fcd400030202	v_cmpx_nle_f16_e64 v0, v1
+0003da7d	v_cmp_neq_f16 vcc_lo, v0, v1
+0200edd400030202	v_cmp_neq_f16_e64 s2, v0, v1
+0003fa7d	v_cmpx_neq_f16 v0, v1
+7e00fdd400030202	v_cmpx_neq_f16_e64 v0, v1
+0003dc7d	v_cmp_nlt_f16 vcc_lo, v0, v1
+0200eed400030202	v_cmp_nlt_f16_e64 s2, v0, v1
+0003fc7d	v_cmpx_nlt_f16 v0, v1
+7e00fed400030202	v_cmpx_nlt_f16_e64 v0, v1
+0003de7d	v_cmp_tru_f16 vcc_lo, v0, v1
+0200efd400030202	v_cmp_tru_f16_e64 s2, v0, v1
+0003fe7d	v_cmpx_tru_f16 v0, v1
+7e00ffd400030202	v_cmpx_tru_f16_e64 v0, v1
+0202c9d400030222	v_cmp_lt_f16_e64 s2, -v0, |v1|
+f202927d	v_cmp_lt_f16 vcc_lo, 1.0, v1
+0200c9d400e90102	v_cmp_lt_f16_e64 s2, v0, 2.0
+ff02927d55350000	v_cmp_lt_f16 vcc_lo, 0x3555, v1
+f902947d00000504	v_cmp_eq_f16_sdwa vcc_lo, v0, v1 src0_sel:WORD_1 src1_sel:WORD_0
+f902927d00003505	v_cmp_lt_f16_sdwa vcc_lo, -|v0|, v1 src0_sel:WORD_1 src1_sel:WORD_1
+0003927d	[w64] v_cmp_lt_f16 vcc, v0, v1
+7e00d9d400030202	[w64] v_cmpx_lt_f16_e64 v0, v1
+00031e7d	v_cmp_class_f16 vcc_lo, v0, v1
+02008fd400030202	v_cmp_class_f16_e64 s2, v0, v1
+00033e7d	v_cmpx_class_f16 v0, v1
+7e009fd400030202	v_cmpx_class_f16_e64 v0, v1
+f202067e	v_mov_b32 v3, 1.0
+02008fd4f2020202	v_cmp_class_f16_e64 s2, 1.0, v1
+02008fd400f10102	v_cmp_class_f16_e64 s2, v0, 0.15915494
+02008fd400030222	v_cmp_class_f16_e64 s2, -v0, v1
+02018fd400030202	v_cmp_class_f16_e64 s2, |v0|, v1
+f902927df2008404	v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD_0
