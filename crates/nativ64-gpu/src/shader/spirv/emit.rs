@@ -1132,6 +1132,11 @@ impl Tr<'_> {
                 _ => None,
             };
             match lane_use {
+                Some(LaneUse::MaskDword) => {
+                    let bit = self.mask_bit(&srcs[0]);
+                    let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
+                    wave = Wave::Result(Opd::V(self.g.select(bit, ones, zero)));
+                }
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let r = match lane_use {

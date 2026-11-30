@@ -523,6 +523,10 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   `QuadBroadcast`, `QuadSwap`, or a select over broadcasts on the host lane's low two bits.
   Helper invocations get no special handling beyond what the host's quad operations give
   **[unverified on a device]**.
+- **Uniform mask dwords read as numbers**. `v_mov_b32` may copy a mask proven uniform over
+  every bit of its dword (for example `s_cselect_b32 ..., -1, 0` on a scalar condition).
+  Materialize `0xffffffff` or zero, rather than the lane's boolean as 1 or zero. An
+  EXEC-derived mask or a vector comparison still needs its other bits and stays refused.
 - **Masks as data** (item 7). `s_bcnt1` = ballot bit count; `s_ff1` read only by `v_readlane` =
   `BallotFindLSB` then `Shuffle`; `v_mbcnt` of a mask = exclusive ballot count; `s_cmp_eq/lg`
   of a mask with zero or with a mask = `Any` / `All`. In a program that reads the console lane

@@ -485,7 +485,8 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                 let mut ok = true;
                 for s in ins {
                     match s {
-                        Src::Const(_) | Src::Undef => {}
+                        Src::Const(c) if c == 0 || c == u32::MAX => {}
+                        Src::Undef => {}
                         Src::Val(v) => match m.uniform.get(&v) {
                             Some(None) => {}
                             Some(Some(r)) => match over {

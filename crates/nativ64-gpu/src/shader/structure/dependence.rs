@@ -60,7 +60,8 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
     match u {
         // the lane's own value, its own variables, its console index, or its quad (four
         // lanes of one subgroup on every host); `Copy` was proved uniform
-        LaneUse::Copy
+        LaneUse::MaskDword
+        | LaneUse::Copy
         | LaneUse::Waterfall
         | LaneUse::SlotWrite { .. }
         | LaneUse::SlotRead { .. }

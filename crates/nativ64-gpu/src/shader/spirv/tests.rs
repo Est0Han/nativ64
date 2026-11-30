@@ -152,6 +152,10 @@ fn lane_inst(
         .map(|&(r, d)| Ok((r, rd(&st.env, d)?)))
         .collect::<Result<Vec<_>, SpirvError>>()?;
     let mut wave = Wave::None;
+    if s.masks.lanes.get(&i.instr.at) == Some(&LaneUse::MaskDword) {
+        let bit = as_u32(srcs[0][0]) != 0;
+        wave = Wave::Result(Opd::V(if bit { u32::MAX } else { 0 }));
+    }
     match swap {
         Some(Swap::Result(x)) => wave = Wave::Result(Opd::V(x)),
         Some(Swap::Source(x)) => {
@@ -2335,6 +2339,57 @@ fn a_probe_has_no_lane_index_in_a_vertex_or_pixel_program() {
         Err(Unsupported { chunk: 7, op }) => assert!(op.contains("lane index"), "{op}"),
         r => panic!("{:?}", r.map(|_| ())),
     }
+}
+
+#[test]
+fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "v_mov_b32 v1, s2",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    assert_eq!(lane_uses(&lines), [LaneUse::MaskDword]);
+    assert!(crate::shader::structure::wave_dependence(&fun, &st).is_none());
+    module_of(&fun).unwrap();
+    for (a, b, expected) in [(9, 8, u32::MAX), (8, 9, 0)] {
+        for host in [4, 8, 32] {
+            for out in lock(&fun, &st, 32, host, |_| {
+                vec![(Reg::S(0), a), (Reg::S(1), b)]
+            }) {
+                assert_eq!(get(&out, Reg::V(1)), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lane_mask_copied_to_a_vgpr_still_needs_its_other_bits() {
+    // A vector comparison and an EXEC-derived word can have different bits in one dword.
+    assert_eq!(
+        first_cross_lane(&["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo",]),
+        "v_mov_b32"
+    );
+    assert_eq!(
+        first_cross_lane(&[
+            "s_cmp_gt_u32 s0, s1",
+            "s_cselect_b32 s2, -1, 0",
+            "s_and_b32 s2, exec_lo, s2",
+            "v_mov_b32 v1, s2",
+        ]),
+        "v_mov_b32"
+    );
+    // a partial constant mask is not all-ones or all-zeros: no uniform expansion
+    assert_eq!(
+        first_cross_lane(&[
+            "s_cmp_gt_u32 s0, s1",
+            "s_cselect_b32 s2, -1, 0",
+            "s_and_b32 s3, s2, 0xffff",
+            "v_cndmask_b32 v0, v1, v2, s3",
+            "v_mov_b32 v1, s3",
+        ]),
+        "v_mov_b32"
+    );
 }
 
 #[test]

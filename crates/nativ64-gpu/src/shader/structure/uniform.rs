@@ -13,6 +13,8 @@ use crate::shader::ir::{BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
 /// What the emitter does with a wave instruction the structurer accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneUse {
+    /// A mask uniform over every bit of its dword, read by `v_mov_b32` as 0 or -1.
+    MaskDword,
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -575,6 +577,12 @@ pub(super) fn lane_use(
         return None;
     }
     let src = |k: usize| inst.srcs.get(k).and_then(|v| v.first()).copied();
+    if n == "v_mov_b32"
+        && matches!(src(0), Some(Src::Val(v)) if m.masks.contains(&v)
+            && m.uniform.get(&v) == Some(&None))
+    {
+        return Some(LaneUse::MaskDword);
+    }
     let lane_of = |s: Option<Src>| match s {
         Some(Src::Const(c)) => Some((c & if f.wave32 { 31 } else { 63 }) as u8),
         _ => None,
