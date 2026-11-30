@@ -436,9 +436,9 @@ enum Rec {
     /// A buffer view whose memory translated: the record.
     /// With the title address span it points into.
     Buffer([u8; RECORD], (u64, u64)),
-    /// A sampled texture view: the record.
+    /// A sampled or unordered texture view: the numeric metadata record.
     Texture([u8; RECORD]),
-    /// Kind 0: neither (unordered texture views and samplers).
+    /// Kind 0: neither (samplers or unsupported views).
     None,
     /// A buffer view whose memory does not translate (yet).
     Retry,
@@ -480,22 +480,25 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
     }
 }
 
-/// `(dxgi format, image descriptor words 1 to 3)` of a sampled view of a 2D, 3D or cube
-/// texture: word 1 bits 30-31 and word 2 bits 0-11 are the width - 1, word 2 bits 14-27 the
-/// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (9 2D,
-/// 10 3D, 11 cube, 13 2D array) **[unverified]**: the public `SQ_IMG_RSRC_WORD*` layout; the
-/// other bits (format, swizzle, tiling) are 0.
+/// `(dxgi format, image descriptor words 1 to 3)` of a 1D, 2D, 3D or cube
+/// texture view: word 1 bits 30-31 and word 2 bits 0-13 are the width - 1, word 2 bits 14-29 the
+/// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (8 1D, 9 2D,
+/// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts documented in
+/// VIctory-mirror `victory-shader/src/emit/mod.rs`, matching the corpus's 16-bit extracts;
+/// xcl-mirror `gpu/desc.rs` has the narrower generic GFX10 dimension fields. Other bits
+/// (native address, format, swizzle, tiling) are opaque and numeric reads are refused.
 fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
-    let (rd, desc) = match view {
-        View::Shader(res, desc) => (info_of_checked(*res as *mut _)?.0, *desc),
-        View::Placed(false, rd, vd) => {
+    let (rd, desc, unordered) = match view {
+        View::Shader(res, desc) => (info_of_checked(*res as *mut _)?.0, *desc, false),
+        View::Unordered(res, _, desc) => (info_of_checked(*res as *mut _)?.0, *desc, true),
+        View::Placed(unordered, rd, vd) => {
             let mut w = [0u32; 10];
             w.copy_from_slice(&vd[..10]);
-            (placed_desc(rd), (w[1] != 0).then_some(w))
+            (placed_desc(rd), (w[1] != 0).then_some(w), *unordered)
         }
         _ => return None,
     };
-    if rd.dimension != TEXTURE2D && rd.dimension != TEXTURE3D {
+    if !matches!(rd.dimension, TEXTURE1D | TEXTURE2D | TEXTURE3D) {
         return None;
     }
     let mips = mip_count(&rd).max(1);
@@ -503,21 +506,30 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
         None => {
             let ty = match (rd.dimension, rd.depth_or_array_size) {
                 (TEXTURE3D, _) => 10,
+                (TEXTURE1D, 0 | 1) => 8,
+                (TEXTURE1D, _) => 12,
                 (_, 0 | 1) => 9,
                 _ => 13,
             };
-            (rd.format, ty, 0, mips)
+            (rd.format, ty, 0, if unordered { 1 } else { mips })
         }
         // `{format, view dimension, mapping, most detailed mip, mip levels, ...}`
         Some(w) => {
             let ty = match w[1] {
+                2 => 8,
+                3 => 12,
                 4 => 9,
                 5 => 13,
                 8 => 10,
-                9 | 10 => 11,
+                9 | 10 if !unordered => 11,
                 _ => return None,
             };
-            (w[0], ty, w[3].min(mips - 1), w[4])
+            if unordered {
+                // UAV: format, dimension, mip slice, then any array/depth range.
+                (w[0], ty, w[2].min(mips - 1), 1)
+            } else {
+                (w[0], ty, w[3].min(mips - 1), w[4])
+            }
         }
     };
     let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
@@ -527,12 +539,13 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
         format,
         [
             (width & 3) << 30,
-            (width >> 2 & 0xfff) | (height & 0x3fff) << 14,
+            (width >> 2 & 0x3fff) | (height & 0xffff) << 14,
             (base & 0xf) << 12 | (last & 0xf) << 16 | ty << 28,
         ],
     ))
 }
 
+const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
 const TEXTURE3D: u32 = 4;
 
@@ -848,12 +861,80 @@ mod tests {
         let view = View::Shader(res, Some([28, 4, 0x1688, 2, u32::MAX, 0, 0, 0, 0, 0]));
         let (format, w) = texture_words(&view).unwrap();
         assert_eq!(format, 28);
-        let width = (w[0] >> 30 | (w[1] & 0xfff) << 2) + 1;
-        let height = (w[1] >> 14 & 0x3fff) + 1;
+        let width = (w[0] >> 30 | (w[1] & 0x3fff) << 2) + 1;
+        let height = (w[1] >> 14 & 0xffff) + 1;
         assert_eq!((width, height), (1920, 1080));
         assert_eq!((w[2] >> 12 & 0xf, w[2] >> 16 & 0xf, w[2] >> 28), (2, 10, 9));
         // a buffer is not a texture
         assert_eq!(texture_words(&View::Constant(0x1000, 16)), None);
+    }
+
+    #[test]
+    fn console_texture_dimensions_keep_all_sixteen_bits() {
+        // Metadata encoding only: this does not create an image beyond device limits.
+        for (width, height) in [(1, 1), (16384, 16384), (65536, 65536)] {
+            let res = texture_with(width, height, 1);
+            let (_, w) = texture_words(&View::Shader(res, None)).unwrap();
+            assert_eq!(u64::from(((w[1] & 0x3fff) << 2 | w[0] >> 30) + 1), width);
+            assert_eq!(((w[1] >> 14) & 0xffff) + 1, height);
+            if width == 65536 {
+                assert_eq!(w[1], 0x3fff_ffff);
+            }
+        }
+    }
+
+    #[test]
+    fn one_dimensional_texture_views_have_numeric_size_records() {
+        let rd = crate::d3d12::resource::ResourceDesc {
+            dimension: TEXTURE1D,
+            alignment: 0,
+            width: 513,
+            height: 1,
+            depth_or_array_size: 4,
+            mip_levels: 10,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let res = resource_at(0x1000, rd);
+        for (desc, kind) in [
+            (None, 12),
+            (Some([28, 2, 0x1688, 2, 3, 0, 0, 0, 0, 0]), 8),
+            (Some([28, 3, 0x1688, 2, 3, 1, 2, 0, 0, 0]), 12),
+        ] {
+            let (_, w) = texture_words(&View::Shader(res, desc)).unwrap();
+            assert_eq!(((w[1] & 0x3fff) << 2 | w[0] >> 30) + 1, 513);
+            assert_eq!(w[1] >> 14 & 0xffff, 0);
+            assert_eq!(w[2] >> 28, kind);
+            if desc.is_some() {
+                assert_eq!(w[2] & 0xff000, 0x42000);
+            }
+        }
+    }
+
+    #[test]
+    fn unordered_texture_size_records_keep_the_selected_mip() {
+        let res = texture_with(1024, 256, 11);
+        for (desc, levels) in [(None, 0), (Some([28, 4, 3, 0, 0, 0, 0, 0, 0, 0]), 0x33000)] {
+            let (_, w) = texture_words(&View::Unordered(res, 0, desc)).unwrap();
+            assert_eq!(w[0], 3 << 30);
+            assert_eq!(w[1], 255 | 255 << 14);
+            assert_eq!(w[2], 9 << 28 | levels);
+        }
+        // Placed views use the same plain UAV description and do not need a resource object.
+        let mut rd = [0; 14];
+        rd[0] = TEXTURE2D;
+        rd[4] = 1024;
+        rd[6] = 256;
+        rd[7] = 1 | 11 << 16;
+        rd[8] = 28;
+        rd[9] = 1;
+        let mut vd = [0; 16];
+        vd[..3].copy_from_slice(&[28, 4, 3]);
+        let (_, words) = texture_words(&View::Placed(true, rd, vd)).unwrap();
+        assert_eq!(words[2], 9 << 28 | 0x33000);
     }
 
     fn texture_with(width: u64, height: u32, mips: u16) -> usize {

@@ -4,9 +4,11 @@
 //! bindless arrays.
 //!
 //! A descriptor a table slot holds is never interpreted: the load that reads it writes the
-//! slot's registry index into the first dword of its result (the rest is 0), and the
+//! slot's registry index into the first dword, reconstructs only proven numeric fields,
+//! and leaves other words zero. The
 //! operands that use the descriptor find the object by that index. The words of such a
-//! descriptor used as numbers are refused, so nothing can see the stand-in.
+//! descriptor used as numbers require a bit-demand proof and separate view metadata,
+//! so nothing can observe the stand-in as native descriptor bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -40,15 +42,10 @@ pub(in crate::shader::spirv) struct Analysis {
     /// offset in the table, when the program loads it at a constant one (chunk 10c: the used
     /// rows say whether such a slot is an SRV or a UAV).
     origin: HashMap<Val, (u16, u32)>,
-    /// Every value that holds a dword of a loaded descriptor (the loads' results, and copies
-    /// and phis of them).
+    /// Values carrying the opaque registry index (only the load's first word), and
+    /// copies, agreeing phis and scalar spills of those indices.
     loaded: HashSet<Val>,
-    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load) or
-    /// word 2 of a buffer descriptor (a 4-dword load): the program may compute with them (a
-    /// texture's size, a buffer's `num_records`).
-    numeric: HashSet<Val>,
-    /// The table loads whose numeric words the program computes with: they are read from the
-    /// view table.
+    /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
     /// address the program read from memory or computed from it, which the backend cannot
@@ -278,8 +275,292 @@ fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
     match i.instr.enc {
         Enc::Smem => i.instr.name().starts_with("s_buffer_load") && j == 0,
         Enc::Mubuf | Enc::Mtbuf => j + 2 == n,
-        Enc::Mimg => j + 2 >= n,
+        Enc::Mimg => {
+            let descriptors = 1 + usize::from(
+                i.instr
+                    .info
+                    .slots
+                    .contains(&crate::shader::gfx10::Slot::ImgSamp),
+            );
+            j + descriptors >= n
+        }
         _ => false,
+    }
+}
+
+/// Buffer, image and sampler operand roles, traced back to the load's first word.
+/// A four-word load alone does not distinguish a V# from an S#.
+fn descriptor_roles(
+    f: &Func,
+    lanes: &HashMap<usize, LaneUse>,
+    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
+    slot_reads: &[(Val, (u16, u8))],
+) -> HashMap<Val, u32> {
+    let mut roles = HashMap::<Val, u32>::new();
+    let mut stack = Vec::new();
+    for i in f.blocks.iter().flat_map(|b| &b.insts) {
+        for (j, srcs) in i.srcs.iter().enumerate() {
+            if !descriptor_operand(i, j, i.srcs.len()) {
+                continue;
+            }
+            let role = if i.instr.enc != Enc::Mimg {
+                1
+            } else if j + 1 == i.srcs.len()
+                && i.instr
+                    .info
+                    .slots
+                    .contains(&crate::shader::gfx10::Slot::ImgSamp)
+            {
+                4
+            } else if !matches!(i.instr.img.dim, 0..=5) {
+                16 // The backend has no numeric record for this image dimension.
+            } else {
+                2 // Numeric metadata is available for both SRV and UAV image views.
+            };
+            if let Some(Src::Val(v)) = srcs.first() {
+                stack.push((*v, role));
+            }
+        }
+    }
+    let reads: HashMap<_, _> = slot_reads.iter().copied().collect();
+    while let Some((v, role)) = stack.pop() {
+        let bits = roles.entry(v).or_default();
+        if *bits & role == role {
+            continue;
+        }
+        *bits |= role;
+        let mut push = |s: Src| {
+            if let Src::Val(v) = s {
+                stack.push((v, role));
+            }
+        };
+        if let Some(writes) = reads.get(&v).and_then(|slot| slot_writes.get(slot)) {
+            writes.iter().copied().for_each(&mut push);
+            continue;
+        }
+        match f.vals[v.0 as usize].def {
+            ValDef::Phi { block, index } => f.blocks[block].phis[index]
+                .args
+                .iter()
+                .for_each(|(_, s)| push(*s)),
+            ValDef::Inst { block, index } => {
+                let i = &f.blocks[block].insts[index];
+                if is_copy(i) || matches!(lanes.get(&i.instr.at), Some(LaneUse::Copy)) {
+                    if let Some(k) = i.dsts.iter().position(|d| d.1 == v) {
+                        if let Some(s) = i.srcs.first().and_then(|srcs| srcs.get(k)) {
+                            push(*s);
+                        }
+                    }
+                }
+            }
+            ValDef::Arg => {}
+        }
+    }
+    roles
+}
+
+/// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
+/// VIctory-mirror `emit/mod.rs` documents the console's 16-bit image dimensions;
+/// xcl-mirror `gpu/desc.rs` describes the V# stride and generic GFX10 T# fields.
+/// Numeric image reads require an image operand use. A four-word load needs a
+/// proven buffer use, since the same load width also fits a sampler.
+fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
+    match (width, word, role) {
+        (8, 1, 2) => 0xc000_0000, // WIDTH low two bits
+        (8, 2, 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
+        (8, 3, 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
+        (4, 1, 1) => 0x3fff_0000, // STRIDE
+        (4, 2, 1) => u32::MAX,    // NUM_RECORDS
+        (4, 3, 1) => 0x0000_0fff, // DST_SEL
+        _ => 0,
+    }
+}
+
+fn numeric_field_name(width: usize, word: usize, mask: u32, role: u32) -> &'static str {
+    if role == 4 {
+        return match word {
+            0 => "sampler clamp/filter/aniso fields",
+            1 => "sampler MIN_LOD/MAX_LOD",
+            2 => "sampler LOD_BIAS/filter fields",
+            _ => "sampler border/metadata fields",
+        };
+    }
+    match (width, word) {
+        (_, 0) => "BASE_ADDRESS",
+        (8, 1) if mask & 0xff != 0 => "BASE_ADDRESS_HI",
+        (8, 1) if mask & 0x1ff0_0000 != 0 => "FORMAT",
+        (8, 1) if mask & 0xc000_0000 != 0 => "WIDTH",
+        (8, 1) => "MIN_LOD or resource flags",
+        (8, 2) if mask & 0x3fff_ffff != 0 => "WIDTH/HEIGHT",
+        (8, 2) => "resource flags or reserved bits",
+        (8, 3) if mask & 0xfff != 0 => "DST_SEL",
+        (8, 3) if mask & 0xf000_0000 != 0 => "TYPE",
+        (8, 3) if mask & 0x000f_f000 != 0 => "BASE_LEVEL/LAST_LEVEL",
+        (8, 3) => "SW_MODE or resource flags",
+        (8, 4) => "DEPTH or BASE_ARRAY",
+        (8, 5) => "MAX_MIP or metadata flags",
+        (8, _) => "metadata address or compression flags",
+        (4, 1) if mask & 0xffff != 0 => "BASE_ADDRESS_HI",
+        (4, 1) if mask & 0x3fff_0000 != 0 => "STRIDE",
+        (4, 1) => "buffer flags",
+        (4, 2) => "NUM_RECORDS",
+        (4, 3) if mask & 0xfff != 0 => "DST_SEL",
+        (4, 3) if mask & 0x7f000 != 0 => "FORMAT",
+        (4, 3) => "buffer flags",
+        _ => "unknown descriptor field",
+    }
+}
+
+/// Transfer the demanded result bits through simple integer operations. Anything else
+/// consumes all operand bits. In particular arithmetic, compares and dynamic extracts do
+/// not constitute a proof that an opaque address/format bit is irrelevant.
+fn bit_inputs(i: &Inst, result: u32) -> Option<Vec<u32>> {
+    if i.instr.sdwa.is_some() || i.instr.dpp.is_some() || i.instr.mods != Default::default() {
+        return None;
+    }
+    let at = |n: usize| i.srcs.get(n)?.first().copied();
+    let constant = |n: usize| match at(n) {
+        Some(Src::Const(k)) => Some(k),
+        _ => None,
+    };
+    let name = i.instr.name();
+    if is_copy(i) || name == "v_mov_b32" {
+        return Some(vec![result; i.srcs.len()]);
+    }
+    let pair = match name {
+        "s_and_b32" | "v_and_b32" => [
+            result & constant(1).unwrap_or(u32::MAX),
+            result & constant(0).unwrap_or(u32::MAX),
+        ],
+        "s_or_b32" | "v_or_b32" => [
+            result & !constant(1).unwrap_or(0),
+            result & !constant(0).unwrap_or(0),
+        ],
+        "s_xor_b32" | "v_xor_b32" => [result; 2],
+        "s_lshr_b32" => [result << (constant(1)? & 31), 0],
+        "s_lshl_b32" => [result >> (constant(1)? & 31), 0],
+        "s_bfe_u32" => {
+            let control = constant(1)?;
+            let offset = control & 31;
+            let width = ((control >> 16) & 0x7f).min(32 - offset);
+            let field = u32::MAX.checked_shr(32 - width).unwrap_or(0);
+            [(result & field) << offset, 0]
+        }
+        "v_alignbit_b32" => {
+            let shift = constant(2)? & 31;
+            return Some(vec![
+                result.checked_shr(32 - shift).unwrap_or(0),
+                result << shift,
+                0,
+            ]);
+        }
+        _ => return None,
+    };
+    Some(pair.to_vec())
+}
+
+/// A backwards bit-demand fixed point. Only shader-local analysis data is retained, and
+/// every value's mask grows monotonically (at most 32 bits). Copies, agreeing or mixed
+/// phis, and spills all transfer demand, including cycles; unused joins need no bytes.
+fn numeric_demand(
+    f: &Func,
+    loaded: &HashSet<Val>,
+    lanes: &HashMap<usize, LaneUse>,
+    slot_writes: &HashMap<(u16, u8), Vec<Src>>,
+    slot_reads: &[(Val, (u16, u8))],
+) -> HashMap<Val, u32> {
+    let mut demand: HashMap<Val, u32> = HashMap::new();
+    loop {
+        let mut changed = false;
+        let mut next = Vec::new();
+        for blk in &f.blocks {
+            for p in &blk.phis {
+                let mask = demand.get(&p.dst).copied().unwrap_or(0);
+                next.extend(p.args.iter().map(|(_, s)| (*s, mask)));
+            }
+            for i in &blk.insts {
+                if matches!(
+                    lanes.get(&i.instr.at),
+                    Some(LaneUse::SlotWrite { .. } | LaneUse::SlotRead { .. })
+                ) {
+                    continue;
+                }
+                let result = i.dsts.iter().fold(0, |mask, (reg, v)| {
+                    let bits = demand.get(v).copied().unwrap_or(0);
+                    // SCC observes whether the entire integer result is zero.
+                    mask | if *reg == Reg::Scc && bits != 0 {
+                        u32::MAX
+                    } else {
+                        bits
+                    }
+                });
+                let masks = if matches!(
+                    lanes.get(&i.instr.at),
+                    Some(LaneUse::Copy | LaneUse::FirstLane | LaneUse::Waterfall)
+                ) {
+                    Some(vec![result; i.srcs.len()])
+                } else {
+                    bit_inputs(i, result)
+                };
+                for (j, srcs) in i.srcs.iter().enumerate() {
+                    let symbolic = descriptor_operand(i, j, i.srcs.len())
+                        && matches!(srcs.first(), Some(Src::Val(v)) if loaded.contains(v));
+                    if symbolic {
+                        continue;
+                    }
+                    if is_copy(i) {
+                        // A 64-bit copy has separate demand for its two dwords.
+                        for (k, s) in srcs.iter().enumerate() {
+                            let mask = i
+                                .dsts
+                                .get(k)
+                                .and_then(|d| demand.get(&d.1))
+                                .copied()
+                                .unwrap_or(0);
+                            next.push((*s, mask));
+                        }
+                    } else {
+                        let mask = masks.as_ref().map_or(u32::MAX, |m| m[j]);
+                        next.extend(srcs.iter().map(|s| (*s, mask)));
+                    }
+                }
+                // A masked vector write may preserve its old value. Other implicit
+                // operands (EXEC, carry, condition) conservatively consume all bits.
+                for (reg, s) in &i.imps {
+                    let mask = i
+                        .dsts
+                        .iter()
+                        .find(|d| d.0 == *reg)
+                        .map(|d| demand.get(&d.1).copied().unwrap_or(0))
+                        .unwrap_or(u32::MAX);
+                    next.push((*s, mask));
+                }
+            }
+            if let Term::Branch { cond, .. } = &blk.term {
+                next.extend(cond.iter().map(|(_, s)| (*s, u32::MAX)));
+            }
+        }
+        for (dst, slot) in slot_reads {
+            let mask = demand.get(dst).copied().unwrap_or(0);
+            if let Some(writes) = slot_writes.get(slot) {
+                next.extend(writes.iter().map(|s| (*s, mask)));
+            }
+        }
+        for (s, mask) in next {
+            if mask == 0 {
+                continue;
+            }
+            if let Src::Val(v) = s {
+                let bits = demand.entry(v).or_default();
+                if mask & !*bits != 0 {
+                    *bits |= mask;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return demand;
+        }
     }
 }
 
@@ -292,7 +573,6 @@ pub(in crate::shader::spirv) fn analyze(
         table_loads: HashMap::new(),
         origin: HashMap::new(),
         loaded: HashSet::new(),
-        numeric: HashSet::new(),
         numeric_loads: HashSet::new(),
         memory_addresses: false,
         image_writes: f.blocks.iter().any(|blk| {
@@ -318,12 +598,7 @@ pub(in crate::shader::spirv) fn analyze(
                 return refuse("a table address with a high dword");
             }
             a.table_loads.insert((b, k), n);
-            a.loaded.extend(i.dsts.iter().map(|d| d.1));
-            if name == "s_load_dwordx8" {
-                a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
-            } else if name == "s_load_dwordx4" {
-                a.numeric.insert(i.dsts[2].1);
-            }
+            a.loaded.insert(i.dsts[0].1);
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
             let soff = match i.srcs.get(1).and_then(|s| s.first()) {
@@ -365,12 +640,12 @@ pub(in crate::shader::spirv) fn analyze(
     let spilled = |a: &Analysis, slot: &(u16, u8)| {
         slot_writes.get(slot).is_some_and(|w| {
             w.iter()
-                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v)))
+                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v)))
         })
     };
-    // copies, phis and spill slots of loaded dwords are loaded dwords
+    // Copies, phis and spill slots preserve the opaque index only for word zero.
     loop {
-        let before = (a.loaded.len(), a.origin.len(), a.numeric.len());
+        let before = (a.loaded.len(), a.origin.len());
         for blk in &f.blocks {
             for p in &blk.phis {
                 if !p.args.is_empty()
@@ -379,12 +654,6 @@ pub(in crate::shader::spirv) fn analyze(
                         .all(|(_, s)| matches!(s, Src::Val(v) if a.loaded.contains(v)))
                 {
                     a.loaded.insert(p.dst);
-                    if p.args
-                        .iter()
-                        .all(|(_, s)| matches!(s, Src::Val(v) if a.numeric.contains(v)))
-                    {
-                        a.numeric.insert(p.dst);
-                    }
                     let mut from = p.args.iter().filter_map(|(_, s)| match s {
                         Src::Val(v) if *v != p.dst => Some(a.origin.get(v).copied()),
                         _ => None,
@@ -403,9 +672,6 @@ pub(in crate::shader::spirv) fn analyze(
                     {
                         a.loaded.insert(*val);
                         if let Some(Src::Val(v)) = from {
-                            if a.numeric.contains(v) {
-                                a.numeric.insert(*val);
-                            }
                             if let Some(&o) = a.origin.get(v) {
                                 a.origin.insert(*val, o);
                             }
@@ -429,107 +695,48 @@ pub(in crate::shader::spirv) fn analyze(
                 }
             }
         }
-        if (a.loaded.len(), a.origin.len(), a.numeric.len()) == before {
+        if (a.loaded.len(), a.origin.len()) == before {
             break;
         }
     }
-    // the write of a loaded dword to its spill slot is a copy
-    let spill_copy = |i: &Inst| match lanes.get(&i.instr.at) {
-        Some(&LaneUse::SlotWrite { vgpr, lane }) => spilled(&a, &(vgpr, lane)),
-        _ => false,
-    };
-    let used_as_number = |s: Src, site: String| {
-        let origin = match s {
-            Src::Val(v) => a.origin.get(&v).copied(),
-            _ => None,
-        };
-        let slot = match origin {
-            Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
-            None => "a dynamic or merged table slot".into(),
-        };
-        refuse(&format!("the words of a loaded descriptor used as numbers: {site}, {slot}; the requested dword is not reconstructed"))
-    };
-    // a loaded word that only a descriptor operand may hold
-    let is_loaded =
-        |s: &Src| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v));
-    for blk in &f.blocks {
-        for p in &blk.phis {
-            if !a.loaded.contains(&p.dst) {
-                if let Some((_, s)) = p.args.iter().find(|(_, s)| is_loaded(s)) {
-                    return used_as_number(
-                        *s,
-                        format!("phi for {} at block +{:#x}", p.reg, blk.at),
-                    );
+    // Numeric demand follows copies, phis and scalar spills even when they also carry
+    // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
+    // symbolic identity, so a mixed phi must not silently become a built descriptor.
+    let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
+    let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            if !a.table_loads.contains_key(&(b, k)) {
+                continue;
+            }
+            let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+            for (word, (_, v)) in i.dsts.iter().enumerate() {
+                let mask = demand.get(v).copied().unwrap_or(0);
+                let missing = mask & !numeric_fields(i.dsts.len(), word, role);
+                if missing != 0 {
+                    let slot = match a.origin.get(v) {
+                        Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
+                        None => "a dynamic or merged table slot".into(),
+                    };
+                    let kind = match role {
+                        1 => "buffer operand",
+                        2 => "image operand",
+                        4 => "sampler operand",
+                        16 => "image dimension has no numeric view record",
+                        0 => "descriptor kind not proven",
+                        _ => "inconsistent descriptor operand kinds",
+                    };
+                    return refuse(&format!(
+                        "the words of a loaded descriptor used as numbers: word {word} \
+                         ({}) bits {missing:#010x}, s_load_dwordx{} at +{:#x}, {slot}; \
+                         the requested field is not reconstructed; {kind}",
+                        numeric_field_name(i.dsts.len(), word, missing, role),
+                        i.dsts.len(),
+                        i.instr.at
+                    ));
                 }
-            }
-        }
-        for i in blk.insts.iter().filter(|i| !is_copy(i) && !spill_copy(i)) {
-            let n = i.srcs.len();
-            for (j, s) in i.srcs.iter().enumerate() {
-                if !descriptor_operand(i, j, n) {
-                    if let Some(&s) = s.iter().find(|s| is_loaded(s)) {
-                        return used_as_number(
-                            s,
-                            format!("{} operand {j} at +{:#x}", i.instr.name(), i.instr.at),
-                        );
-                    }
-                }
-            }
-        }
-        if let Term::Branch { op, cond, .. } = &blk.term {
-            if let Some((_, s)) = cond.iter().find(|(_, s)| is_loaded(s)) {
-                return used_as_number(*s, format!("{op} at the end of block +{:#x}", blk.at));
-            }
-        }
-    }
-    // the loads whose numeric words something other than a descriptor operand or a copy reads
-    let mut read: HashSet<Val> = HashSet::new();
-    let numeric = |s: &Src| match s {
-        Src::Val(v) if a.numeric.contains(v) => Some(*v),
-        _ => None,
-    };
-    for blk in &f.blocks {
-        let phis = blk.phis.iter().filter(|p| !a.numeric.contains(&p.dst));
-        read.extend(phis.flat_map(|p| p.args.iter().filter_map(|(_, s)| numeric(s))));
-        for i in blk.insts.iter().filter(|i| !is_copy(i)) {
-            let n = i.srcs.len();
-            for (j, s) in i.srcs.iter().enumerate() {
-                if !descriptor_operand(i, j, n) {
-                    read.extend(s.iter().filter_map(numeric));
-                }
-            }
-        }
-        if let Term::Branch { cond, .. } = &blk.term {
-            read.extend(cond.iter().filter_map(|(_, s)| numeric(s)));
-        }
-    }
-    // back through the copies and phis to the loads
-    let mut seen = read.clone();
-    let mut stack: Vec<Val> = read.into_iter().collect();
-    while let Some(v) = stack.pop() {
-        let from: Vec<Src> = match f.vals[v.0 as usize].def {
-            ValDef::Phi { block, index } => f.blocks[block].phis[index]
-                .args
-                .iter()
-                .map(|a| a.1)
-                .collect(),
-            ValDef::Inst { block, index } => {
-                if a.table_loads.contains_key(&(block, index)) {
-                    a.numeric_loads.insert((block, index));
-                    continue;
-                }
-                let i = &f.blocks[block].insts[index];
-                let k = i.dsts.iter().position(|d| d.1 == v);
-                k.and_then(|k| i.srcs.first()?.get(k).copied())
-                    .into_iter()
-                    .collect()
-            }
-            ValDef::Arg => Vec::new(),
-        };
-        for s in from {
-            if let Src::Val(u) = s {
-                if seen.insert(u) {
-                    stack.push(u);
+                if mask != 0 {
+                    a.numeric_loads.insert((b, k));
                 }
             }
         }
@@ -799,8 +1006,8 @@ impl<'a> Tr<'a> {
         Buf { base, size, stride }
     }
 
-    /// Words 1 to 3 of the image descriptor of the texture registry index `index` names, from
-    /// its view record (kind 2); 0 for a record of another kind.
+    /// Proven size/type/mip fields of the image descriptor the registry index names,
+    /// from its numeric view record (kind 2), independent of SRV/UAV image binding.
     fn texture_words(&mut self, index: u32) -> [u32; 3] {
         let rec = self.record(index);
         let tb = self.g.t_bool();
@@ -814,6 +1021,24 @@ impl<'a> Tr<'a> {
             let zero = self.g.k(0);
             self.g.op(Op::Select, tu, &[is_texture, w, zero])
         })
+    }
+
+    /// One exact field of a V# from registered buffer-view metadata. This cannot
+    /// expose the host address stored in the same record as a native numeric address.
+    fn buffer_field(&mut self, index: u32, offset: u64, mask: u32, shift: u32) -> u32 {
+        let rec = self.record(index);
+        let kind = self.bda_u32(rec);
+        let at = self.add_k64(rec, offset);
+        let value = self.bda_u32(at);
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let one = self.g.k(1);
+        let buffer = self.g.op(Op::IEqual, tb, &[kind, one]);
+        let mask = self.g.k(mask);
+        let value = self.g.op(Op::BitwiseAnd, tu, &[value, mask]);
+        let shift = self.g.k(shift);
+        let word = self.g.op(Op::ShiftLeftLogical, tu, &[value, shift]);
+        let zero = self.g.k(0);
+        self.g.select(buffer, word, zero)
     }
 
     /// Word 2 of the buffer descriptor of the registry index `index` names, from its view
@@ -1436,9 +1661,10 @@ impl<'a> Tr<'a> {
                 if n == 8 {
                     out.extend(self.texture_words(index).map(Opd::V));
                 } else {
-                    let zero = self.g.k(0);
+                    let stride = self.buffer_field(index, 20, 0x3fff, 16);
                     let records = self.num_records(index);
-                    out.extend([Opd::V(zero), Opd::V(records)]);
+                    let selectors = self.buffer_field(index, 28, 0xfff, 0);
+                    out.extend([Opd::V(stride), Opd::V(records), Opd::V(selectors)]);
                 }
             }
             while out.len() < n {

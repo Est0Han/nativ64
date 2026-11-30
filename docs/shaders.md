@@ -968,8 +968,9 @@ sides get the same location; an unmatched PS input reads its stage-data default.
 
 Our heaps do not hold RDNA2 descriptors: a view or sampler slot holds `"nVEW"` and a registry
 index (`descriptor.rs`), slots 32 bytes (views) and 16 (samplers) (`info.rs`). A translated
-shader must therefore never interpret the words it loads from a heap; it finds *which slot* a
-descriptor operand comes from and looks the view up by its index.
+shader keeps those heap bytes opaque: it finds *which slot* a descriptor operand comes
+from and looks the view up by its index. Numeric reads use only fields that can be
+reconstructed exactly from that view's metadata.
 
 **Tracing.** Every descriptor operand (SMEM `sbase`, MUBUF/MTBUF `srsrc`, MIMG `srsrc`/`ssamp`)
 and every SMEM address is traced through SSA (copies, phis that agree, adds of constants or of
@@ -1006,9 +1007,8 @@ classification, reuse, alignment and refusals; optional device vectors use the e
 | `Memory` | address loaded from memory or root constants | raw BDA at the computed address |
 
 The layout and used tables say which root slot each user SGPR range is and how many dwords a
-descriptor has; tracing cross-checks them and refuses mismatches. A loaded descriptor whose
-words are used as numbers (bit extraction, compare) is an error first; fallback if a title
-needs it: the view table also holds a synthesized RDNA2 descriptor per view.
+descriptor has. A numeric read additionally needs a proven descriptor operand kind and a
+proof of which bits it consumes; the registry index is never a native address or number.
 
 **Remaining descriptor refusals.** These two failures are distinct and remain refused:
 
@@ -1020,25 +1020,81 @@ needs it: the view table also holds a synthesized RDNA2 descriptor per view.
   A safe extension must preserve the row's root type and establish the meaning/bounds
   of its lower-bound/stride fields before matching a range. Alternatively, replay can
   publish an explicit SRV/UAV image kind and the translator can branch to the correct
-  fetch/read/write path. The current view-record kind cannot do this: kind 2 names
-  sampled textures, while unordered textures and samplers both become `Rec::None`
-  (kind 0). Choosing an image binding from absence of a row is not a proof.
+  fetch/read/write path. The numeric view-record kind cannot do this: kind 2 names
+  both sampled and unordered textures, and samplers remain kind 0. Choosing an image
+  binding from absence of a row is not a proof.
 - **Loaded descriptor words used as numbers.** Our heap slots hold a tag/index, not native
-  V#/T#/S# bytes. Analysis allows numeric uses of buffer word 2 (`num_records`) and image
-  words 1..3 (the size/type/mip fields currently synthesized by `texture_words`), following
-  copies and agreeing phis; other words are opaque. Supporting an additional read requires
-  identifying its exact consumer/bitfield, then supplying that field from registered view
-  metadata and testing its layout independently. A general solution needs a separate native
-  descriptor representation, including format/selectors, dimensions, mip/layer ranges,
-  sampler fields and a policy for native addresses, nulls, placed and raw descriptors.
-  The translated registry index must stay separate from numeric descriptor contents.
+  V#/T#/S# bytes. A backwards bit-demand analysis follows scalar/vector copies, mixed and
+  agreeing phis, and scalar spills to the original table load. Constant masks, logical
+  shifts, unsigned extracts and `v_alignbit_b32` transfer only the relevant bits; an unknown
+  operation or dynamic extract conservatively needs every operand bit. Live SCC and vector
+  values preserved outside EXEC also contribute demand. Unused copies/joins need no bytes.
+  Modified vector operations conservatively consume every bit. Mixed descriptor operands
+  still need their symbolic identity and cannot silently turn into built descriptors.
 
-Refusals now identify the consumer instruction/block and the constant table origin when
-known, or say that the slot is dynamic/merged. Synthetic tests cover missing exact rows,
-ambiguous run-time slots and an unreconstructed numeric dword. Existing SRV/UAV paths and
-the supported numeric fields still validate. These diagnostics establish no corpus-specific
-cause or coverage gain; deciding which of the extensions above is needed requires the
-manager's sanitized instruction/metadata classification, not game bytes in the repository.
+**Numeric descriptor fields.** These fields come from the existing 32-byte view record:
+
+| Proven operand kind | Word and bits | Host source |
+|---|---|---|
+| Buffer, four-word load | 1: 16..29 (`STRIDE`) | bound buffer view stride |
+| Buffer, four-word load | 3: 0..11 (`DST_SEL`) | view component mapping already encoded as RDNA selectors |
+| Buffer, four-word load | 2: 0..31 (`NUM_RECORDS`) | bound byte range, divided by stride and rounded up; raw stride 0 counts bytes; unbounded stays all ones |
+| Image, eight-word load | 1: 30..31 and 2: 0..13 (`WIDTH`), 2: 14..29 (`HEIGHT`) | original resource dimensions minus one |
+| Image, eight-word load | 3: 12..15, 16..19, 28..31 | view base/last mip and image type |
+
+A buffer or image use must trace back to the load; four words alone also fit a sampler.
+Image size metadata now covers sampled and unordered views, including placed textures and
+1D/array views; UAV base and last mip are both the selected mip slice. This metadata never
+chooses an SRV/UAV binding: the existing row/provenance checks still do that. Samplers,
+unresolved kinds and unsupported dimensions remain refused. Copies and spills transfer
+operand roles without turning ordinary numeric values into registry indices.
+
+The console size fields are 16 bits, matching the sampled programs' 16-bit width mask and
+height extract and the layout documented by VIctory-mirror
+`victory-shader/src/emit/mod.rs`. xcl-mirror `gpu/desc.rs` documents the generic GFX10 T#'s
+narrower 14-bit dimensions and the V#'s 14-bit stride. These references supplied layout facts
+only. The size record preserves resource-level-zero dimensions and the view's absolute mip
+range; querying a host view alone would instead give dimensions relative to its base mip.
+Native formats, image destination selectors, tiling, sampler fields and addresses remain
+opaque. Buffer selectors use the existing exact view component mapping.
+In particular buffer device addresses in the view record are host addresses, not native
+numeric descriptor contents. Null/untagged slots keep the existing empty-record policy;
+this does not establish a general native null-descriptor encoding.
+
+Numeric refusals name the load, word, missing bit mask and field, table origin when known,
+and the missing operand-kind proof when applicable. Image-slot refusals still name their
+consumer and origin. Synthetic tests validate stride reads through a mixed phi and spills,
+masked-out opaque bits, SCC demand, sampler/kind distinctions, unsupported fields, size
+packing boundaries, unordered-view mip selection and independent SRV/UAV binding selection
+with `spirv-val` for the shader modules.
+The bit/role maps are temporary per-program analysis data; record size, GPU allocations and
+persistent caches do not grow. Driver execution and memory have not been measured.
+
+**Numeric-read sample (600 files).** Select file `floor(i * N / 600)` for `i = 0..599`
+from the sorted `.dxbc` filenames (`N = 19101`); pass those files, never the directory, to
+one `nice -n 19 nativ64-shader --spirv --stats` command at a time. Baseline: `3590302`.
+Observed size consumers use T# word 1 bits 30..31, word 2's width/height fields and word 3's
+mip fields. Buffer consumers include the record count, stride extracts and selector bits
+through mixed phis. Address masking/shifting, full-word numeric copies and opaque sampler
+contents are not size queries.
+
+| Stage | Files | Translated and validated, before → after | First numeric refusal, before → after |
+|---|---:|---:|---:|
+| PS | 269 | 105 → 104 | 16 → 19 |
+| Mesh | 215 | 198 → 201 | 16 → 13 |
+| VS | 42 | 39 → 39 | 2 → 3 |
+| CS | 74 | 21 → 21 | 1 → 1 |
+| Total | 600 | 363 → 365 | 35 → 36 |
+
+Three mesh programs become valid; one PS previously accepted without a complete bit/kind
+proof is now refused. These are first-refusal counts: tightening a proof can expose a
+numeric refusal before a program's former failure. The remaining first numeric refusals
+read word 0 (19 programs), word 1 (15: eleven address-high reads and four unproven image
+kinds) or word 4 (two depth/layer reads). No whole-corpus gain is inferred. All 365 emitted
+modules validate with `spirv-val`; the fp16 synthetic-exporter total remains 68 validated
+pairs. The final sample process peaks at 62352 KiB RSS (including validator children),
+measured with `getrusage(RUSAGE_CHILDREN)`; GPU/driver memory and execution remain unmeasured.
+No extra GPU records, persistent cache or uploaded descriptor copy is introduced.
 
 **View table.** At submit the backend appends, for each registry entry not yet materialized,
 a 32-byte record `{u32 kind, u32 format, u64 address, u32 size or width/height, u32
@@ -1347,10 +1403,11 @@ it says otherwise.
      `s_add_u32` of that and any value, phis that agree) and whose high dword folds to 0
      (constant, or `s_addc_u32` of zeros; another high dword is `Unsupported`). The load writes
      `index = u32 at table_base[n] + (low - user_data[n]) + imm + soffset + 4` to dword 0 of
-     its result and 0 to the rest, so a dynamic offset is whatever the program added to the
-     low dword; copies and phis of those dwords stay loaded. A loaded dword read other than as
-     the resource operand of `s_buffer_load*`, MUBUF or MIMG (or copied) is `Unsupported {
-     chunk: 9, "the words of a loaded descriptor used as numbers" }`.
+     its result, keeping that registry index separate from numeric descriptor fields; a
+     dynamic offset is whatever the program added to the low dword. Copies and phis retain
+     the symbolic descriptor identity. Numeric reads now follow the bit/operand-kind proof
+     in Resources above; any missing field is `Unsupported { chunk: 9,
+     "the words of a loaded descriptor used as numbers: ..." }`.
    * Buffers: a `Loaded` buffer is `view_table + index * 32` (kind must be 1, else empty;
      size 0xffffffff is unbounded; stride from the record); anything else is `Built`: the four
      words read at run time as a V# (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29,
@@ -1453,7 +1510,7 @@ it says otherwise.
    compute with loaded words, 259 read only words 1 to 3 of an `s_load_dwordx8`, the size of
    a texture). A sampled view of a 2D, 3D or cube texture now has a view record of kind 2,
    `{2, format, word1, word2, word3, 0, 0, 0}`: width - 1 (word 1 bits 30-31, word 2 bits
-   0-11), height - 1 (word 2 bits 14-27), base and last level (word 3 bits 12-19) and type
+   0-13), height - 1 (word 2 bits 14-29), base and last level (word 3 bits 12-19) and type
    (bits 28-31); format, swizzle, tiling and depth bits are 0 (**[unverified]**: the public
    `SQ_IMG_RSRC_WORD*` layout, matching the shifts the programs apply to words 1 to 3). A
    table load whose words 1 to 3 are computed with reads them from the record (0 for a
@@ -1462,13 +1519,14 @@ it says otherwise.
    size, `s_cselect`, `s_add`, `s_lshr`) is computed from a kind-1 record: the size in bytes
    for a stride of 0, else the size divided by the stride rounded up (a CBV's 16-byte rows,
    a structured or typed view's elements), all ones for an unbounded size, 0 for another
-   kind (**[unverified]**: an S# word 2 read as a number would read 0). Words 0 and 4 to 7,
-   and words 0, 1 and 3 of a 4-dword descriptor, used as numbers are still refused. A spill
+   kind. Numeric buffer reads now require a proven buffer operand and word 1's stride
+   field and word 3's selectors are also reconstructed; sampler words are refused. Words
+   0 and 4 to 7 of a T#, and the address/flags/format bits of a V#, remain opaque. A spill
    slot (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane: corpus ps 85
    `v_writelane_b32` of word 0) every write of which is a loaded dword passes it on like a
    copy (origin kept when all writes share it); a slot mixing it with other values is still
-   a use as a number. Unordered texture views
-   have no such record yet.
+   a numeric use subject to the same bit proof. Unordered texture views and 1D views
+   now have numeric size records too (Resources above).
    **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
    `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
    with the addressing and bounds of MUBUF. The element decoding is one dword (components,

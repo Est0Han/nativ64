@@ -5163,14 +5163,18 @@ pub(crate) mod stage {
         let lines = vs_lines(&[
             "s_mov_b32 s9, 0",
             "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-            "s_and_b32 s5, s3, 0xff",
+            "s_buffer_load_dword s4, s[0:3], 0x10",
+            "s_and_b32 s5, s3, 0x7f000",
+            "v_mov_b32 v4, s5",
+            "exp pos0, v4, v4, v4, v4 done",
         ]);
         let (chunk, op) = refused(&vs_with(&lines, one_table));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
-        assert!(op.contains("s_and_b32 operand 0 at +0x24"), "{op}");
+        assert!(op.contains("word 3 (FORMAT) bits 0x0007f000"), "{op}");
+        assert!(op.contains("s_load_dwordx4 at +0x1c"), "{op}");
         assert!(op.contains("table s8+0x0"), "{op}");
-        assert!(op.contains("requested dword is not reconstructed"), "{op}");
+        assert!(op.contains("requested field is not reconstructed"), "{op}");
     }
 
     #[test]
@@ -5180,6 +5184,7 @@ pub(crate) mod stage {
                 &vs_lines(&[
                     "s_mov_b32 s9, 0",
                     "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    "s_buffer_load_dword s4, s[0:3], 0x10",
                     used,
                     "v_mov_b32 v4, s10",
                     "exp pos0, v4, v4, v4, v4 done",
@@ -5198,6 +5203,16 @@ pub(crate) mod stage {
     fn size_words_of_a_loaded_texture_come_from_its_view_record() {
         let program = |used: &[&'static str]| {
             let mut then = vec!["s_mov_b32 s9, 0", "s_load_dwordx8 s[0:7], s[8:9], 0x0"];
+            then.extend([
+                "s_movk_i32 s12, 0x400",
+                "s_mov_b32 s13, 0xc00000",
+                "s_mov_b32 s14, 0x18f00000",
+                "s_mov_b32 s15, 0",
+            ]);
+            then.extend(VREGS);
+            then.push(
+                "image_sample_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            );
             then.extend(used);
             then.extend([
                 "v_mov_b32 v4, s10",
@@ -5219,12 +5234,189 @@ pub(crate) mod stage {
         // word 4 of the descriptor is not provided
         let (chunk, op) = refused(&program(&[
             "s_and_b32 s5, s4, 0xff",
+            "v_mov_b32 v4, s5",
+            "exp pos0, v4, v4, v4, v4 done",
             "s_mov_b32 s10, 0",
             "s_mov_b32 s11, 0",
             "s_mov_b32 s12, 0",
         ]));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn loaded_buffer_fields_survive_copies_joins_and_spills() {
+        let cases: &[&[&str]] = &[
+            &["s_bfe_u32 s10, s1, 0xe0010"],
+            &["s_mov_b32 s5, s1", "s_bfe_u32 s10, s5, 0xe0010"],
+            &["s_mov_b64 s[4:5], s[0:1]", "s_bfe_u32 s10, s5, 0xe0010"],
+            &["s_lshr_b32 s10, s1, 16", "s_and_b32 s10, s10, 0x3fff"],
+            &[
+                "v_mov_b32 v6, s1",
+                "v_readfirstlane_b32 s5, v6",
+                "s_bfe_u32 s10, s5, 0xe0010",
+            ],
+            &[
+                "s_cmp_eq_u32 s8, 0",
+                "s_cbranch_scc0 1",
+                "s_mov_b32 s1, 0",
+                "s_bfe_u32 s10, s1, 0xe0010",
+            ],
+            &[
+                "v_writelane_b32 v20, s1, 0",
+                "v_readlane_b32 s5, v20, 0",
+                "s_bfe_u32 s10, s5, 0xe0010",
+            ],
+            &[
+                "v_writelane_b32 v20, 0, 0",
+                "v_writelane_b32 v20, s1, 0",
+                "v_readlane_b32 s5, v20, 0",
+                "s_bfe_u32 s10, s5, 0xe0010",
+            ],
+            &["s_and_b32 s10, s3, 0x100"],
+            &[
+                "s_cmp_eq_u32 s8, 0",
+                "s_cbranch_scc0 1",
+                "s_mov_b32 s3, 0",
+                "s_and_b32 s10, s3, 0x100",
+            ],
+            // Every unknown bit is forced to one, so even the entire result is exact.
+            &["s_or_b32 s10, s1, 0xc000ffff"],
+        ];
+        for case in cases {
+            let mut lines = vec![
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                "s_buffer_load_dword s4, s[0:3], 0x10",
+            ];
+            lines.extend_from_slice(case);
+            lines.extend(["v_mov_b32 v4, s10", "exp pos0, v4, v4, v4, v4 done"]);
+            let t = io::translate_stage(&vs_with(&lines, one_table), &[], None, 64)
+                .unwrap_or_else(|e| panic!("{case:?}: {e}"));
+            validate(&t.words);
+            assert!(count_op(&t.words, 196) >= 1, "{case:?}"); // OpShiftLeftLogical
+        }
+    }
+
+    #[test]
+    fn unsupported_numeric_fields_name_the_word_and_field() {
+        for (used, word, field) in [
+            ("s_mov_b32 s10, s0", "word 0", "BASE_ADDRESS"),
+            ("s_and_b32 s10, s1, 0xffff", "word 1", "BASE_ADDRESS_HI"),
+            ("s_mov_b32 s10, s3", "word 3", "FORMAT"),
+            // A dynamic mask provides no proof that the native address is discarded.
+            ("s_and_b32 s10, s1, s8", "word 1", "BASE_ADDRESS_HI"),
+        ] {
+            let p = vs_with(
+                &[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    "s_buffer_load_dword s4, s[0:3], 0x10",
+                    used,
+                    "v_mov_b32 v4, s10",
+                    "exp pos0, v4, v4, v4, v4 done",
+                ],
+                one_table,
+            );
+            let (chunk, op) = refused(&p);
+            assert_eq!(chunk, 9);
+            for text in [word, field, "table s8+0x0"] {
+                assert!(op.contains(text), "{op}");
+            }
+        }
+        for (used, word, field) in [
+            ("s_bfe_u32 s10, s1, 0x90014", "word 1", "FORMAT"),
+            ("s_and_b32 s10, s3, 0xfff", "word 3", "DST_SEL"),
+            ("s_and_b32 s10, s4, 0x1fff", "word 4", "DEPTH"),
+            ("s_bfe_u32 s10, s5, 0x40004", "word 5", "MAX_MIP"),
+        ] {
+            let p = ps_tables(&ps_after(
+                &TEX_CONST_SAMPLER,
+                &[SAMPLE_2D, used, "v_mov_b32 v4, s10"],
+            ));
+            let (_, op) = refused(&p);
+            for text in [word, field] {
+                assert!(op.contains(text), "{op}");
+            }
+        }
+    }
+
+    #[test]
+    fn sampler_words_and_unproven_descriptor_kinds_are_not_buffer_fields() {
+        let pre = [
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_load_dwordx4 s[12:15], s[8:9], 0x40",
+        ];
+        let (_, op) = refused(&ps_tables(&ps_after(
+            &pre,
+            &[
+                SAMPLE_2D,
+                "s_bfe_u32 s10, s14, 0xe0010",
+                "v_mov_b32 v4, s10",
+            ],
+        )));
+        assert!(
+            op.contains("word 2 (sampler LOD_BIAS/filter fields)"),
+            "{op}"
+        );
+        let (_, op) = refused(&vs_with(
+            &[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                "s_lshr_b32 s10, s2, 4",
+                "v_mov_b32 v4, s10",
+                "exp pos0, v4, v4, v4, v4 done",
+            ],
+            one_table,
+        ));
+        assert!(op.contains("word 2 (NUM_RECORDS)"), "{op}");
+        assert!(op.contains("descriptor kind not proven"), "{op}");
+        // A numeric word cannot replace the opaque index of a descriptor operand.
+        let (_, op) = refused(&vs_with(
+            &[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                "s_mov_b32 s0, s1",
+                "s_buffer_load_dword s4, s[0:3], 0x10",
+            ],
+            one_table,
+        ));
+        assert!(
+            op.contains("word 1") && op.contains("BASE_ADDRESS_HI"),
+            "{op}"
+        );
+    }
+
+    #[test]
+    fn scalar_conditions_also_demand_opaque_descriptor_bits() {
+        let (_, op) = refused(&vs_with(
+            &[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                "s_buffer_load_dword s4, s[0:3], 0x10",
+                "s_mov_b32 s10, 1",
+                "s_and_b32 s5, s3, 0x7f000",
+                "s_cbranch_scc0 1",
+                "s_mov_b32 s10, 0",
+                "v_mov_b32 v4, s10",
+                "exp pos0, v4, v4, v4, v4 done",
+            ],
+            one_table,
+        ));
+        assert!(op.contains("word 3"), "{op}");
+        // A wholly unused copy of the native address does not expose the registry index.
+        translate_full(
+            &vs_with(
+                &vs_lines(&[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    "s_mov_b32 s10, s0",
+                ]),
+                one_table,
+            ),
+            None,
+        );
     }
 
     #[test]
@@ -5721,6 +5913,26 @@ pub(crate) mod stage {
         );
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
         assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
+    }
+
+    #[test]
+    fn numeric_image_sizes_do_not_choose_srv_or_uav_bindings() {
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            "s_lshr_b32 s10, s25, 30",
+            "s_cmp_eq_u32 s10, 0",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5)];
+        let srv = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&srv.words, OP_IMAGE_FETCH), 1);
+        c.used[0].0 = 3;
+        let uav = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&uav.words, OP_IMAGE_READ), 1);
     }
 
     #[test]

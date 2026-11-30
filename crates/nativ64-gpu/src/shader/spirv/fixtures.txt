@@ -973,3 +973,34 @@ f0ffd4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:65520
 080906bf	s_cmp_eq_u32 s8, s9
 c1808285	[w64] s_cselect_b64 s[2:3], -1, 0
 800382be	s_mov_b32 s2, 0
+01ff8a9310000e00	s_bfe_u32 s10, s1, 0xe0010
+010385be	s_mov_b32 s5, s1
+05ff8a9310000e00	s_bfe_u32 s10, s5, 0xe0010
+010084bf	s_cbranch_scc0 1
+800381be	s_mov_b32 s1, 0
+01ff0a88ffff00c0	s_or_b32 s10, s1, 0xc000ffff
+00038abe	s_mov_b32 s10, s0
+01ff0a87ffff0000	s_and_b32 s10, s1, 0xffff
+03038abe	s_mov_b32 s10, s3
+01ff8a9314000900	s_bfe_u32 s10, s1, 0x90014
+03ff0a87ff0f0000	s_and_b32 s10, s3, 0xfff
+04ff0a87ff1f0000	s_and_b32 s10, s4, 0x1fff
+05ff8a9304000400	s_bfe_u32 s10, s5, 0x40004
+0eff8a9310000e00	s_bfe_u32 s10, s14, 0xe0010
+0502087e	v_mov_b32 v4, s5
+01080a87	s_and_b32 s10, s1, s8
+81038abe	s_mov_b32 s10, 1
+140061d701000102	v_writelane_b32 v20, s1, 0
+050060d714010102	v_readlane_b32 s5, v20, 0
+140061d780000102	v_writelane_b32 v20, 0, 0
+000484be	s_mov_b64 s[4:5], s[0:1]
+01900a90	s_lshr_b32 s10, s1, 16
+0aff0a87ff3f0000	s_and_b32 s10, s10, 0x3fff
+0102087e	v_mov_b32 v4, s1
+199e0a90	s_lshr_b32 s10, s25, 30
+0a8006bf	s_cmp_eq_u32 s10, 0
+01020c7e	v_mov_b32 v6, s1
+06050a7e	v_readfirstlane_b32 s5, v6
+03ff058700f00700	s_and_b32 s5, s3, 0x7f000
+03ff0a8700010000	s_and_b32 s10, s3, 0x100
+010380be	s_mov_b32 s0, s1
