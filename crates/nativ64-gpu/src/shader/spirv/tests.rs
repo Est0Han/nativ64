@@ -338,6 +338,23 @@ fn interp_wave(
                         st.out.insert((reg, false), xs[first]);
                     }
                 }
+                Some(LaneUse::RowShift { amount, zero }) => {
+                    let xs: Vec<_> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    let old = i.imps.iter().find(|(r, _)| *r == i.dsts[0].0).unwrap().1;
+                    for (n, st) in sts.iter_mut().enumerate() {
+                        let x = if n % 16 >= usize::from(amount) {
+                            xs[n - usize::from(amount)]
+                        } else if zero {
+                            0
+                        } else {
+                            as_u32(rd(&st.env, old)?)
+                        };
+                        lane_inst(f, s, at, st, Some(Swap::Result(x)))?;
+                    }
+                }
                 Some(LaneUse::Quad { sel }) => {
                     let xs: Vec<u32> = sts
                         .iter()
@@ -4920,6 +4937,20 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn dpp_row_shifts_require_complete_rows_in_compute_or_mesh() {
+        let row = "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1";
+        for lanes in [16, 32, 64] {
+            let p = cs_blob(&["v_mov_b32 v1, 0", row], &CsSpec::new(0, [lanes, 1, 1]));
+            let words = translate(&p, None);
+            assert_eq!(count_op(&words, 345), 1); // GroupNonUniformShuffle
+        }
+        let p = cs_blob(&["v_mov_b32 v1, 0", row], &CsSpec::new(0, [8, 1, 1]));
+        assert!(refused(&p).1.contains("not divisible by 16"));
+        let p = ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[row]));
+        assert!(refused(&p).1.contains("outside compute or mesh"));
+    }
+
+    #[test]
     fn compute_entries_the_translation_does_not_provide_are_refused() {
         let lines = ["s_mov_b32 s12, s0"];
         let base = 4 << 1 | 1 << 11;
@@ -5645,6 +5676,92 @@ fn dpp_quad_perm_swaps_the_source_then_runs_the_instruction() {
     let out = lock(&fun, &s, 8, 8, |l| vec![(Reg::V(0), 10 + l)]);
     let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(1))).collect();
     assert_eq!(got, [11, 10, 13, 12, 15, 14, 17, 16]);
+}
+
+#[test]
+fn full_exec_dpp_right_shifts_keep_their_16_lane_rows() {
+    for (asm, amount, zero) in [
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf",
+            1,
+            false,
+        ),
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            1,
+            true,
+        ),
+        (
+            "v_mov_b32_dpp v2, v1 row_shr:15 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            15,
+            true,
+        ),
+        (
+            "[w64] v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf",
+            1,
+            false,
+        ),
+        (
+            "[w64] v_mov_b32_dpp v2, v1 row_shr:15 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+            15,
+            true,
+        ),
+    ] {
+        let (fun, st) = wave_ok(&[asm]);
+        assert_eq!(lane_uses(&[asm]), [LaneUse::RowShift { amount, zero }]);
+        module_of(&fun).unwrap();
+        for host in [16, 32, 64] {
+            assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_ok());
+            for (n, out) in lock(&fun, &st, 64, host as usize, |l| {
+                vec![(Reg::V(1), 100 + l), (Reg::V(2), 900 + l)]
+            })
+            .iter()
+            .enumerate()
+            {
+                let expected = if n % 16 >= usize::from(amount) {
+                    100 + n as u32 - u32::from(amount)
+                } else if zero {
+                    0
+                } else {
+                    900 + n as u32
+                };
+                assert_eq!(
+                    get(out, Reg::V(2)),
+                    expected,
+                    "{asm}, lane {n}, host {host}"
+                );
+            }
+        }
+        for host in [4, 8] {
+            assert!(crate::shader::io::refuse_wave(&fun, &st, host, false).is_err());
+        }
+    }
+}
+
+#[test]
+fn dpp_row_shifts_under_partial_exec_or_partial_row_masks_stay_refused() {
+    assert_eq!(
+        first_cross_lane(&[
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ]),
+        "v_mov_b32 (dpp)"
+    );
+    assert_eq!(
+        first_cross_lane(&["v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0x5 bank_mask:0xf",]),
+        "v_mov_b32 (dpp)"
+    );
+    assert_eq!(
+        first_cross_lane(&[
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 3",
+            "s_mov_b32 exec_lo, -1",
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ]),
+        "v_mov_b32 (dpp)"
+    );
 }
 
 #[test]

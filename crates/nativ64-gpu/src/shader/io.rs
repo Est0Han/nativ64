@@ -760,6 +760,20 @@ pub fn refuse_wave(
     subgroup_size: u32,
     host_composed: bool,
 ) -> Result<HashSet<usize>, SpirvError> {
+    if subgroup_size < 16
+        && st
+            .masks
+            .lanes
+            .values()
+            .any(|u| matches!(u, structure::LaneUse::RowShift { .. }))
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: format!(
+                "a DPP row shift needs subgroups of at least 16 lanes, got {subgroup_size}"
+            ),
+        }));
+    }
     let wave = if func.wave32 { 32 } else { 64 };
     let halves = wave == 64 && subgroup_size == 32;
     if subgroup_size == wave || (host_composed && halves) {

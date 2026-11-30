@@ -15,6 +15,8 @@ use crate::shader::ir::{BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
 pub enum LaneUse {
     /// A mask uniform over every bit of its dword, read by `v_mov_b32` as 0 or -1.
     MaskDword,
+    /// A full-mask DPP16 right shift within each row of 16, under whole-wave EXEC.
+    RowShift { amount: u8, zero: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
     Copy,
     /// `v_readfirstlane` of a value the lanes may disagree on, in no waterfall: the value of
@@ -573,7 +575,32 @@ pub(super) fn lane_use(
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
     }
-    if i.dpp.is_some() {
+    if let Some(d) = i.dpp {
+        let whole = |s: Src| match s {
+            Src::Const(c) => c == u32::MAX,
+            // Save/restore sections remain the responsibility of the reduction analysis.
+            Src::Val(v) => matches!(f.vals[v.0 as usize].def, ValDef::Arg),
+            _ => false,
+        };
+        let exec: Vec<_> = inst
+            .imps
+            .iter()
+            .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+            .collect();
+        if n == "v_mov_b32"
+            && d.kind == crate::shader::gfx10::DppKind::Dpp16
+            && (0x111..=0x11f).contains(&d.ctrl)
+            && d.row_mask == 15
+            && d.bank_mask == 15
+            && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
+            && exec.len() == if f.wave32 { 1 } else { 2 }
+            && exec.iter().all(|(_, s)| whole(*s))
+        {
+            return Some(LaneUse::RowShift {
+                amount: (d.ctrl & 15) as u8,
+                zero: d.bound_ctrl,
+            });
+        }
         return None;
     }
     let src = |k: usize| inst.srcs.get(k).and_then(|v| v.first()).copied();
@@ -720,9 +747,17 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
         }
     }
     let mut out = HashMap::new();
-    for blk in &f.blocks {
+    let mut regions = None;
+    for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
             if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+                if matches!(u, LaneUse::RowShift { .. }) {
+                    let (divergent, looping) =
+                        regions.get_or_insert_with(|| divergent_blocks(f, m));
+                    if divergent.contains(&b) || looping.contains(&b) {
+                        continue;
+                    }
+                }
                 out.insert(inst.instr.at, u);
             }
         }

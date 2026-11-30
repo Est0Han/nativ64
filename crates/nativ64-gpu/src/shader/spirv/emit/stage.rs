@@ -314,6 +314,32 @@ impl<'a> Tr<'a> {
         r
     }
 
+    /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
+    /// index even at the boundary, then apply BOUND_CTRL to that destination.
+    pub(super) fn row_shift(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {
+        if let Some(stage) = &self.stage {
+            let group = match stage.io {
+                StageIo::Compute(c) => c.group.iter().product::<u32>(),
+                StageIo::Mesh(m) => m.group_lanes,
+                _ => return unsupported("a DPP row shift outside compute or mesh"),
+            };
+            if group % 16 != 0 {
+                return unsupported("a DPP row shift in a workgroup not divisible by 16");
+            }
+        }
+        let id = self.subgroup_id();
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let mask = self.g.k(15);
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[id, mask]);
+        let n = self.g.k(u32::from(amount));
+        let inside = self.g.op(Op::UGreaterThanEqual, tb, &[lane, n]);
+        let source = self.g.op(Op::ISub, tu, &[id, n]);
+        let safe = self.g.select(inside, source, id);
+        let shifted = self.g.shuffle(x, safe);
+        let outside = if zero { self.g.k(0) } else { old };
+        Ok(self.g.select(inside, shifted, outside))
+    }
+
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
         let tu = self.g.t_u32();
