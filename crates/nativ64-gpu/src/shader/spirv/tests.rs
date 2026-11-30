@@ -4144,11 +4144,32 @@ pub(crate) mod stage {
         let lines = vs_lines(&[
             "s_mov_b32 s9, 0",
             "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-            "s_and_b32 s5, s2, 0xff",
+            "s_and_b32 s5, s3, 0xff",
         ]);
         let (chunk, op) = refused(&vs_with(&lines, one_table));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn the_record_count_of_a_loaded_buffer_comes_from_its_view_record() {
+        let program = |used: &'static str| {
+            vs_with(
+                &vs_lines(&[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    used,
+                    "v_mov_b32 v4, s10",
+                    "exp pos0, v4, v4, v4, v4 done",
+                ]),
+                one_table,
+            )
+        };
+        let t = translate_full(&program("s_lshr_b32 s10, s2, 4"), None);
+        let none = translate_full(&program("s_mov_b32 s10, 0"), None);
+        // the record's kind, size and stride, and size / stride rounded up
+        assert!(count_op(&t.words, 61) >= count_op(&none.words, 61) + 3);
+        assert!(count_op(&t.words, 134) >= 1); // OpUDiv
     }
 
     #[test]

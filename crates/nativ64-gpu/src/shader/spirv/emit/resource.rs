@@ -42,10 +42,11 @@ pub(in crate::shader::spirv) struct Analysis {
     /// Every value that holds a dword of a loaded descriptor (the loads' results, and copies
     /// and phis of them).
     loaded: HashSet<Val>,
-    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load): the
-    /// program may compute with them (a texture's size).
+    /// The loaded values that are words 1 to 3 of an image descriptor (an 8-dword load) or
+    /// word 2 of a buffer descriptor (a 4-dword load): the program may compute with them (a
+    /// texture's size, a buffer's `num_records`).
     numeric: HashSet<Val>,
-    /// The table loads whose words 1 to 3 the program computes with: they are read from the
+    /// The table loads whose numeric words the program computes with: they are read from the
     /// view table.
     numeric_loads: HashSet<(usize, usize)>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
@@ -313,6 +314,8 @@ pub(in crate::shader::spirv) fn analyze(
             a.loaded.extend(i.dsts.iter().map(|d| d.1));
             if name == "s_load_dwordx8" {
                 a.numeric.extend(i.dsts[1..4].iter().map(|d| d.1));
+            } else if name == "s_load_dwordx4" {
+                a.numeric.insert(i.dsts[2].1);
             }
             // the slot's constant offset: what the program added to the table's address,
             // the immediate and a constant SGPR offset
@@ -706,6 +709,35 @@ impl<'a> Tr<'a> {
         })
     }
 
+    /// Word 2 of the buffer descriptor of the registry index `index` names, from its view
+    /// record (kind 1): the console's `num_records`, the size in bytes for a raw view (stride
+    /// 0), else in elements of the stride (rounded up: a constant buffer's 16-byte rows);
+    /// all ones for an unbounded size, 0 for a record of another kind.
+    fn num_records(&mut self, index: u32) -> u32 {
+        let rec = self.record(index);
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let kind = self.bda_u32(rec);
+        let at = self.add_k64(rec, 16);
+        let size = self.bda_u32(at);
+        let at = self.add_k64(rec, 20);
+        let stride = self.bda_u32(at);
+        let (zero, one, all) = (self.g.k(0), self.g.k(1), self.g.k(u32::MAX));
+        // (size + stride - 1) / stride in 64 bits, a stride of 0 dividing by 1
+        let raw = self.g.op(Op::IEqual, tb, &[stride, zero]);
+        let div = self.g.select(raw, one, stride);
+        let (s64, d64) = (self.zext(size), self.zext(div));
+        let t64 = self.t64();
+        let up = self.g.op(Op::IAdd, t64, &[s64, d64]);
+        let k1 = self.k64(1);
+        let up = self.g.op(Op::ISub, t64, &[up, k1]);
+        let q = self.g.op(Op::UDiv, t64, &[up, d64]);
+        let q = self.g.op(Op::UConvert, tu, &[q]);
+        let unbounded = self.g.op(Op::IEqual, tb, &[size, all]);
+        let q = self.g.select(unbounded, all, q);
+        let is_buf = self.g.op(Op::IEqual, tb, &[kind, one]);
+        self.g.select(is_buf, q, zero)
+    }
+
     /// The address of view record `index`.
     fn record(&mut self, index: u32) -> u32 {
         let t64 = self.t64();
@@ -1034,7 +1066,13 @@ impl<'a> Tr<'a> {
             let index = self.g.select(tagged, raw, null);
             out.push(Opd::V(index));
             if self.res().analysis.numeric_loads.contains(&(b, k)) {
-                out.extend(self.texture_words(index).map(Opd::V));
+                if n == 8 {
+                    out.extend(self.texture_words(index).map(Opd::V));
+                } else {
+                    let zero = self.g.k(0);
+                    let records = self.num_records(index);
+                    out.extend([Opd::V(zero), Opd::V(records)]);
+                }
             }
             while out.len() < n {
                 out.push(Opd::V(self.g.k(0)));

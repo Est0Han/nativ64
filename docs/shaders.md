@@ -1259,8 +1259,14 @@ it says otherwise.
    (bits 28-31); format, swizzle, tiling and depth bits are 0 (**[unverified]**: the public
    `SQ_IMG_RSRC_WORD*` layout, matching the shifts the programs apply to words 1 to 3). A
    table load whose words 1 to 3 are computed with reads them from the record (0 for a
-   record of another kind); dword 0 stays the registry index. Words 0 and 4 to 7, and the
-   words of a 4-dword descriptor, used as numbers are still refused. Unordered texture views
+   record of another kind); dword 0 stays the registry index. Word 2 of a 4-dword
+   descriptor (`num_records`: corpus mesh/ps/vs programs clamp or compare against a buffer's
+   size, `s_cselect`, `s_add`, `s_lshr`) is computed from a kind-1 record: the size in bytes
+   for a stride of 0, else the size divided by the stride rounded up (a CBV's 16-byte rows,
+   a structured or typed view's elements), all ones for an unbounded size, 0 for another
+   kind (**[unverified]**: an S# word 2 read as a number would read 0). Words 0 and 4 to 7,
+   and words 0, 1 and 3 of a 4-dword descriptor, used as numbers are still refused (corpus:
+   `v_writelane_b32` of word 0, an SGPR spill to a VGPR lane, ps 85). Unordered texture views
    have no such record yet.
    **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
    `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
