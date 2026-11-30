@@ -565,7 +565,8 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
 - `NATIV64_DUMP_AFTER_SLOW=<ms>` (with `NATIV64_DUMP_FROM`): once a present comes more than `<ms>`
   after the previous one (a scene load stalls the replay), every later frame is dumped, and
   `NATIV64_DUMP_DRAWS=slow+<n>` names the `n`th frame after that stall. Frame numbers drift by
-  hundreds between runs, so a fixed number misses the moment of interest.
+  hundreds between runs, so a fixed number misses the moment of interest. With it set, the
+  periodic dumps (1, 2, 4, ... and every 60th frame) stop, so they do not shift the run.
 - `NATIV64_VK_FAULT=1` (NVIDIA: `VK_NV_device_diagnostic_checkpoints`, `VK_EXT_device_fault`)
   sets a checkpoint before each draw and dispatch, noted with the frame, the pipeline and the
   root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the

@@ -96,6 +96,14 @@ pub fn dump_wanted(frame: u64) -> bool {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     });
+    if std::env::var_os("NATIV64_DUMP_AFTER_SLOW").is_some() {
+        // Waiting for the stall: no periodic dumps (each costs seconds and shifts the run); then
+        // the dense dump, or only the frame `NATIV64_DUMP_DRAWS` names.
+        return frame >= from
+            && (super::inspect::is_draws_frame(frame)
+                || (SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+                    && std::env::var_os("NATIV64_DUMP_DRAWS").is_none()));
+    }
     frame >= from
         && ((SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
             && std::env::var_os("NATIV64_DUMP_DRAWS").is_none())

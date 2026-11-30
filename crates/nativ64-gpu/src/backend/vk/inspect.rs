@@ -36,7 +36,7 @@ pub fn draws_frame() -> Option<u64> {
 
 /// Whether `frame` is the frame `NATIV64_DUMP_DRAWS` names: a number, or `slow+<n>`, the `n`th
 /// frame after the one `NATIV64_DUMP_AFTER_SLOW` caught (frame numbers drift between runs).
-fn is_draws_frame(frame: u64) -> bool {
+pub(super) fn is_draws_frame(frame: u64) -> bool {
     static SLOW: OnceLock<Option<u64>> = OnceLock::new();
     let slow = *SLOW.get_or_init(|| {
         dir()?;
