@@ -52,6 +52,8 @@
 030011d700030202	v_pack_b32_f16 v3, v0, v1
 031811d700030202	v_pack_b32_f16 v3, v0, v1 op_sel:[1,1]
 030020cc00030a04	v_fma_mix_f32 v3, v0, v1, v2
+034016cc00030a1c	v_dot4_i32_i8 v3, v0, v1, v2
+034017cc00030a1c	v_dot4_u32_u8 v3, v0, v1, v2
 034020cc00030a0c	v_fma_mix_f32 v3, v0, v1, v2 op_sel_hi:[1,0,1]
 030820cc00030a0c	v_fma_mix_f32 v3, v0, v1, v2 op_sel:[1,0,0] op_sel_hi:[1,0,0]
 030021cc00030a04	v_fma_mixlo_f16 v3, v0, v1, v2

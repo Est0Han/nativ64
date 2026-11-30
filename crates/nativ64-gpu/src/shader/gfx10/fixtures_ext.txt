@@ -4830,6 +4830,249 @@ a05012ccb71cfe74	v_pk_max_f16 v160, 55, v14 op_sel:[0,1] op_sel_hi:[0,1] neg_lo:
 194012cc2414c113	v_pk_max_f16 v25, s36, 10 op_sel_hi:[0,1]
 79ca12cc8adc8526	v_pk_max_f16 v121, 10, src_private_limit op_sel:[1,0] op_sel_hi:[0,0] neg_lo:[1,0] neg_hi:[0,1] clamp
 935112ccfd00643a	v_pk_max_f16 v147, src_scc, s0 op_sel:[0,1] neg_lo:[1,0] neg_hi:[1,0]
+010013cc040b1a00	v_dot2_f32_f16 v1, v4, v5, s6 op_sel_hi:[0,0,0]
+82b513cc3147d17b	v_dot2_f32_f16 v130, v49, 35, 2.0 op_sel:[0,1,1] op_sel_hi:[1,1,0] neg_lo:[1,1,0] neg_hi:[1,0,1] clamp
+030013cc8f7eca1a	v_dot2_f32_f16 v3, 15, v63, 50 op_sel_hi:[1,1,0]
+3f9a13cc51fa8d6a	v_dot2_f32_f16 v63, s81, src_scc, 35 op_sel:[1,1,0] op_sel_hi:[1,0,0] neg_lo:[1,1,0] neg_hi:[0,1,0] clamp
+ae0013cc23e1fa0d	v_dot2_f32_f16 v174, v35, v112, v126 op_sel_hi:[1,0,0]
+2d7e13cc23191782	v_dot2_f32_f16 v45, v35, v140, 5 op_sel:[1,1,1] op_sel_hi:[0,0,1] neg_lo:[0,0,1] neg_hi:[0,1,1]
+a66a13cc23c7004c	v_dot2_f32_f16 v166, v35, s99, v0 op_sel:[1,0,1] op_sel_hi:[1,0,1] neg_lo:[0,1,0] neg_hi:[0,1,0]
+c62713ccbcfc2a82	v_dot2_f32_f16 v198, 60, v126, 10 op_sel:[0,0,1] op_sel_hi:[0,0,0] neg_lo:[0,0,1] neg_hi:[1,1,1]
+b8f713cc2aa31ccc	v_dot2_f32_f16 v184, v42, s81, v7 op_sel:[0,1,1] op_sel_hi:[1,0,1] neg_lo:[0,1,1] neg_hi:[1,1,1] clamp
+318013cc9efcdc13	v_dot2_f32_f16 v49, 30, exec_lo, -4.0 op_sel_hi:[0,1,0] clamp
+059313ccf1fcc6b3	v_dot2_f32_f16 v5, -0.5, v126, -0.5 op_sel:[0,1,0] op_sel_hi:[0,1,0] neg_lo:[1,0,1] neg_hi:[1,1,0] clamp
+a7c013cc93fdac01	v_dot2_f32_f16 v167, v147, exec_lo, vcc_hi op_sel_hi:[0,0,1] clamp
+ba3b13cc7efa8cf2	v_dot2_f32_f16 v186, exec_lo, null, 35 op_sel:[1,1,1] op_sel_hi:[0,1,0] neg_lo:[1,1,1] neg_hi:[1,1,0]
+087613ccc6a041e3	v_dot2_f32_f16 v8, -6, -16, -16 op_sel:[0,1,1] op_sel_hi:[0,0,1] neg_lo:[1,1,1] neg_hi:[0,1,1]
+92c213ccc10aa136	v_dot2_f32_f16 v146, -1, 5, v168 op_sel_hi:[0,1,1] neg_lo:[1,0,0] neg_hi:[0,1,0] clamp
+2b6213ccc449c433	v_dot2_f32_f16 v43, v196, s36, -0.5 op_sel:[0,0,1] op_sel_hi:[0,1,1] neg_lo:[1,0,0] neg_hi:[0,1,0]
+648013cc38b51007	v_dot2_f32_f16 v100, v56, s90, v196 op_sel_hi:[0,0,0] clamp
+b6db13cc00f1d9e3	v_dot2_f32_f16 v182, v0, 0.15915494, 4.0 op_sel:[1,1,0] op_sel_hi:[0,0,1] neg_lo:[1,1,1] neg_hi:[1,1,0] clamp
+38c213cc7eb4145a	v_dot2_f32_f16 v56, exec_lo, s90, 5 neg_lo:[0,1,0] neg_hi:[0,1,0] clamp
+528a13ccc6a8e27b	v_dot2_f32_f16 v82, -6, v84, 0.15915494 op_sel:[1,0,0] op_sel_hi:[1,1,0] neg_lo:[1,1,0] neg_hi:[0,1,0] clamp
+24c013ccff38721c003c003c	v_dot2_f32_f16 v36, 0x3c003c00, v28, v28 clamp
+148013cc5b9bda0b	v_dot2_f32_f16 v20, v91, v77, 4.0 op_sel_hi:[1,0,0] clamp
+a76d13cc1b628e12	v_dot2_f32_f16 v167, s27, v49, 35 op_sel:[1,0,1] op_sel_hi:[0,1,1] neg_hi:[1,0,1]
+a24013cc85fe191defbeadde	v_dot2_f32_f16 v162, 5, 0xdeadbeef, v70
+c18013cc382b3a14	v_dot2_f32_f16 v193, v56, v21, v14 op_sel_hi:[0,1,0] clamp
+828013cca8006806	v_dot2_f32_f16 v130, 40, s0, v154 op_sel_hi:[0,0,0] clamp
+a63413ccff428f4900400000	v_dot2_f32_f16 v166, lit(0x4000), v161, s99 op_sel:[0,1,1] op_sel_hi:[1,0,0] neg_lo:[0,1,0] neg_hi:[0,0,1]
+b90e13ccffb60232003c003c	v_dot2_f32_f16 v185, 0x3c003c00, v91, 0 op_sel:[1,0,0] op_sel_hi:[0,1,0] neg_lo:[1,0,0] neg_hi:[0,1,1]
+48a213ccadf86c10	v_dot2_f32_f16 v72, 45, m0, s27 op_sel:[0,0,1] op_sel_hi:[0,1,0] neg_hi:[0,1,0] clamp
+1ded13ccd00eaa99	v_dot2_f32_f16 v29, -16, v7, vcc_lo op_sel:[1,0,1] neg_lo:[0,0,1] neg_hi:[1,0,1] clamp
+134013cca82bae19	v_dot2_f32_f16 v19, v168, v21, vcc_hi
+755d13cc8c7f70bc	v_dot2_f32_f16 v117, v140, s63, v28 op_sel:[1,1,0] neg_lo:[1,0,1] neg_hi:[1,0,1]
+3e4013ccf5360004	v_dot2_f32_f16 v62, -2.0, s27, v0 op_sel_hi:[0,0,1]
+22c013ccfdc6b410	v_dot2_f32_f16 v34, src_scc, s99, s45 op_sel_hi:[0,1,1] clamp
+2c7a13ccb728d173	v_dot2_f32_f16 v44, 55, 20, 2.0 op_sel:[1,1,1] op_sel_hi:[0,1,1] neg_lo:[1,1,0] neg_hi:[0,1,0]
+029013cc1547a23a	v_dot2_f32_f16 v2, v21, v35, 40 op_sel:[0,1,0] op_sel_hi:[1,1,0] neg_lo:[1,0,0] clamp
+acea13ccf436ccbb	v_dot2_f32_f16 v172, 2.0, s27, -1.0 op_sel:[1,0,1] neg_lo:[1,0,1] neg_hi:[0,1,0] clamp
+c54013cc85e9c503	v_dot2_f32_f16 v197, v133, 2.0, -0.5 op_sel_hi:[0,0,1]
+abd113cc1c476ace	v_dot2_f32_f16 v171, v28, v35, v154 op_sel:[0,1,0] op_sel_hi:[1,0,1] neg_lo:[0,1,1] neg_hi:[1,0,0] clamp
+278813ccad466a36	v_dot2_f32_f16 v39, 45, v35, v154 op_sel:[1,0,0] op_sel_hi:[0,1,0] neg_lo:[1,0,0] clamp
+159213ccf1e24d46	v_dot2_f32_f16 v21, -0.5, -0.5, v147 op_sel:[0,1,0] op_sel_hi:[0,0,0] neg_lo:[0,1,0] neg_hi:[0,1,0] clamp
+565d13ccb29a4e9e	v_dot2_f32_f16 v86, 50, v77, v147 op_sel:[1,1,0] neg_lo:[0,0,1] neg_hi:[1,0,1]
+5e3413cc85e05654	v_dot2_f32_f16 v94, 5, v112, v21 op_sel:[0,1,1] op_sel_hi:[0,1,0] neg_lo:[0,1,0] neg_hi:[0,0,1]
+a38013cc0715f91d	v_dot2_f32_f16 v163, v7, 10, v126 op_sel_hi:[1,1,0] clamp
+125913ccf11250e5	v_dot2_f32_f16 v18, -0.5, s9, v84 op_sel:[1,1,0] op_sel_hi:[0,0,1] neg_lo:[1,1,1] neg_hi:[1,0,0]
+134013cc0e49c414	v_dot2_f32_f16 v19, v14, s36, v49 op_sel_hi:[0,1,1]
+1fdc13cc0eeb3d3a	v_dot2_f32_f16 v31, v14, -2.0, 15 op_sel:[1,1,0] neg_lo:[1,0,0] neg_hi:[0,0,1] clamp
+a90013cc7d6cc81a	v_dot2_f32_f16 v169, null, s54, 50 op_sel_hi:[1,1,0]
+9a5613cc62e9f5d6	v_dot2_f32_f16 v154, v98, 2.0, v189 op_sel:[0,1,0] op_sel_hi:[0,1,1] neg_lo:[0,1,1] neg_hi:[0,1,1]
+c34013ccbcc6301e	v_dot2_f32_f16 v195, 60, s99, v140
+a18013cc8cb7c215	v_dot2_f32_f16 v161, v140, v91, v112 op_sel_hi:[0,1,0] clamp
+338013cc0924a819	v_dot2_f32_f16 v51, s9, s18, vcc_lo op_sel_hi:[1,1,0] clamp
+7cc013cc2a150114	v_dot2_f32_f16 v124, v42, 10, v0 op_sel_hi:[0,1,1] clamp
+c5ea13cc6a6e411b	v_dot2_f32_f16 v197, vcc_lo, 55, -16 op_sel:[1,0,1] neg_hi:[0,1,0] clamp
+9e0d13ccf80036ed	v_dot2_f32_f16 v158, 0.15915494, v0, v77 op_sel:[1,0,0] op_sel_hi:[1,0,0] neg_lo:[1,1,1] neg_hi:[1,0,1]
+7df813cc9ae92dc3	v_dot2_f32_f16 v125, v154, 2.0, -11 op_sel:[1,1,1] op_sel_hi:[0,0,1] neg_lo:[0,1,1] clamp
+460013cc8591d81b	v_dot2_f32_f16 v70, v133, s72, 4.0 op_sel_hi:[1,1,0]
+010014cc040b1a00	v_dot2_i32_i16 v1, v4, v5, s6 op_sel_hi:[0,0,0]
+692b14cc4db5bc4e	v_dot2_i32_i16 v105, v77, s90, v175 op_sel:[1,0,1] op_sel_hi:[1,0,0] neg_lo:[0,1,0] neg_hi:[1,1,0]
+187c14ccf4e8713c	v_dot2_i32_i16 v24, 2.0, 2.0, v28 op_sel:[1,1,1] neg_lo:[1,0,0] neg_hi:[0,0,1]
+a6c014ccf41e190d	v_dot2_i32_i16 v166, 2.0, 15, v70 op_sel_hi:[1,0,1] clamp
+968014cc3151350d	v_dot2_i32_i16 v150, v49, 40, v77 op_sel_hi:[1,0,0] clamp
+19b814ccf1e41df4	v_dot2_i32_i16 v25, -0.5, 1.0, v7 op_sel:[1,1,1] op_sel_hi:[0,1,0] neg_lo:[1,1,1] clamp
+2e8d14cca8a92e9b	v_dot2_i32_i16 v46, v168, v84, -11 op_sel:[1,0,0] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[1,0,1] clamp
+918014cc800a0100	v_dot2_i32_i16 v145, 0, 5, s0 op_sel_hi:[0,0,0] clamp
+864014cc690b6702	v_dot2_i32_i16 v134, v105, v133, 25 op_sel_hi:[0,0,1]
+5ba214ccaf01de72	v_dot2_i32_i16 v91, v175, v0, 55 op_sel:[0,0,1] op_sel_hi:[0,1,0] neg_lo:[1,1,0] neg_hi:[0,1,0] clamp
+070014cccb2ae20b	v_dot2_i32_i16 v7, -11, v21, 0.15915494 op_sel_hi:[1,0,0]
+25c014ccf0fa381c	v_dot2_i32_i16 v37, 0.5, null, v14 clamp
+4f1014ccf8e02688	v_dot2_i32_i16 v79, 0.15915494, v112, s9 op_sel:[0,1,0] op_sel_hi:[1,0,0] neg_lo:[0,0,1]
+60db14ccf2e4019c	v_dot2_i32_i16 v96, 1.0, 1.0, v0 op_sel:[1,1,0] neg_lo:[0,0,1] neg_hi:[1,1,0] clamp
+2dc014cc3f42b702	v_dot2_i32_i16 v45, s63, v161, 45 op_sel_hi:[0,0,1] clamp
+1de414cc99fefd6378563412	v_dot2_i32_i16 v29, 25, 0x12345678, 0x12345678 op_sel:[0,0,1] op_sel_hi:[0,0,1] neg_lo:[1,1,0] neg_hi:[0,0,1] clamp
+404014cc3f51c10d	v_dot2_i32_i16 v64, v63, 40, v112 op_sel_hi:[1,0,1]
+0d8014cc3851050b	v_dot2_i32_i16 v13, v56, 40, -1 op_sel_hi:[1,0,0] clamp
+1b7a14cc7d96d930	v_dot2_i32_i16 v27, null, -11, s54 op_sel:[1,1,1] op_sel_hi:[0,1,1] neg_lo:[1,0,0] neg_hi:[0,1,0]
+70ad14ccf64622b1	v_dot2_i32_i16 v112, 4.0, v35, s72 op_sel:[1,0,1] op_sel_hi:[0,1,0] neg_lo:[1,0,1] neg_hi:[1,0,1] clamp
+a18014ccb7f03515	v_dot2_i32_i16 v161, 55, 0.15915494, v77 op_sel_hi:[0,1,0] clamp
+b4d114cc8c63c2e3	v_dot2_i32_i16 v180, v140, v49, 0.5 op_sel:[0,1,0] op_sel_hi:[0,0,1] neg_lo:[1,1,1] neg_hi:[1,0,0] clamp
+993914ccf8e03e5a	v_dot2_i32_i16 v153, 0.15915494, v112, 15 op_sel:[1,1,1] op_sel_hi:[1,1,0] neg_lo:[0,1,0] neg_hi:[1,0,0]
+a46d14ccaf79316e	v_dot2_i32_i16 v164, v175, 60, v140 op_sel:[1,0,1] op_sel_hi:[1,0,1] neg_lo:[1,1,0] neg_hi:[1,0,1]
+57c014ccfde01602	v_dot2_i32_i16 v87, src_scc, v112, 5 op_sel_hi:[0,0,1] clamp
+b3a514ccb75ad978	v_dot2_i32_i16 v179, 55, 45, s54 op_sel:[0,0,1] op_sel_hi:[1,1,0] neg_lo:[1,1,0] neg_hi:[1,0,1] clamp
+263514cc0ea3642a	v_dot2_i32_i16 v38, v14, s81, 25 op_sel:[0,1,1] op_sel_hi:[1,0,0] neg_lo:[1,0,0] neg_hi:[1,0,1]
+248014ccf5dc051b	v_dot2_i32_i16 v36, -2.0, src_private_limit, -1 op_sel_hi:[1,1,0] clamp
+5c3414ccafdda162	v_dot2_i32_i16 v92, v175, src_private_limit, 40 op_sel:[0,1,1] op_sel_hi:[0,0,0] neg_lo:[1,1,0] neg_hi:[0,0,1]
+013a14cc099afed8	v_dot2_i32_i16 v1, s9, v77, s63 op_sel:[1,1,1] op_sel_hi:[1,1,0] neg_lo:[0,1,1] neg_hi:[0,1,0]
+4ac014cc5b6d6c0d	v_dot2_i32_i16 v74, v91, s54, v91 op_sel_hi:[1,0,1] clamp
+b13b14cc38e5c11d	v_dot2_i32_i16 v177, v56, 1.0, v112 op_sel:[1,1,1] op_sel_hi:[1,1,0] neg_hi:[1,1,0]
+456014cc5b298d34	v_dot2_i32_i16 v69, v91, 20, v35 op_sel:[0,0,1] op_sel_hi:[0,1,1] neg_lo:[1,0,0]
+348e14cc1b36301e	v_dot2_i32_i16 v52, s27, s27, v140 op_sel:[1,0,0] op_sel_hi:[1,1,0] neg_hi:[0,1,1] clamp
+5bb614cc7e46fdf0	v_dot2_i32_i16 v91, exec_lo, 35, s63 op_sel:[0,1,1] op_sel_hi:[0,1,0] neg_lo:[1,1,1] neg_hi:[0,1,1] clamp
+2c9e14cca1ff510500400000	v_dot2_i32_i16 v44, v161, 0x4000, v84 op_sel:[1,1,0] op_sel_hi:[0,0,0] neg_hi:[0,1,1] clamp
+61c014cca3488406	v_dot2_i32_i16 v97, 35, s36, v161 op_sel_hi:[0,0,1] clamp
+4a4014ccf8fc1017	v_dot2_i32_i16 v74, 0.15915494, exec_lo, v196 op_sel_hi:[0,1,1]
+1d8014cc092ac213	v_dot2_i32_i16 v29, s9, v21, 0.5 op_sel_hi:[0,1,0] clamp
+057d14ccb72a1a85	v_dot2_i32_i16 v5, 55, v21, v70 op_sel:[1,1,1] op_sel_hi:[0,0,1] neg_lo:[0,0,1] neg_hi:[1,0,1]
+889e14cc9e5a1833	v_dot2_i32_i16 v136, 30, s45, -6 op_sel:[1,1,0] op_sel_hi:[0,1,0] neg_lo:[1,0,0] neg_hi:[0,1,1] clamp
+764014cc12a2b418	v_dot2_i32_i16 v118, s18, s81, s45
+c73014ccb6ebd9ae	v_dot2_i32_i16 v199, v182, -2.0, v182 op_sel:[0,1,1] op_sel_hi:[1,0,0] neg_lo:[1,0,1]
+1e4014cc36b44411	v_dot2_i32_i16 v30, s54, s90, s81 op_sel_hi:[0,1,1]
+5a8014cc636c1017	v_dot2_i32_i16 v90, s99, s54, v196 op_sel_hi:[0,1,0] clamp
+270014cc0996b508	v_dot2_i32_i16 v39, s9, -11, s45 op_sel_hi:[1,0,0]
+b12514ccb2708aa5	v_dot2_i32_i16 v177, 50, v56, v98 op_sel:[0,0,1] op_sel_hi:[0,0,0] neg_lo:[1,0,1] neg_hi:[1,0,1]
+010015cc040b1a00	v_dot2_u32_u16 v1, v4, v5, s6 op_sel_hi:[0,0,0]
+055e15cc5ab48436	v_dot2_u32_u16 v5, s90, s90, v161 op_sel:[1,1,0] op_sel_hi:[0,1,1] neg_lo:[1,0,0] neg_hi:[0,1,1]
+c22915cc7ceeca5a	v_dot2_u32_u16 v194, m0, v119, 50 op_sel:[1,0,1] op_sel_hi:[1,1,0] neg_lo:[0,1,0] neg_hi:[1,0,0]
+788915ccbd7f3a34	v_dot2_u32_u16 v120, v189, v63, v14 op_sel:[1,0,0] op_sel_hi:[0,1,0] neg_lo:[1,0,0] neg_hi:[1,0,0] clamp
+c58015cc54edc51c	v_dot2_u32_u16 v197, v84, 4.0, v49 op_sel_hi:[1,1,0] clamp
+2c4015cc63367812	v_dot2_u32_u16 v44, s99, s27, 30 op_sel_hi:[0,1,1]
+313915cc5ab6fa0d	v_dot2_u32_u16 v49, s90, v91, v126 op_sel:[1,1,1] op_sel_hi:[1,0,0] neg_hi:[1,0,0]
+2c0015ccb25af506	v_dot2_u32_u16 v44, 50, 45, v189 op_sel_hi:[0,0,0]
+194415cc072b52aa	v_dot2_u32_u16 v25, v7, v21, 20 op_sel_hi:[1,0,1] neg_lo:[1,0,1] neg_hi:[0,0,1]
+ac8015cc46710603	v_dot2_u32_u16 v172, v70, v56, -1 op_sel_hi:[0,0,0] clamp
+104015ccc47bdf05	v_dot2_u32_u16 v16, v196, v189, v119 op_sel_hi:[0,0,1]
+9f0015cc46d7040b	v_dot2_u32_u16 v159, v70, vcc_hi, -1 op_sel_hi:[1,0,0]
+bdc015cc1c254c06	v_dot2_u32_u16 v189, v28, s18, v147 op_sel_hi:[0,0,1] clamp
+c1c015cc24e84d0e	v_dot2_u32_u16 v193, s36, 2.0, v147 op_sel_hi:[1,0,1] clamp
+205f15cc5af0894d	v_dot2_u32_u16 v32, s90, 0.15915494, v98 op_sel:[1,1,0] op_sel_hi:[1,0,1] neg_lo:[0,1,0] neg_hi:[1,1,1]
+bd8015ccf09a4203	v_dot2_u32_u16 v189, 0.5, v77, -16 op_sel_hi:[0,0,0] clamp
+313315cc1236a0a2	v_dot2_u32_u16 v49, s18, s27, 40 op_sel:[0,1,1] op_sel_hi:[0,0,0] neg_lo:[1,0,1] neg_hi:[1,1,0]
+5f8d15cc0ee765ba	v_dot2_u32_u16 v95, v14, -1.0, 25 op_sel:[1,0,0] op_sel_hi:[1,1,0] neg_lo:[1,0,1] neg_hi:[1,0,1] clamp
+b60015ccf5006a1e	v_dot2_u32_u16 v182, -2.0, v0, v154 op_sel_hi:[1,1,0]
+588e15ccc65a2159	v_dot2_u32_u16 v88, -6, 45, s72 op_sel:[1,0,0] op_sel_hi:[1,1,0] neg_lo:[0,1,0] neg_hi:[0,1,1] clamp
+898015cc516ed903	v_dot2_u32_u16 v137, s81, 55, 4.0 op_sel_hi:[0,0,0] clamp
+3a0015ccff82bd1678563412	v_dot2_u32_u16 v58, 0x12345678, -1, v175 op_sel_hi:[0,1,0]
+7f4415ccff6c137700400000	v_dot2_u32_u16 v127, 0x4000, v182, v196 op_sel_hi:[0,1,1] neg_lo:[1,1,0] neg_hi:[0,0,1]
+2b0015ccafa3100f	v_dot2_u32_u16 v43, v175, s81, v196 op_sel_hi:[1,0,0]
+924015cc1c6f891d	v_dot2_u32_u16 v146, v28, 55, v98
+8fc015cc7e900018	v_dot2_u32_u16 v143, exec_lo, s72, s0 clamp
+354915ccf8fc563c	v_dot2_u32_u16 v53, 0.15915494, v126, v21 op_sel:[1,0,0] neg_lo:[1,0,0] neg_hi:[1,0,0]
+1de115ccafed890d	v_dot2_u32_u16 v29, v175, 4.0, v98 op_sel:[0,0,1] op_sel_hi:[1,0,1] neg_hi:[1,0,0] clamp
+520015cc8c974103	v_dot2_u32_u16 v82, v140, -11, -16 op_sel_hi:[0,0,0]
+968015ccf132190d	v_dot2_u32_u16 v150, -0.5, 25, v70 op_sel_hi:[1,0,0] clamp
+6fc015cc2d7a1307	v_dot2_u32_u16 v111, s45, v189, v196 op_sel_hi:[0,0,1] clamp
+7d3d15cc5ba36836	v_dot2_u32_u16 v125, v91, s81, v154 op_sel:[1,1,1] op_sel_hi:[0,1,0] neg_lo:[1,0,0] neg_hi:[1,0,1]
+767515cc8a3279da	v_dot2_u32_u16 v118, 10, 25, 30 op_sel:[0,1,1] neg_lo:[0,1,1] neg_hi:[1,0,1]
+278b15ccf8ee3eb2	v_dot2_u32_u16 v39, 0.15915494, v119, 15 op_sel:[1,0,0] op_sel_hi:[0,1,0] neg_lo:[1,0,1] neg_hi:[1,1,0] clamp
+bd6815cc317bf73b	v_dot2_u32_u16 v189, v49, v189, src_scc op_sel:[1,0,1] neg_lo:[1,0,0]
+955a15cc7e788975	v_dot2_u32_u16 v149, exec_lo, 60, v98 op_sel:[1,1,0] op_sel_hi:[0,1,1] neg_lo:[1,1,0] neg_hi:[0,1,0]
+09be15cc6a3cb953	v_dot2_u32_u16 v9, vcc_lo, 30, src_private_limit op_sel:[1,1,1] op_sel_hi:[0,1,0] neg_lo:[0,1,0] neg_hi:[0,1,1] clamp
+60de15cc7d9a2a3a	v_dot2_u32_u16 v96, null, v77, 10 op_sel:[1,1,0] neg_lo:[1,0,0] neg_hi:[0,1,1] clamp
+abbf15ccd00ac33b	v_dot2_u32_u16 v171, -16, v133, 0.5 op_sel:[1,1,1] op_sel_hi:[1,1,0] neg_lo:[1,0,0] neg_hi:[1,1,1] clamp
+4fc015ccf1fc1612	v_dot2_u32_u16 v79, -0.5, v126, 5 op_sel_hi:[0,1,1] clamp
+b34015cc8c0ba316	v_dot2_u32_u16 v179, v140, v133, v168 op_sel_hi:[0,1,1]
+84ee15cc7e37e08b	v_dot2_u32_u16 v132, v126, s27, 0.15915494 op_sel:[1,0,1] op_sel_hi:[1,0,1] neg_lo:[0,0,1] neg_hi:[0,1,1] clamp
+a5cb15ccf4ecf1ea	v_dot2_u32_u16 v165, 2.0, 4.0, 60 op_sel:[1,0,0] op_sel_hi:[1,0,1] neg_lo:[1,1,1] neg_hi:[1,1,0] clamp
+b4d615cc4800ac01	v_dot2_u32_u16 v180, s72, s0, vcc_hi op_sel:[0,1,0] op_sel_hi:[0,0,1] neg_hi:[0,1,1] clamp
+b7c015cc466d641a	v_dot2_u32_u16 v183, v70, s54, 25 clamp
+90b615cc0000a814	v_dot2_u32_u16 v144, s0, s0, v42 op_sel:[0,1,1] op_sel_hi:[0,1,0] neg_hi:[0,1,1] clamp
+8b9e15ccff6c88d5003c003c	v_dot2_u32_u16 v139, 0x3c003c00, s54, v98 op_sel:[1,1,0] op_sel_hi:[0,1,0] neg_lo:[0,1,1] neg_hi:[0,1,1] clamp
+010016cc040b1a00	v_dot4_i32_i8 v1, v4, v5, s6
+450016cc6a36f411	v_dot4_i32_i8 v69, vcc_lo, s27, null
+a18016ccf5e6e113	v_dot4_i32_i8 v161, -2.0, -1.0, 0.15915494 clamp
+7c4016ccd0d2120f	v_dot4_i32_i8 v124, -16, v105, v196
+170016cca382a11e	v_dot4_i32_i8 v23, 35, -1, v168
+3cc016ccc642ff18	v_dot4_i32_i8 v60, -6, v161, s63 clamp
+06c016cc8afec9020000803f	v_dot4_i32_i8 v6, 10, lit(0x3f800000), 50 clamp
+a80016ccf3e6d503	v_dot4_i32_i8 v168, -1.0, -1.0, -2.0
+ad8016cc48a2f40b	v_dot4_i32_i8 v173, s72, s81, src_scc clamp
+790016cc00b6de3a	v_dot4_i32_i8 v121, s0, v91, 55 neg_lo:[1,0,0]
+05c016ccc6eedd05	v_dot4_i32_i8 v5, -6, -4.0, v119 clamp
+120016cc5a00fe0c	v_dot4_i32_i8 v18, s90, v0, v63
+158016ccaf51ff0b78563412	v_dot4_i32_i8 v21, v175, v168, 0x12345678 clamp
+1dc216cc00ea4900	v_dot4_i32_i8 v29, s0, -2.0, s18 neg_hi:[0,1,0] clamp
+b10016cc3f719208	v_dot4_i32_i8 v177, v63, v56, s36
+8a8016cc7755ca1a	v_dot4_i32_i8 v138, v119, v42, 50 clamp
+ae0016cc99a04511	v_dot4_i32_i8 v174, 25, -16, s81
+60c016ccf7e0bd06	v_dot4_i32_i8 v96, -4.0, 0.5, v175 clamp
+ae8016ccbcec0108	v_dot4_i32_i8 v174, 60, 4.0, s0 clamp
+9ec016cc318da911	v_dot4_i32_i8 v158, v49, -6, vcc_lo clamp
+ab0016cc1b2ade0d	v_dot4_i32_i8 v171, s27, v21, v119
+a7c116cc7c5af0a9	v_dot4_i32_i8 v167, m0, s45, m0 neg_lo:[1,0,1] neg_hi:[1,0,0] clamp
+6c8016cc858d3515	v_dot4_i32_i8 v108, v133, -6, v77 clamp
+9f8016cc5be70104	v_dot4_i32_i8 v159, v91, -1.0, v0 clamp
+6fc016ccf112d81e	v_dot4_i32_i8 v111, -0.5, s9, v182 clamp
+7e4016cccbc45202	v_dot4_i32_i8 v126, -11, v98, 20
+29c116cc7c504d4e	v_dot4_i32_i8 v41, m0, 40, v147 neg_lo:[0,1,0] neg_hi:[1,0,0] clamp
+9f0016ccf32a8e12	v_dot4_i32_i8 v159, -1.0, v21, 35
+aa0016cc12468e02	v_dot4_i32_i8 v170, s18, v35, 35
+010017cc040b1a00	v_dot4_u32_u8 v1, v4, v5, s6
+1a4017cc63007a02	v_dot4_u32_u8 v26, s99, v0, 30
+08c017ccff96b512efbeadde	v_dot4_u32_u8 v8, 0xdeadbeef, -11, 45 clamp
+8c0017ccf748f406	v_dot4_u32_u8 v140, -4.0, s36, v189
+a40017ccf3b4840e	v_dot4_u32_u8 v164, -1.0, s90, v161
+268017cca1516d1d	v_dot4_u32_u8 v38, v161, 40, v91 clamp
+8c4017cc7013d806	v_dot4_u32_u8 v140, v112, s9, v182
+418017cc3ffdda16	v_dot4_u32_u8 v65, v63, v126, v182 clamp
+b54017cc7eb7da1e	v_dot4_u32_u8 v181, v126, v91, v182
+c40017cc54fd6c1d	v_dot4_u32_u8 v196, v84, exec_lo, v91
+4e4017cc7e6c030a	v_dot4_u32_u8 v78, exec_lo, v182, 0
+c6c217cc232bdaab	v_dot4_u32_u8 v198, v35, v21, 4.0 neg_lo:[1,0,1] neg_hi:[0,1,0] clamp
+488017ccee7a171e	v_dot4_u32_u8 v72, src_private_limit, v189, v133 clamp
+13c017cc6955ba1b	v_dot4_u32_u8 v19, v105, v42, src_private_limit clamp
+510017cc7e7a7b1a	v_dot4_u32_u8 v81, exec_lo, v189, 30
+51c017cca3fa0012	v_dot4_u32_u8 v81, 35, null, 0 clamp
+304017cc7e00de0d	v_dot4_u32_u8 v48, exec_lo, v0, v119
+060017ccb25e1b1b	v_dot4_u32_u8 v6, 50, v175, -6
+8a0017ccfd88ab14	v_dot4_u32_u8 v138, src_scc, v196, v42
+3d4017cc8f0ede0d	v_dot4_u32_u8 v61, 15, v7, v119
+010018cc040b1a00	v_dot8_i32_i4 v1, v4, v5, s6
+618018cc7e708616	v_dot8_i32_i4 v97, exec_lo, v56, v161 clamp
+b10018cc8571521a	v_dot8_i32_i4 v177, v133, v56, 20
+b8c018ccffe0321e0000803f	v_dot8_i32_i4 v184, lit(0x3f800000), v112, v140 clamp
+b2c018ccfd7e5604	v_dot8_i32_i4 v178, src_scc, v63, v21 clamp
+328018cc7e91f41b	v_dot8_i32_i4 v50, v126, s72, src_scc clamp
+420018cca8e00110	v_dot8_i32_i4 v66, 40, 0.5, s0
+a60118ccff14e1eb0000ffff	v_dot8_i32_i4 v166, 0xffff0000, 10, 0.15915494 neg_lo:[1,1,1] neg_hi:[1,0,0]
+67c018ccf5e26901	v_dot8_i32_i4 v103, -2.0, -0.5, s90 clamp
+1f0018ccf19af219	v_dot8_i32_i4 v31, -0.5, v77, m0
+b90018ccff14a106efbeadde	v_dot8_i32_i4 v185, 0xdeadbeef, 10, v168
+810018cc0037f41b	v_dot8_i32_i4 v129, v0, s27, src_scc
+964118ccf564c553	v_dot8_i32_i4 v150, -2.0, 50, -0.5 neg_lo:[0,1,0] neg_hi:[1,0,0]
+18c018cc2aa1711c	v_dot8_i32_i4 v24, v42, -16, v28 clamp
+ba0118ccc4016a89	v_dot8_i32_i4 v186, v196, v0, s90 neg_lo:[0,0,1] neg_hi:[1,0,0]
+a30018ccffa254140000ffff	v_dot8_i32_i4 v163, 0xffff0000, s81, v21
+848018cc095ee31b	v_dot8_i32_i4 v132, s9, v175, 0.15915494 clamp
+8ac018cc46a3b41a	v_dot8_i32_i4 v138, v70, s81, 45 clamp
+63c018cc2afd2400	v_dot8_i32_i4 v99, v42, exec_lo, s9 clamp
+0d0018cc3fa0d916	v_dot8_i32_i4 v13, s63, -16, v182
+b04018ccf87e8606	v_dot8_i32_i4 v176, 0.15915494, v63, v161
+010019cc040b1a00	v_dot8_u32_u4 v1, v4, v5, s6
+630019cc85c4de1a	v_dot8_u32_u4 v99, 5, v98, 55
+bb4019ccade4390c	v_dot8_u32_u4 v187, 45, 1.0, v14
+ad4019ccafd7e013	v_dot8_u32_u4 v173, v175, vcc_hi, 0.15915494
+900019cc7ce21d14	v_dot8_u32_u4 v144, m0, -0.5, v7
+3c0019cca833a911	v_dot8_u32_u4 v60, v168, 25, vcc_lo
+10c019cc2a71ce0b	v_dot8_u32_u4 v16, v42, v56, -1.0 clamp
+b4c619cc2a3d690e	v_dot8_u32_u4 v180, v42, 30, v154 neg_hi:[0,1,1] clamp
+934019ccfdfe150a003c003c	v_dot8_u32_u4 v147, src_scc, 0x3c003c00, 5
+780119ccf5eecd8b	v_dot8_u32_u4 v120, -2.0, -4.0, -1.0 neg_lo:[0,0,1] neg_hi:[1,0,0]
+908019ccee6c0014	v_dot8_u32_u4 v144, src_private_limit, s54, v0 clamp
+348019cc9e46f601	v_dot8_u32_u4 v52, 30, v35, null clamp
+748019cc48e6b518	v_dot8_u32_u4 v116, s72, -1.0, s45 clamp
+510019cc0eb7da18	v_dot8_u32_u4 v81, v14, v91, s54
+624019ccbc34531a	v_dot8_u32_u4 v98, 60, v154, 20
+8e8019cc93516901	v_dot8_u32_u4 v142, v147, 40, s90 clamp
+930019cc7739d213	v_dot8_u32_u4 v147, v119, v28, 2.0
+2c8019cc008d6e0d	v_dot8_u32_u4 v44, v0, v70, v91 clamp
+610019ccd0ecb50a	v_dot8_u32_u4 v97, -16, 4.0, 45
+8e4019ccf8e0e213	v_dot8_u32_u4 v142, 0.15915494, v112, 0.15915494
+7b4019ccb200f61b	v_dot8_u32_u4 v123, 50, v0, src_scc
+bc4019cc8526a31e	v_dot8_u32_u4 v188, 5, v147, v168
 010020cc040b1a00	v_fma_mix_f32 v1, v4, v5, s6
 53f620cc2490fcb4	v_fma_mix_f32 v83, -s36, |s72|, -|v63| op_sel:[0,1,1] op_sel_hi:[0,1,1] clamp
 1a0020cc621d421b	v_fma_mix_f32 v26, v98, v14, -16 op_sel_hi:[1,1,0]

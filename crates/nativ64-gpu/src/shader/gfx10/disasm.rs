@@ -639,11 +639,13 @@ fn vop3p(i: &Instr, mut s: String, ops: Vec<String>) -> String {
         let b: Vec<String> = (0..nsrc).map(|k| (v >> k & 1).to_string()).collect();
         b.join(",")
     };
-    if m.opsel != 0 {
+    // the byte and nibble dot products have no halves: LLVM prints no op_sel for them
+    let halves = !i.info.name.starts_with("v_dot4") && !i.info.name.starts_with("v_dot8");
+    if halves && m.opsel != 0 {
         let _ = write!(s, " op_sel:[{}]", list(m.opsel));
     }
     // the packed ops default to the high halves (op_sel_hi all ones), the mixed ones to none
-    if (mix && m.opsel_hi & mask != 0) || (!mix && m.opsel_hi & mask != mask) {
+    if halves && ((mix && m.opsel_hi & mask != 0) || (!mix && m.opsel_hi & mask != mask)) {
         let _ = write!(s, " op_sel_hi:[{}]", list(m.opsel_hi));
     }
     if !mix {

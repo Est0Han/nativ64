@@ -1458,6 +1458,21 @@ fn integer_vector_ops() {
     sweep("v_mad_i32_i24 v3, v0, v1, v2", move |a, b, c| {
         ((i24(a) * i24(b)) as u32).wrapping_add(c)
     });
+    let bytes = |x: u32| x.to_le_bytes();
+    sweep("v_dot4_i32_i8 v3, v0, v1, v2", move |a, b, c| {
+        let p = bytes(a)
+            .into_iter()
+            .zip(bytes(b))
+            .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8));
+        p.fold(c, |s, v| s.wrapping_add(v as u32))
+    });
+    sweep("v_dot4_u32_u8 v3, v0, v1, v2", move |a, b, c| {
+        let p = bytes(a)
+            .into_iter()
+            .zip(bytes(b))
+            .map(|(x, y)| u32::from(x) * u32::from(y));
+        p.fold(c, u32::wrapping_add)
+    });
     sweep("v_bfi_b32 v3, v0, v1, v2", |m, a, b| (m & a) | (!m & b));
     sweep("v_alignbit_b32 v3, v0, v1, v2", move |a, b, c| {
         ((u64::from(a) << 32 | u64::from(b)) >> sh(c)) as u32

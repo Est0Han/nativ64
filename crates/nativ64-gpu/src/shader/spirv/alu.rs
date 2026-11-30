@@ -2278,6 +2278,30 @@ impl<K: Backend> X<'_, K> {
                     Ok(Res::v(r))
                 }
             }
+            // D = S2 + sum of the four byte products (RDNA2 ISA, VOP3P). op_sel does not apply to
+            // these opcodes; neg_lo / neg_hi have no integer meaning and are refused.
+            "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
+                if self.mods.neg | self.mods.abs != 0 {
+                    return Err(self.un());
+                }
+                let signed = name == "v_dot4_i32_i8";
+                let (a, b, c) = (self.v(0)?, self.v(1)?, self.v(2)?);
+                let mut acc = c;
+                for k in 0..4 {
+                    let (x, y) = if signed {
+                        let x = self.shl_k(a, 24 - 8 * k);
+                        let y = self.shl_k(b, 24 - 8 * k);
+                        (self.ibk(IBin::Sar, x, 24), self.ibk(IBin::Sar, y, 24))
+                    } else {
+                        let x = self.shr_k(a, 8 * k);
+                        let y = self.shr_k(b, 8 * k);
+                        (self.and_k(x, 0xff), self.and_k(y, 0xff))
+                    };
+                    let p = self.ib(IBin::Mul, x, y);
+                    acc = self.ib(IBin::Add, acc, p);
+                }
+                Ok(Res::v(acc))
+            }
             "v_add3_u32" => i3!(self, |a, b, c| {
                 let t = self.ib(IBin::Add, a, b);
                 self.ib(IBin::Add, t, c)
