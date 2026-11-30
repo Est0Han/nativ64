@@ -10,11 +10,13 @@
 //! (`take_gpu_changes`) drop the imports overlapping them at the start of each submission:
 //! the queue is idle between submissions, so a dropped import is never in use.
 //!
-//! Commits are not recorded as changes: a run that grew after its import (more pages committed
-//! next to it) is imported again, bigger, when a translate runs past the old import; the old
-//! import is kept (`retired`) until the next `sync`, since commands already recorded in the
-//! submission in progress name its buffer; that `sync` reports its range as dropped, so the
-//! view records pointing into it are written again.
+//! Imports never overlap: a new range that overlaps imports is imported as their union (see
+//! `UNION_CAP`), so that two ranges across a window's end do not evict each other forever.
+//! Ranges that only touch stay separate imports. Commits are not recorded as changes: a run that
+//! grew after its import (more pages committed next to it) is imported again, bigger, when a
+//! translate runs past the old import. A replaced import is kept (`retired`) until the next
+//! `sync`, since commands already recorded in the submission in progress name its buffer; that
+//! `sync` reports its range as dropped, so the view records pointing into it are written again.
 //!
 //! shortcuts: a run is imported in windows of `WINDOW` (an access longer than the window gets
 //! its own import, so a driver limit on the allocation size surfaces as an import error,
@@ -52,6 +54,34 @@ pub struct Mapped {
 /// The most `prepare` merges into one import: windows that only touch (no overlap) stop
 /// merging there. Overlapping windows (an access running past its window) always merge.
 const MERGE_CAP: usize = WINDOW;
+
+/// The most the union of a new range with the imports it overlaps may span; past it the new
+/// range replaces them alone. Measured on a 900 s run of the first title (unions simulated on
+/// its imports, never retiring idle ones, so an upper bound): 681 unions, 678 up to 32 MiB,
+/// two up to 64 MiB, the biggest 108 MiB. The cap is above all of them: past it, two ranges
+/// would evict each other again.
+const UNION_CAP: usize = 128 << 20;
+
+/// What to import for `start..end`, which overlaps the imports `olds`: the union of them all,
+/// each old one clipped to `run` (the committed memory around `start` now: an import must only
+/// cover mapped memory, and an old one may reach past it until the next `sync` drops it), or
+/// `start..end` alone when that spans more than `cap` bytes. Imports are disjoint, so the union
+/// overlaps no import beyond `olds`.
+fn union(
+    (start, end): (usize, usize),
+    olds: &[(usize, usize)],
+    run: (usize, usize),
+    cap: usize,
+) -> (usize, usize) {
+    let (lo, hi) = olds.iter().fold((start, end), |(lo, hi), &(a, b)| {
+        (lo.min(a.max(run.0)), hi.max(b.min(run.1)))
+    });
+    if hi - lo <= cap {
+        (lo, hi)
+    } else {
+        (start, end)
+    }
+}
 
 /// A window a miss imports, with the aligned run it lies in (windows of different runs never
 /// merge).
@@ -443,13 +473,39 @@ impl<'g> GpuMemory<'g> {
         Some(Need { start, end, run })
     }
 
-    /// Imports `start..end`, replacing the imports overlapping it (too small, or the run grew).
-    fn import(&mut self, start: usize, end: usize) -> Option<()> {
-        let old: Vec<usize> = self
-            .imports
+    /// The `(start, end)` of the imports overlapping `start..end`, last first.
+    fn overlapping(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        // disjoint: their ends are in the order of their starts
+        self.imports
             .range(..end)
-            .filter(|(_, i)| i.end > start)
-            .map(|(&s, _)| s)
+            .rev()
+            .take_while(|(_, i)| i.end > start)
+            .map(|(&s, i)| (s, i.end))
+            .collect()
+    }
+
+    /// `start..end` grown over the imports it overlaps (see `union`).
+    fn widen(&self, start: usize, end: usize) -> (usize, usize) {
+        let olds = self.overlapping(start, end);
+        if olds.iter().all(|&(a, b)| start <= a && b <= end) {
+            return (start, end);
+        }
+        let Some((a, b)) = self.run_around(start) else {
+            return (start, end);
+        };
+        let align = self.gpu.import_alignment().max(1);
+        let run = (a.next_multiple_of(align), b / align * align);
+        union((start, end), &olds, run, UNION_CAP)
+    }
+
+    /// Imports `start..end`, together with the imports overlapping it (see `union`), which it
+    /// replaces.
+    fn import(&mut self, start: usize, end: usize) -> Option<()> {
+        let (start, end) = self.widen(start, end);
+        let old: Vec<usize> = self
+            .overlapping(start, end)
+            .into_iter()
+            .map(|(s, _)| s)
             .collect();
         let ti = profile::start();
         let t0 = std::time::Instant::now();
@@ -619,6 +675,95 @@ mod tests {
         // an access across a window's end gets an import covering it
         let across = m.translate((a + WINDOW - 8) as u64, 16).unwrap();
         assert_eq!(across.offset, WINDOW as u64 - 8);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn overlapping_imports_become_their_union() {
+        let run = (0, 1000);
+        let u = |new, olds: &[(usize, usize)]| union(new, olds, run, 500);
+        assert_eq!(u((100, 200), &[]), (100, 200));
+        // shifted partial overlap, either side
+        assert_eq!(u((150, 250), &[(100, 200)]), (100, 250));
+        assert_eq!(u((50, 150), &[(100, 200)]), (50, 200));
+        // an old one enclosed by the new range, and one enclosing it
+        assert_eq!(u((100, 400), &[(200, 300)]), (100, 400));
+        assert_eq!(u((200, 300), &[(100, 400)]), (100, 400));
+        // a chain: the new range bridges several imports
+        let chain = [(300, 400), (200, 250), (100, 180)];
+        assert_eq!(u((150, 350), &chain), (100, 400));
+        // up to the cap, then the new range alone
+        assert_eq!(u((400, 600), &[(100, 450)]), (100, 600));
+        assert_eq!(u((400, 601), &[(100, 450)]), (400, 601));
+        // never past the memory still mapped
+        assert_eq!(
+            union((300, 400), &[(100, 350), (380, 600)], (200, 500), 500),
+            (200, 500)
+        );
+    }
+
+    #[test]
+    fn ranges_across_a_window_end_do_not_evict_each_other() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let across = (a + WINDOW - 8) as u64;
+        let next = (a + WINDOW + 0x20000) as u64;
+        // a window that only touches the first stays its own import
+        m.translate(a as u64 + 8, 4).unwrap();
+        m.translate(next, 4).unwrap();
+        assert_eq!(m.imports(), 2);
+        // an access across both windows bridges them: one import of the two
+        let first = m.translate(across, 16).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), 2 * WINDOW);
+        assert_eq!(m.retired(), 2, "kept for the submission in progress");
+        for _ in 0..3 {
+            assert_eq!(m.translate(next, 4).unwrap().buffer, first.buffer);
+            assert_eq!(m.translate(across, 16).unwrap(), first);
+        }
+        assert_eq!(m.retired(), 2);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_shifted_overlap_is_imported_with_the_old_range() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let across = (a + WINDOW - 8) as u64;
+        let next = (a + WINDOW + 0x20000) as u64;
+        // the first window grown past its end, then the second one over that tail
+        m.translate(across, 16).unwrap();
+        let second = m.translate(next, 4).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), 2 * WINDOW);
+        assert_eq!(m.translate(across, 16).unwrap().buffer, second.buffer);
+        assert_eq!(m.retired(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_union_leaves_out_memory_no_longer_committed() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 2 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 2 * WINDOW);
+        m.translate((a + WINDOW - 8) as u64, 16).unwrap();
+        // decommitted during the submission: the import still covers it until the next sync
+        table::free(a, 0x10000, table::MEM_DECOMMIT).unwrap();
+        // the run starts further now, and so do its windows: this one overlaps the import
+        m.translate((a + WINDOW + 8) as u64, 0x20000 - 8).unwrap();
+        assert_eq!(m.imports(), 1);
+        assert_eq!(m.imported_bytes(), WINDOW + 0x10000);
         table::release(a).unwrap();
         m.sync();
     }

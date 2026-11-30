@@ -1466,7 +1466,11 @@ it says otherwise.
      and `xmem` (alias / unmap of physical pages) record every range they decommit,
      release or remap (`take_gpu_changes() -> Vec<(usize, usize)>`, cheap when empty); at the
      start of each `execute` the backend drops the imports overlapping a changed range (the
-     queue is idle between submits: every `ExecuteCommandLists` waits). A device address
+     queue is idle between submits: every `ExecuteCommandLists` waits). Imports never
+     overlap: a miss whose range overlaps imports imports their union (clipped to the
+     committed run, at most 128 MiB; ranges that only touch stay apart), so that two ranges
+     across a window's end do not evict each other; the replaced imports live until the
+     submission is done. A device address
      must stay below 2^48 (a Built V# keeps 16 high bits): checked at import.
      Not covered: an address the program reads from memory (a pointer stored in a buffer),
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when
