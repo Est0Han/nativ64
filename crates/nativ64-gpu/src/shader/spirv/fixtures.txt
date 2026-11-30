@@ -914,3 +914,7 @@ d000044a	v_add_nc_u32 v2, 0xfffffff0, v0
 a2020e7e	v_mov_b32 v7, 0x22
 81001436	v_and_b32 v10, 1, v0
 8114847d	[w64] v_cmp_eq_u32 vcc, 1, v10
+000d047e	v_cvt_f32_u32 v2, v0
+020086bf	s_cbranch_vccz 2
+088006bf	s_cmp_eq_u32 s8, 0
+020084bf	s_cbranch_scc0 2

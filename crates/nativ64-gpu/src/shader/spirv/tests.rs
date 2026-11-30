@@ -5277,6 +5277,101 @@ pub(crate) mod stage {
         }
     }
 
+    fn cs_implicit_sample(group: [u32; 3], body: &[&str]) -> ParsedShader {
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend(["v_cvt_f32_u32 v2, v0", "v_mov_b32 v3, 0"]);
+        lines.extend(body);
+        let mut c = CsSpec::new(10 << 1, group);
+        c.table = Some(8);
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn compute_samples_use_linear_lane_quads_on_khr_and_nv_devices() {
+        use crate::shader::spirv::{ComputeDerivatives, Host};
+        for extension in [ComputeDerivatives::Khr, ComputeDerivatives::Nv] {
+            for group in [[4, 1, 1], [2, 2, 1], [8, 8, 1], [1, 4, 1], [3, 2, 2]] {
+                let p = cs_implicit_sample(group, &[
+                    SAMPLE_2D,
+                    "image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+                ]);
+                let host = Host {
+                    compute_derivatives: Some(extension),
+                    ..Default::default()
+                };
+                let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
+                validate(&t.words);
+                let ops = insts(&t.words);
+                assert!(ops.iter().any(|(op, a)| *op == 10
+                    && *a == super::super::builder::string_words(extension.spirv_extension())));
+                assert_eq!(
+                    ops.iter()
+                        .filter(|(op, a)| *op == 16 && a[1] == 5290)
+                        .count(),
+                    1
+                );
+                assert!(!ops.iter().any(|(op, a)| *op == 16 && a[1] == 5289));
+                assert!(ops.iter().any(|(op, a)| *op == 17 && a == &[5350]));
+                assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+                // OpImageQueryLod
+                assert_eq!(count_op(&t.words, 105), 1);
+                // No shuffle approximation, explicit LOD substitution or new gradient math.
+                assert_eq!(count_op(&t.words, 366), 0);
+                assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_compute_derivatives_refuse_missing_features_partial_quads_and_divergence() {
+        use crate::shader::spirv::Host;
+        let why = |p: &ParsedShader, host| match io::translate_stage_on(p, &[], None, 64, host) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => u.op,
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        };
+        let host = Host {
+            compute_derivatives: None,
+            ..Default::default()
+        };
+        let p = cs_implicit_sample([4, 4, 1], &[SAMPLE_2D]);
+        assert!(why(&p, host).contains("requires KHR/NV computeDerivativeGroupLinear"));
+        for group in [[1, 1, 1], [3, 2, 1], [2, 3, 1]] {
+            let p = cs_implicit_sample(group, &[SAMPLE_2D]);
+            assert!(why(&p, Host::default()).contains("workgroup size divisible by four"));
+        }
+        let p = cs_implicit_sample(
+            [4, 4, 1],
+            &[
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_and_saveexec_b64 s[10:11], vcc",
+                SAMPLE_2D,
+                "s_mov_b64 exec, s[10:11]",
+            ],
+        );
+        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        let p = cs_implicit_sample(
+            [4, 4, 1],
+            &["v_cmp_eq_u32 vcc, 0, v0", "s_cbranch_vccz 2", SAMPLE_2D],
+        );
+        assert!(why(&p, Host::default()).contains("complete lane quads are not proven"));
+        // Explicit samples need neither the derivative feature nor complete quads.
+        let p = cs_implicit_sample(
+            [3, 1, 1],
+            &["image_sample_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D"],
+        );
+        let t = io::translate_stage_on(&p, &[], None, 64, host).unwrap();
+        validate(&t.words);
+        assert!(!insts(&t.words)
+            .iter()
+            .any(|(op, a)| *op == 16 && a[1] == 5290));
+        // A uniform branch keeps all four lanes together and remains exact.
+        let p = cs_implicit_sample(
+            [4, 4, 1],
+            &["s_cmp_eq_u32 s8, 0", "s_cbranch_scc0 2", SAMPLE_2D],
+        );
+        translate_full(&p, None);
+    }
+
     const OP_IMAGE_FETCH: u32 = 95;
     const OP_IMAGE_READ: u32 = 98;
     const OP_IMAGE_WRITE: u32 = 99;

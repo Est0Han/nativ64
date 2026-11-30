@@ -629,6 +629,22 @@ struct Tr<'a> {
     code_arrays: HashMap<(u32, u32), u32>,
 }
 
+/// The enabled compute-derivative extension; NV and KHR use the same linear quad layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeDerivatives {
+    Nv,
+    Khr,
+}
+
+impl ComputeDerivatives {
+    pub(crate) fn spirv_extension(self) -> &'static str {
+        match self {
+            Self::Nv => "SPV_NV_compute_shader_derivatives",
+            Self::Khr => "SPV_KHR_compute_shader_derivatives",
+        }
+    }
+}
+
 /// What the host running the module offers, as far as the translator must know: a capability it
 /// lacks makes the instructions that need it refused by name, not emitted. The default is a
 /// host with everything, for the tools that only translate.
@@ -638,6 +654,8 @@ pub struct Host {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
     pub shared_int64: bool,
+    /// KHR/NV `computeDerivativeGroupLinear`, enabled on the logical device.
+    pub compute_derivatives: Option<ComputeDerivatives>,
 }
 
 impl Default for Host {
@@ -645,6 +663,7 @@ impl Default for Host {
         Self {
             image_int64: true,
             shared_int64: true,
+            compute_derivatives: Some(ComputeDerivatives::Khr),
         }
     }
 }

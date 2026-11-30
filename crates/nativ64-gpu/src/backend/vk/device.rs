@@ -45,6 +45,36 @@ fn image_int64(
         )
 }
 
+// ash 0.38 predates the KHR spelling. The NV feature structure is an ABI alias of
+// VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR (including its sType).
+const COMPUTE_DERIVATIVES_KHR: &std::ffi::CStr = c"VK_KHR_compute_shader_derivatives";
+
+fn derivative_extension(kind: crate::shader::spirv::ComputeDerivatives) -> &'static std::ffi::CStr {
+    match kind {
+        crate::shader::spirv::ComputeDerivatives::Khr => COMPUTE_DERIVATIVES_KHR,
+        crate::shader::spirv::ComputeDerivatives::Nv => vk::NV_COMPUTE_SHADER_DERIVATIVES_NAME,
+    }
+}
+
+fn compute_derivatives(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> Option<crate::shader::spirv::ComputeDerivatives> {
+    use crate::shader::spirv::ComputeDerivatives;
+    let kind = [ComputeDerivatives::Khr, ComputeDerivatives::Nv]
+        .into_iter()
+        .find(|&kind| {
+            have.iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(derivative_extension(kind)))
+        })?;
+    let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut derivatives);
+    // SAFETY: the device offers the extension; its KHR and NV feature structures are aliases.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    (derivatives.compute_derivative_group_linear != 0).then_some(kind)
+}
+
 pub struct Gpu {
     pub(super) device: Device,
     pub(super) ext_host: external_memory_host::Device,
@@ -103,6 +133,7 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    pub compute_derivatives: Option<crate::shader::spirv::ComputeDerivatives>,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -232,6 +263,7 @@ impl Gpu {
         crate::shader::spirv::Host {
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            compute_derivatives: self.caps.compute_derivatives,
         }
     }
 
@@ -284,6 +316,7 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    compute_derivatives: None,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -295,6 +328,7 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
+                caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
@@ -478,6 +512,13 @@ impl Gpu {
         }
         let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
             .shader_image_int64_atomics(true);
+        let derivatives = compute_derivatives(instance, phys, &have);
+        if let Some(kind) = derivatives {
+            exts.push(derivative_extension(kind).as_ptr());
+        }
+        let mut derivative_features =
+            vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
+                .compute_derivative_group_linear(true);
         let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
@@ -497,6 +538,9 @@ impl Gpu {
         }
         if int64 {
             info = info.push_next(&mut ia64);
+        }
+        if derivatives.is_some() {
+            info = info.push_next(&mut derivative_features);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {

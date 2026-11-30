@@ -1985,9 +1985,8 @@ it says otherwise.
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
    `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
-   **`image_sample` with implicit derivatives** (Vulkan wants `DerivativeGroupLinearKHR` in
-   compute; 7 programs failed `spirv-val` on it before the refusal; lane-linear quads, the HLSL
-   meaning, are the likely fix). Not wired: the console lane index (`LocalInvocationIndex % 64`)
+   **`image_sample` with implicit derivatives** outside the proven compute cases described
+   below (the original compute emitter refused all such samples). Not wired: the console lane index (`LocalInvocationIndex % 64`)
    for `v_mbcnt` and the other wave ops stay refused as chunk 7. Tests: spirv-val'd synthetic
    blobs, and (with `NATIV64_SPIRV_RUN=1`, lavapipe) real dispatches through `Gpu::run_stage`
    (ids, an LDS mirror through a barrier, a 2D `a16` fetch stored to a 3D image). cs 1e32f251
@@ -2085,6 +2084,38 @@ AcquireRelease ordering. Synthetic modules are validated with `spirv-val`, with
 optional device tests for carries, signed ordering, bounded counters, both qword
 halves and DS compare/store operand order. Device execution and corpus coverage
 must be checked on the GPU machine.
+
+
+### Implicit derivatives in compute
+
+Console compute derivatives group consecutive wave lanes `4k..4k+3` into the
+2x2 arrangement `{0,1;2,3}`. The compute entry already numbers console lanes as
+`LocalInvocationIndex % wave_size`; both supported wave sizes are divisible by
+four. `DerivativeGroupLinearKHR/NV` therefore selects exactly these neighbours,
+independently of Vulkan subgroup packing. `DerivativeGroupQuadsKHR/NV` selects
+neighbours by local x/y coordinates and generally differs (for example in an
+8x8 group). It must not be substituted merely because x and y are even.
+
+`image_sample` and `image_get_lod` retain their implicit SPIR-V operations when
+`VK_KHR_compute_shader_derivatives` or `VK_NV_compute_shader_derivatives` offers
+`computeDerivativeGroupLinear`. The backend queries and enables that feature,
+preferring KHR; the translator declares the matching SPIR-V extension, capability
+and linear execution mode once per entry point. The older ash NV feature struct
+is an ABI alias of the KHR struct. The group must contain a multiple of four
+invocations. Only full EXEC with no surviving lane-dependent branches is currently
+accepted: the translator does not create helper lanes or approximate derivatives
+after divergence. Unsupported devices, partial quads and unproven EXEC/control
+flow have separate refusal messages. Implicit mesh derivatives remain refused
+because mesh derivative support and the console lane mapping are not established.
+Explicit LOD/gradient samples remain independent of this feature.
+
+Sources: [SPV_KHR_compute_shader_derivatives](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_compute_shader_derivatives.html),
+[Vulkan derivative feature aliases](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR.html)
+and [GLSL quad layouts and size constraints](https://github.com/KhronosGroup/GLSL/blob/main/extensions/khr/GLSL_KHR_compute_shader_derivatives.txt).
+Tests validate KHR and NV modules for several group shapes, including shapes the
+x/y quad mode cannot represent, plus precise refusals and explicit-sample regressions.
+These are translation and `spirv-val` checks; no GPU execution or corpus result
+is inferred from them.
 
 ## Open questions
 

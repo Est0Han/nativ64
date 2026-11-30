@@ -86,6 +86,9 @@ impl<'a> Stage<'a> {
         }
         if let StageIo::Compute(c) = self.io {
             m.exec_mode(main, ExecutionMode::LocalSize, &c.group);
+            if self.res.compute_derivatives {
+                m.exec_mode(main, ExecutionMode::DerivativeGroupLinearKHR, &[]);
+            }
         }
         if matches!(self.io, StageIo::Pixel(_)) {
             m.exec_mode(main, ExecutionMode::OriginUpperLeft, &[]);

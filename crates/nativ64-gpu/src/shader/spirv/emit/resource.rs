@@ -20,7 +20,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
-use crate::shader::structure::{Guard, LaneUse};
+use crate::shader::structure::{BranchKind, Guard, LaneUse};
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -559,6 +559,8 @@ pub(in crate::shader::spirv) struct Res {
     atomic64_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
+    /// The entry point needs linear groups of four for implicit compute derivatives.
+    pub(super) compute_derivatives: bool,
     /// Static samplers: set 1, binding k = `samplers[k]`.
     pub(super) samplers: Vec<SamplerDesc>,
     static_vars: Vec<u32>,
@@ -600,6 +602,7 @@ impl Res {
             atomic_images: BTreeMap::new(),
             atomic64_images: BTreeMap::new(),
             lds: None,
+            compute_derivatives: false,
             formats: None,
             samplers: Vec::new(),
             static_vars: Vec::new(),
@@ -1979,9 +1982,30 @@ impl<'a> Tr<'a> {
         if is_vertex && !explicit {
             return refuse("image_sample in a vertex stage");
         }
-        if matches!(self.io(), StageIo::Compute(_) | StageIo::Mesh(_)) && !explicit {
-            // quad derivatives need DerivativeGroupLinearKHR (an extension and a device check)
-            return refuse("image_sample with implicit derivatives in a compute program");
+        if !explicit {
+            match self.io() {
+                StageIo::Compute(cs) => {
+                    // Console compute quads are lanes 4k..4k+3; console lanes here are
+                    // LocalInvocationIndex modulo wave size. QuadsKHR instead groups x/y
+                    // coordinates, which disagrees for most workgroup shapes.
+                    if !cs.group.iter().product::<u32>().is_multiple_of(4) {
+                        return refuse(&format!("{name} with implicit compute derivatives requires a workgroup size divisible by four"));
+                    }
+                    let Some(extension) = self.host.compute_derivatives else {
+                        return refuse(&format!("{name} with implicit compute derivatives requires KHR/NV computeDerivativeGroupLinear"));
+                    };
+                    // A surviving lane branch may have returned or bypassed the definitions
+                    // used by another member of this quad. Do not invent helper invocations.
+                    if c.active.is_some() || self.s.branches.iter().flatten().any(|b| !matches!(b, BranchKind::Uniform)) {
+                        return refuse(&format!("{name} with implicit compute derivatives: complete lane quads are not proven under EXEC or lane branches"));
+                    }
+                    self.g.m.extension(extension.spirv_extension());
+                    self.g.m.capability(Capability::ComputeDerivativeGroupLinearKHR);
+                    self.res().compute_derivatives = true;
+                }
+                StageIo::Mesh(_) => return refuse(&format!("{name} with implicit mesh derivatives: console lane quad mapping and mesh derivative support are not proven")),
+                _ => {}
+            }
         }
         let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
         if gather {
