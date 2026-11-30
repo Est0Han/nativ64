@@ -1,6 +1,7 @@
 //! `NATIV64_VK_FAULT=1`: names the draw or dispatch a GPU fault (an NVIDIA Xid 13, a lost
 //! device) happened in. Each recorded draw and dispatch sets a `VK_NV_device_diagnostic_checkpoints`
-//! marker whose note (frame, pipeline, root block) is kept in a ring; when a fence wait fails,
+//! marker whose note (frame, pipeline, root block) is kept in a ring; when a fence wait fails or
+//! any call (a submit, a present) returns `VK_ERROR_DEVICE_LOST`,
 //! `report` prints the markers the queue reached and, with `VK_EXT_device_fault`, the faulting
 //! addresses. Off (and free) without the variable or the extensions.
 
@@ -84,7 +85,20 @@ fn note_of(m: u64) -> String {
     }
 }
 
-/// After a failed fence wait: the checkpoints the queue reached and the device fault, once.
+/// Whether a failed call's result means the device is gone, so that `report` has something to say.
+fn is_lost(err: vk::Result) -> bool {
+    err == vk::Result::ERROR_DEVICE_LOST
+}
+
+/// After any failed call (a submit, a present): `report` when it lost the device.
+pub(super) fn on_error(err: vk::Result) {
+    if is_lost(err) {
+        report(err);
+    }
+}
+
+/// After a failed fence wait or a lost device: the checkpoints the queue reached and the device
+/// fault, once.
 pub(super) fn report(err: vk::Result) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(f) = FAULT.get() else { return };
@@ -178,4 +192,35 @@ pub(super) fn block_note(b: &[u8]) -> String {
     }
     out.push(format!("v={:#x}", u64_at(12 * USER_DWORDS)));
     out.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use ash::vk;
+
+    #[test]
+    fn only_a_lost_device_is_reported() {
+        assert!(super::is_lost(vk::Result::ERROR_DEVICE_LOST));
+        for e in [
+            vk::Result::TIMEOUT,
+            vk::Result::ERROR_OUT_OF_DATE_KHR,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ] {
+            assert!(!super::is_lost(e));
+        }
+    }
+
+    #[test]
+    fn a_lost_device_without_checkpoints_still_returns_its_error() {
+        // No device was installed: the report is skipped and the error passes through.
+        let r: super::super::Result<()> =
+            super::super::vk_try("vkQueueSubmit", Err(vk::Result::ERROR_DEVICE_LOST));
+        assert!(matches!(
+            r,
+            Err(super::super::VkError::Vk(
+                "vkQueueSubmit",
+                vk::Result::ERROR_DEVICE_LOST
+            ))
+        ));
+    }
 }

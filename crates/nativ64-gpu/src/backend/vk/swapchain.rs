@@ -475,7 +475,7 @@ impl Swapchain<'_> {
             match r {
                 Ok(suboptimal) => self.stale |= suboptimal,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
-                Err(e) => return Err(VkError::Vk("vkQueuePresentKHR", e)),
+                Err(e) => return vk_try("vkQueuePresentKHR", Err(e)),
             }
         }
         self.cur = (fi + 1) % FRAMES;
