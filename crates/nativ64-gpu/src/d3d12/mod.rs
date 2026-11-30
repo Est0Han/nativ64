@@ -19,6 +19,7 @@ pub mod blob;
 pub mod command;
 pub mod descriptor;
 pub mod device;
+pub mod display;
 pub mod fence;
 pub mod frame;
 pub mod info;

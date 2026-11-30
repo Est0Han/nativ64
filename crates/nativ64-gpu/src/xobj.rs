@@ -35,9 +35,12 @@ pub enum Iface {
     CommandSignature,
     /// `xg_xs`'s texture computer (not Direct3D, no `QueryInterface`).
     XgTextureComputer,
+    DxgiDevice,
+    DxgiAdapter,
+    DxgiOutput,
 }
 
-const IFACES: [Iface; 13] = [
+const IFACES: [Iface; 16] = [
     Iface::Device,
     Iface::CommandQueue,
     Iface::CommandList,
@@ -51,6 +54,9 @@ const IFACES: [Iface; 13] = [
     Iface::QueryHeap,
     Iface::CommandSignature,
     Iface::XgTextureComputer,
+    Iface::DxgiDevice,
+    Iface::DxgiAdapter,
+    Iface::DxgiOutput,
 ];
 
 impl Iface {
@@ -69,6 +75,9 @@ impl Iface {
             Iface::QueryHeap => "ID3D12QueryHeap",
             Iface::CommandSignature => "ID3D12CommandSignature",
             Iface::XgTextureComputer => "XGTextureAddressComputer",
+            Iface::DxgiDevice => "IDXGIDevice",
+            Iface::DxgiAdapter => "IDXGIAdapter",
+            Iface::DxgiOutput => "IDXGIOutput",
         }
     }
 }
@@ -147,7 +156,7 @@ macro_rules! all_traps {
 
 /// `TRAPS[iface][slot / 16][slot % 16]`: one distinct trap per (interface, slot).
 #[allow(clippy::large_const_arrays)] // only read in const fns, never copied at run time
-const TRAPS: [[Row; 16]; 13] = all_traps!(0 1 2 3 4 5 6 7 8 9 10 11 12);
+const TRAPS: [[Row; 16]; 16] = all_traps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
 
 /// A vtable: `N` function pointers, every one a trap until overridden.
 #[repr(C)]
@@ -395,7 +404,11 @@ mod tests {
     fn iface_names_cover_registry() {
         for (i, f) in IFACES.iter().enumerate() {
             assert_eq!(*f as usize, i);
-            assert!(f.name().starts_with("ID3D12") || f.name().starts_with("XG"));
+            assert!(
+                f.name().starts_with("ID3D12")
+                    || f.name().starts_with("XG")
+                    || f.name().starts_with("IDXGI")
+            );
         }
     }
 

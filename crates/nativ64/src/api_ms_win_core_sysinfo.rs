@@ -208,8 +208,8 @@ win32! {
     Native fn GetLocalTime(out: *mut u16) {
         store_systemtime(out, true);
     }
-    // MEMORYSTATUSEX (64 bytes): the host's RAM (available = MemAvailable) and swap; virtual
-    // space is the user half (128 TiB).
+    // MEMORYSTATUSEX (64 bytes): physical RAM capped to the virtual console's title budget
+    // (available = host MemAvailable, capped too); swap is the host's, virtual space 128 TiB.
     Native fn GlobalMemoryStatusEx(out: *mut u8) -> i32 {
         if out.is_null() || (out as *const u32).read_unaligned() != 64 {
             set_last_error(ERROR_INVALID_PARAMETER);
@@ -218,7 +218,7 @@ win32! {
         let mut si: libc::sysinfo = std::mem::zeroed();
         libc::sysinfo(&mut si);
         let unit = si.mem_unit.max(1) as u64;
-        let total = si.totalram as u64 * unit;
+        let total = (si.totalram as u64 * unit).min(crate::output::TITLE_MEMORY as u64);
         let avail = mem_available().unwrap_or(si.freeram as u64 * unit).min(total);
         let (swap, swap_free) = (si.totalswap as u64 * unit, si.freeswap as u64 * unit);
         let virt = 0x7FFF_FFFE_FFFFu64;
@@ -254,6 +254,7 @@ mod tests {
         let total = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let avail = u64::from_le_bytes(b[16..24].try_into().unwrap());
         assert!(total > 0 && avail <= total);
+        assert!(total <= 7776 << 20);
         assert!(b[4] <= 100);
     }
 

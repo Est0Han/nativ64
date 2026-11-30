@@ -168,6 +168,58 @@ The executable imports from `d3d12_xs` only `D3D12XboxCreateDevice` and
 
 ## Design
 
+### Virtual console and output
+
+`nativ64::output` owns the virtual display size (`NATIV64_OUTPUT=WxH`, default `1920x1080`)
+and the Series S identity. The lower tier stays within the GFX10 console generation; reporting
+Xbox One would select a different hardware/asset family. The
+[public GDK device-type enum](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xsystem/enums/xsystemdevicetype)
+defines Lockhart as `6`. Device type can select assets/settings, as described in
+[Intelligent Delivery](https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/packaging/intelligentdelivery-device).
+
+Audit of the library, graphics device and loader (including `stubs.rs`):
+
+| Path | Behaviour |
+|---|---|
+| Linked GDK `XSystemGetDeviceType` | Reads OEM `ConsoleMode` through registry imports. Previously the key was absent (PC according to the references); now returns REG_DWORD `0x60`, Series S. |
+| Direct `xgameruntime!XSystemGetDeviceType` | Returns `6`, independently of initialization and output size. System provider slots 5-12 remain traps; console/sandbox IDs are not model selectors. |
+| Runtime feature probe | `XGameRuntimeFeature::XDisplay` (4) remains true in the existing generic feature list. This advertises a runtime feature, not a display mode, GPU tier or HDR capability; its provider is still refused by `QueryApiImpl`. |
+| D3D12 QI -> `IDXGIDevice` / 1 / 2 -> `GetAdapter` -> `EnumOutputs(0)` | One virtual adapter/output; other output indices return `DXGI_ERROR_NOT_FOUND`. Previously DXGI QI was refused. Objects are refcounted; the DXGI device retains its D3D12 device. |
+| `IDXGIOutput::GetDisplayModeList` (8), `GetDisplayModeListX` (21) | One mode at the configured size, 60/1 Hz, progressive, unspecified scaling; X flags 0 (no VRR). SDR RGBA8/BGRA8 UNORM formats 28/87 only; unsupported formats have no modes. NULL descriptions query the count; short arrays return `DXGI_ERROR_MORE_DATA`. |
+| `IDXGIOutput::GetDesc` | Desktop rectangle `(0, 0, W, H)` from the same configuration, attached, identity rotation. |
+| `IDXGIAdapter::GetDesc`, `XMemGetWorkingSetStatistics` | Series S's single standard-memory pool: 7776 MiB, no separate GPU-optimal pool (previous XMem limits were 13.5 GiB / 10 GiB). XMem reports process RSS as usage and subtracts transferred memory from its title limit. DXGI reports this as shared memory, with no dedicated video/system memory. |
+| Host system information | `GlobalMemoryStatusEx` caps physical/available RAM to 7776 MiB and host capacity; swap and virtual address space retain their host meaning. `GetSystemInfo` / `GetNativeSystemInfo` and processor-topology queries expose host CPU/affinity/page sizes, not a console model or screen size. |
+| GPU capabilities | No successful `CheckFeatureSupport` / GPU-CU / shader-tier query exists: device slot 13 remains a trap. Heap properties report coherent unified L0 memory; descriptor sizes and frame pacing do not select a resolution. Vulkan capabilities describe the host internally and are not forwarded as a console tier. |
+| Other display/system APIs | No `XDisplay*`, video-output enumeration, `QueryDisplayConfig`, `EnumDisplaySettings*`, `GetSystemMetrics` or DXGI factory/swapchain exports exist. Unresolved imports still abort in the loader, never silently claim 4K. |
+| `PresentX` / Vulkan swapchain | Present planes and resource descriptions are inputs chosen by the title. The logged size is the source resource's real size; no resource, viewport or source rectangle is resized by this policy. Vulkan blits it to the compositor's client size, constrained by surface capabilities. Downscaling here alone would not reduce internal target allocations. |
+| Texture addressing | XOR modes use Series S's existing 8-pipe / 4-packer equations, consistent with the reported device type, independently of output size. |
+
+Resolution choices therefore start with the console identity and, for titles that query the
+display, the output modes. The title retains control of its resources and internal scaling;
+a mode list is not an allocation cap. This change does not establish measured RAM/VRAM use.
+The manager's title run must check the registry import trace, actual `PresentX` dimensions,
+internal targets and RSS/pins/VRAM against the 10 GB / 4 GB limits. Use
+`NATIV64_TRACE_FILTER=RegOpenKey,RegQueryValue,RegGetValue` with `nativ64-run --trace-imports`
+to identify the linked-thunk path; trace output is local only and must be sanitized before sharing.
+
+Facts only, no reference code copied: VIctory `victory-hle/src/modules/xsystem.rs` documents
+the linked registry thunk (`0x60` Series S, `0x64` Series X, absent PC);
+`victory-gpu/src/dxgi.rs` supplies the console mode layout/slot and advertises fixed 4K60;
+`victory-gpu/src/console.rs` supplies the conservative 7776 MiB Series S allowance.
+XCL `hle/kernelx.rs` and `hle/xgameruntime/mod.rs` agree on the model mapping and offer
+Series S/X; its `d3d12x/dxgi_device.rs` exposes the host adapter. X2W's
+`startup_stubs/console_mode.h` supports the same registry mapping when overridden, while
+`xgameruntime_shim.cpp`'s direct query defaults to PC. None proves which path this particular
+title takes without a run. Microsoft's
+[Simple120Hz sample](https://github.com/microsoft/Xbox-GDK-Samples/blob/main/Samples/Graphics/Simple120Hz/Simple120Hz.cpp)
+shows the device-to-output query chain and `DXGIXBOX_MODE_DESC`; the
+[DXGI mode-list contract](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgioutput-getdisplaymodelist),
+[output description](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_output_desc)
+and [adapter description](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/ns-dxgi-dxgi_adapter_desc)
+define the other layouts and buffer protocol. The
+[runtime feature enum](https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimefeature/enums/xgameruntimefeature)
+distinguishes the generic XDisplay availability flag from output modes.
+
 ### Principles
 
 - Own code, clean licences: Vulkan through `ash` (MIT/Apache, bindings only), Wayland through

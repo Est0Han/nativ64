@@ -9,11 +9,12 @@
 
 use std::fmt;
 
-use super::equation::{pipe_bank_xor, Config, Equation, EquationError, SERIES_X};
+use super::equation::{pipe_bank_xor, Config, Equation, EquationError, SERIES_S};
 use super::layout::{Layout, Mip, Plane};
 
 /// The configuration our resources are laid out for.
-const CONSOLE: Config = SERIES_X;
+// Match the Lockhart identity exposed by the linked GDK's OEM ConsoleMode query.
+const CONSOLE: Config = SERIES_S;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileError {
@@ -437,6 +438,41 @@ fn copy(
 mod tests {
     use super::*;
     use crate::d3d12::resource::ResourceDesc;
+
+    #[test]
+    fn xor_addressing_matches_the_reported_series_s() {
+        let d = ResourceDesc {
+            dimension: 3,
+            width: 128,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            layout: 0x100 | 27,
+            ..Default::default()
+        };
+        let layout = Layout::new(&d).unwrap();
+        let address = Addresser::new(&layout, 0, 0, 0).unwrap();
+        let s = layout
+            .equation(0, super::super::equation::SERIES_S)
+            .unwrap();
+        let x = layout
+            .equation(0, super::super::equation::SERIES_X)
+            .unwrap();
+        let mut different = false;
+        for y in 0..128 {
+            for col in 0..128 {
+                let expected = s.offset(0, col, y, 0);
+                assert_eq!(address.offset(col, y, 0), u64::from(expected));
+                different |= expected != x.offset(0, col, y, 0);
+            }
+        }
+        assert!(
+            different,
+            "the probe must distinguish Series S from Series X"
+        );
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn desc(

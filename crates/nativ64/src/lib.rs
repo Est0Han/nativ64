@@ -55,6 +55,7 @@ pub mod handles;
 mod log;
 pub mod mmdevapi;
 pub mod msvcp140;
+pub mod output;
 pub mod paths;
 pub mod printf;
 pub mod process;

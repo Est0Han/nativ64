@@ -62,6 +62,24 @@ Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separat
 dispatch starts (software ones too), `crt` prints each invalid parameter the C runtime rejects
 with the nativ64 function that raised it, `all` turns on every channel.
 
+`NATIV64_OUTPUT=WxH` selects the virtual output size (default `1920x1080`), read once on
+the first display query. Both dimensions must be decimal integers in `1..=16384`, separated
+by a lowercase `x`, with no spaces; missing means the default, invalid (including empty or
+non-UTF-8) warns once and uses the default. For example, `NATIV64_OUTPUT=1280x720` advertises
+720p. The virtual output exposes one progressive 60 Hz SDR mode at that size, independently
+of the host monitor. See [the display query audit](gpu.md#virtual-console-and-output).
+
+The device profile is always Series S (`XSystemDeviceType::XboxScarlettLockhart`, `6`), the
+lower tier of the title's GFX10 generation. A larger output override does not promote it to
+Series X. The linked GDK device-type thunk reads HKLM's
+`Software\Microsoft\Windows NT\CurrentVersion\OEM`, DWORD `ConsoleMode`: `0x60` identifies
+Series S. `RegOpenKeyW` / `RegOpenKeyExW` and `RegQueryValueExW` / `RegGetValueW` serve that
+one value; the rest of the registry is empty. Direct `xgameruntime!XSystemGetDeviceType`
+imports return `6` too; no guessed COM slot is installed in the system provider.
+`GlobalMemoryStatusEx` caps physical RAM and available RAM to the profile's 7776 MiB title
+allowance (and to the host's capacity). These are reported capacities, not allocation or
+residency enforcement. The title still chooses its internal rendering resolution.
+
 `GameInput.dll` is imported by ordinal: `src/gameinput.rs` has an `ORDINALS` table like
 `ws2_32`, wired in `lookup_ordinal`. It exposes an `IGameInput` with one virtual gamepad (always
 connected; device callbacks enumerate it, readings answer `GetGamepadState`). Buttons come from

@@ -100,6 +100,7 @@ const _: () = assert!(std::mem::offset_of!(DeviceData, out_of_line) == 0x10);
 
 static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
     .with_iunknown::<DeviceData>()
+    .with(0, crate::d3d12::display::device_query as *const ())
     .with(36, crate::d3d12::fence::create_fence as *const ())
     .with(48, crate::d3d12::queue::create_command_queue_x as *const ())
     .with(
@@ -336,7 +337,7 @@ mod tests {
             assert!((0x19..0x58).all(|o| *raw.add(o) == 0));
 
             let vtbl = *(a as *const *const *const ());
-            assert_eq!(*vtbl, query_interface::<DeviceData> as *const ());
+            assert_eq!(*vtbl, crate::d3d12::display::device_query as *const ());
             assert_ne!(*vtbl.add(3), *vtbl);
             assert_ne!(*vtbl.add(3), *vtbl.add(1));
             assert_ne!(*vtbl.add(3), *vtbl.add(2));

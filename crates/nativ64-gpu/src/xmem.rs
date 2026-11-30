@@ -9,6 +9,8 @@
 //! recorded by no one: all pages are the same ordinary host memory.
 
 use nativ64::api_ms_win_core_memory::Placement;
+// Keep memory queries consistent with the Series S device type, not a Series X budget.
+use nativ64::output::{GPU_OPTIMAL_MEMORY, TITLE_MEMORY};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -100,9 +102,6 @@ pub struct WorkingSet {
     kernel_pool_limit: u32,
 }
 
-/// The title's memory on a retail console (13.5 GiB, 10 GiB of it GPU-optimal).
-const TITLE_MEMORY: usize = 13 << 30 | 1 << 29;
-const GPU_OPTIMAL_MEMORY: usize = 10 << 30;
 const PAGE_SIZE: usize = 4096;
 /// Bytes handed back to the system by `XMemTransferMemory`.
 static TRANSFERRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1359,10 +1358,14 @@ mod tests {
             let mut w = WorkingSet::default();
             assert_eq!(XMemGetWorkingSetStatistics(0, &mut w), 1);
             assert!(w.title_limit > w.gpu_optimal_limit && w.title_used > 0);
+            assert_eq!(w.title_limit, 7776 << 20);
+            assert_eq!(w.gpu_optimal_limit, 0);
             assert_eq!(XMemTransferMemory(0, 0), 1);
             assert_eq!(XMemTransferMemory(1, 4096), 0);
             assert_eq!(XMemTransferMemory(0, usize::MAX), 0);
             assert_eq!(XMemTransferMemory(0, 4096), 1);
+            assert_eq!(XMemGetWorkingSetStatistics(0, &mut w), 1);
+            assert_eq!(w.title_limit, (7776 << 20) - 2 * MIB);
             assert_eq!(XMemTransferMemory(0, 16 << 30), 0);
         }
     }

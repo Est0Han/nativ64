@@ -291,6 +291,10 @@ fn initialize() -> i32 {
 
 win32! {
     module "xgameruntime";
+    // Also serve direct imports; the linked GDK thunk instead reads OEM\ConsoleMode.
+    Native fn XSystemGetDeviceType() -> u32 {
+        crate::output::DEVICE_TYPE
+    }
     // (api GUID, interface GUID, out object): no API is available yet.
     Native fn QueryApiImpl(api: *const Guid, iid: *const Guid, out: *mut *mut c_void) -> i32 {
         if !out.is_null() {
@@ -355,9 +359,17 @@ mod tests {
             "InitializeApiImplEx2",
             "UninitializeApiImpl",
             "XErrorReport",
+            "XSystemGetDeviceType",
         ] {
             assert!(lookup("xgameruntime.dll", n).is_some(), "{n}");
         }
+    }
+
+    #[test]
+    fn device_type_is_the_lower_tier_current_generation_console() {
+        let e = lookup("xgameruntime.dll", "XSystemGetDeviceType").unwrap();
+        let f: unsafe extern "win64" fn() -> u32 = unsafe { std::mem::transmute(e.addr) };
+        assert_eq!(unsafe { f() }, 6);
     }
 
     #[test]
