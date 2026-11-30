@@ -579,6 +579,14 @@ and `draw.rs` (`dispatch_mesh`, graphics roots), without copying code. The Vulka
 [EXT mesh shader](https://docs.vulkan.org/features/latest/features/proposals/VK_EXT_mesh_shader.html)
 and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdDrawMeshTasksEXT.html).
 
+### Pipeline cache
+
+`backend/vk/pipecache.rs`: one `VkPipelineCache` per device, in
+`$XDG_CACHE_HOME/nativ64/<NATIV64_APP_ID or exe stem>/pipelines.bin` (default `~/.cache`).
+A file whose header names another device or driver is removed. A thread saves it (beside,
+then renamed) after 64 new pipelines or 5 s with any, `exit` saves it too; `_exit` and
+crashes lose what came after the last save. Each load and save logs the size.
+
 ### Validation
 
 - Unit tests per object (slots, refcounts, recorded commands) with the null backend; Vulkan

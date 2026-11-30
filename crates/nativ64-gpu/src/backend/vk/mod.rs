@@ -20,6 +20,7 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+mod pipecache;
 mod pipeline;
 #[cfg(test)]
 mod pool_chunks_probe;

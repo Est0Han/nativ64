@@ -10,6 +10,7 @@
 //! refusal names the first missing feature (chunk 10). What the shaders need of subgroups
 //! (chunk 7c) is listed in `subgroup`.
 
+use super::pipecache::PipelineCache;
 use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
 use ash::{
@@ -98,6 +99,8 @@ pub struct Gpu {
     pub(super) subgroups: Subgroups,
     /// `VK_EXT_memory_budget` is enabled on the device.
     memory_budget: bool,
+    /// The persistent pipeline cache (`persist_pipelines`), if the run keeps one.
+    cache: Option<PipelineCache>,
     /// Command pool, buffer and fence `submit_once` reuses (created on first use).
     submit: Mutex<Option<SubmitState>>,
 }
@@ -267,6 +270,52 @@ impl Gpu {
         }
     }
 
+    /// Keeps the pipelines built on this device in the run's cache file
+    /// (`pipecache`), starting from what the file holds.
+    pub fn persist_pipelines(&mut self) {
+        let exe = nativ64::process::main_module().and_then(|m| {
+            std::path::Path::new(&m.path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+        });
+        let Some(file) = super::pipecache::file_for(
+            std::env::var_os("NATIV64_APP_ID"),
+            exe.as_deref(),
+            std::env::var_os("XDG_CACHE_HOME"),
+            std::env::var_os("HOME"),
+        ) else {
+            log_once("no pipeline cache: neither XDG_CACHE_HOME nor HOME".into());
+            return;
+        };
+        // SAFETY: a query on our physical device.
+        let props = unsafe { self.instance.get_physical_device_properties(self.phys) };
+        match PipelineCache::open(&self.device, &props, file) {
+            Ok(c) => self.cache = Some(c),
+            Err(e) => log_once(format!("no pipeline cache: vkCreatePipelineCache: {e}")),
+        }
+    }
+
+    /// The process is leaving: stops the cache's saver and writes its file now.
+    pub fn save_pipeline_cache(&self) {
+        if let Some(c) = &self.cache {
+            c.save_and_stop();
+        }
+    }
+
+    /// The cache to hand to pipeline creations (null: none).
+    pub(super) fn pipeline_cache(&self) -> vk::PipelineCache {
+        self.cache
+            .as_ref()
+            .map_or(vk::PipelineCache::null(), PipelineCache::handle)
+    }
+
+    /// Counts a pipeline created with `pipeline_cache`.
+    pub(super) fn pipeline_added(&self) {
+        if let Some(c) = &self.cache {
+            c.added();
+        }
+    }
+
     /// Open the best device, honouring the `NATIV64_GPU` environment variable.
     pub fn open() -> Result<Gpu> {
         Gpu::open_with(std::env::var("NATIV64_GPU").ok().as_deref())
@@ -341,6 +390,7 @@ impl Gpu {
                     ext_host,
                     queue: Mutex::new(queue),
                     queue_family,
+                    cache: None,
                     submit: Mutex::new(None),
                     mem_props,
                     import_align,
@@ -738,6 +788,8 @@ fn budget_of(value: Option<&str>) -> Option<u64> {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        // saves and destroys the cache while the device lives
+        self.cache = None;
         // SAFETY: objects borrowing the Gpu are gone (lifetimes); device before instance.
         unsafe {
             let _ = self.device.device_wait_idle();

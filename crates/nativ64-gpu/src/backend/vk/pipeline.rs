@@ -974,7 +974,7 @@ fn build(
         if !mesh {
             info = info.vertex_input_state(&vi).input_assembly_state(&ia);
         }
-        let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+        let made = d.create_graphics_pipelines(gpu.pipeline_cache(), &[info], None);
         d.destroy_shader_module(vm, None);
         for m in [pm, gm, tm].into_iter().flatten() {
             d.destroy_shader_module(m, None);
@@ -983,6 +983,7 @@ fn build(
             Ok(p) => p[0],
             Err((_, e)) => return Err(format!("vkCreateGraphicsPipelines: {e}")),
         };
+        gpu.pipeline_added();
         Ok(Built {
             pipeline,
             mesh,
@@ -1065,12 +1066,13 @@ fn build_compute(
                     .name(c"main"),
             )
             .layout(layouts.layout);
-        let made = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+        let made = d.create_compute_pipelines(gpu.pipeline_cache(), &[info], None);
         d.destroy_shader_module(module, None);
         let pipeline = match made {
             Ok(p) => p[0],
             Err((_, e)) => return Err(format!("vkCreateComputePipelines: {e}")),
         };
+        gpu.pipeline_added();
         Ok(Built {
             pipeline,
             mesh: false,

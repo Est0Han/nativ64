@@ -1,0 +1,508 @@
+//! The persistent `VkPipelineCache` of a device: loaded from a file when the title's backend
+//! opens, passed to every pipeline creation, and written back by its own thread.
+//!
+//! A save happens off the render thread, once no new pipeline appeared for `SAVE_QUIET` (a
+//! compile burst is never interrupted: drivers lock the cache while they serialise it), and
+//! again when the process leaves through `exit` or the cache is dropped. A run ended by `_exit`
+//! or a crash loses what was built since the last save. A cache larger than `MAX_BYTES` is
+//! deleted instead of loaded or written, so it never grows without bound. The file is written beside itself and renamed over, and only the driver keeps
+//! the data: the copy read from or written to the file is freed at once.
+//!
+//! Where: `$XDG_CACHE_HOME` (default `~/.cache`) `/nativ64/<name>/pipelines.bin`, the name
+//! being `NATIV64_APP_ID` or the title's executable stem.
+
+use super::log_once;
+use ash::{vk, Device};
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long no pipeline must have been created before the cache is saved.
+const SAVE_QUIET: Duration = Duration::from_secs(5);
+/// The largest cache file read or written; a bigger one is deleted and the cache restarts.
+const MAX_BYTES: u64 = 256 << 20;
+/// How often the saver looks.
+const POLL: Duration = Duration::from_secs(1);
+
+/// The cache file of the run, from the environment's values (see the module).
+pub(crate) fn file_for(
+    app_id: Option<OsString>,
+    exe: Option<&str>,
+    xdg_cache: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    let base = xdg_cache
+        .map(PathBuf::from)
+        // the XDG specification ignores relative values
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            home.filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })?;
+    let name = app_id
+        .map(|a| a.to_string_lossy().into_owned())
+        .filter(|a| !a.is_empty())
+        .or_else(|| exe.map(str::to_owned))
+        .unwrap_or_default()
+        .replace(['/', '\0'], "_");
+    let name = match name.as_str() {
+        "" | "." | ".." => "title",
+        n => n,
+    };
+    Some(base.join("nativ64").join(name).join("pipelines.bin"))
+}
+
+/// Whether `data` starts with the header of a cache made by this driver for this device
+/// (`VkPipelineCacheHeaderVersionOne`). A driver given anything else starts empty without
+/// saying so.
+fn accepted(data: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
+    let word = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    word(0).is_some_and(|n| n >= 32 && n as usize <= data.len())
+        && word(4) == Some(vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32)
+        && word(8) == Some(props.vendor_id)
+        && word(12) == Some(props.device_id)
+        && data.get(16..32) == Some(&props.pipeline_cache_uuid[..])
+}
+
+/// Whether the saver should write now: pipelines wait and none was created for `SAVE_QUIET`.
+fn quiet_enough(new: usize, since_last_new: Duration) -> bool {
+    new > 0 && since_last_new >= SAVE_QUIET
+}
+
+/// Reads `file` unless it is larger than `cap` bytes, in which case it is deleted (empty).
+fn read_capped(file: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    let len = std::fs::metadata(file)?.len();
+    if len > cap {
+        log_once(format!(
+            "the pipeline cache {} is {} MiB, over the {} MiB limit: deleted",
+            file.display(),
+            len >> 20,
+            cap >> 20
+        ));
+        let _ = std::fs::remove_file(file);
+        return Ok(Vec::new());
+    }
+    std::fs::read(file)
+}
+
+/// Writes `data` over `file` unless it exceeds `cap` bytes, in which case `file` is deleted so
+/// the next run starts empty. Returns whether it was written.
+fn write_capped(file: &Path, data: &[u8], cap: u64) -> io::Result<bool> {
+    if data.len() as u64 > cap {
+        log_once(format!(
+            "the pipeline cache is {} MiB, over the {} MiB limit: {} deleted, not written",
+            data.len() >> 20,
+            cap >> 20,
+            file.display()
+        ));
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => return Ok(false),
+        }
+    }
+    replace(file, data).map(|()| true)
+}
+
+/// Removes the `<file name>.*.tmp` files a run ended by `_exit` or a crash left beside `file`.
+fn remove_stale_tmp(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with(&prefix) && n.ends_with(".tmp") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Writes `data` beside `file`, then renames it over.
+fn replace(file: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = file.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(data)?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the saver thread and the owner share.
+struct Shared {
+    device: Device,
+    handle: vk::PipelineCache,
+    file: PathBuf,
+    /// Pipelines created since the last save.
+    new: AtomicUsize,
+    /// Start of the clock `last_new_ms` counts on.
+    epoch: Instant,
+    /// When the last pipeline was created, in ms since `epoch`.
+    last_new_ms: AtomicU64,
+    /// The process is leaving: the saver must not call into the driver any more.
+    leaving: AtomicBool,
+    stop: Mutex<bool>,
+    wake: Condvar,
+    /// Held while the file is written.
+    writing: Mutex<()>,
+}
+
+impl Shared {
+    /// Writes the file if pipelines were created since the last time.
+    fn save(&self) {
+        let _writing = lock(&self.writing);
+        let new = self.new.swap(0, Ordering::Relaxed);
+        if new == 0 {
+            return;
+        }
+        let t0 = Instant::now();
+        // SAFETY: the cache lives until the saver is joined; it is not externally
+        // synchronised, so creations may use it meanwhile.
+        let data = unsafe { self.device.get_pipeline_cache_data(self.handle) };
+        let result = match data {
+            Ok(data) => write_capped(&self.file, &data, MAX_BYTES)
+                .map(|written| written.then_some(data.len()))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(format!("vkGetPipelineCacheData: {e}")),
+        };
+        match result {
+            Ok(None) => {}
+            Ok(Some(size)) => eprintln!(
+                "nativ64-gpu: pipeline cache saved: {} KiB, {new} new pipelines, {} ms",
+                size >> 10,
+                t0.elapsed().as_millis()
+            ),
+            Err(e) => log_once(format!(
+                "the pipeline cache {} is not saved: {e}",
+                self.file.display()
+            )),
+        }
+    }
+
+    fn since_last_new(&self) -> Duration {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(self.last_new_ms.load(Ordering::Relaxed)))
+    }
+
+    fn run(&self) {
+        let mut stop = lock(&self.stop);
+        while !*stop {
+            stop = self
+                .wake
+                .wait_timeout(stop, POLL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            let new = self.new.load(Ordering::Relaxed);
+            if !*stop && quiet_enough(new, self.since_last_new()) {
+                drop(stop);
+                self.save();
+                stop = lock(&self.stop);
+            }
+        }
+        drop(stop);
+        if !self.leaving.load(Ordering::Acquire) {
+            self.save();
+        }
+    }
+}
+
+/// A device's pipeline cache and its saver. Dropped before the device.
+pub(crate) struct PipelineCache {
+    shared: Arc<Shared>,
+    saver: Option<JoinHandle<()>>,
+    /// Bytes the file gave the driver (0: started empty).
+    #[cfg(test)]
+    loaded: usize,
+}
+
+impl PipelineCache {
+    /// The cache of `file`: its data if this driver wrote it, else empty (a rejected file is
+    /// removed).
+    pub fn open(
+        device: &Device,
+        props: &vk::PhysicalDeviceProperties,
+        file: PathBuf,
+    ) -> Result<PipelineCache, vk::Result> {
+        remove_stale_tmp(&file);
+        let mut data = match read_capped(&file, MAX_BYTES) {
+            Ok(d) => d,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::NotFound {
+                    log_once(format!("the pipeline cache {}: {e}", file.display()));
+                }
+                Vec::new()
+            }
+        };
+        let reject = |why: &str| {
+            eprintln!(
+                "nativ64-gpu: pipeline cache {} dropped: {why}",
+                file.display()
+            );
+            let _ = std::fs::remove_file(&file);
+        };
+        if !data.is_empty() && !accepted(&data, props) {
+            reject("made by another driver or device, or damaged");
+            data = Vec::new();
+        }
+        let create = |data: &[u8]| {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
+            // SAFETY: a valid device; the data outlives the call.
+            unsafe { device.create_pipeline_cache(&info, None) }
+        };
+        let handle = match create(&data) {
+            Ok(h) => h,
+            Err(e) if !data.is_empty() => {
+                reject(&format!("vkCreatePipelineCache: {e}"));
+                data = Vec::new();
+                create(&data)?
+            }
+            Err(e) => return Err(e),
+        };
+        eprintln!(
+            "nativ64-gpu: pipeline cache {}: loaded {} KiB",
+            file.display(),
+            data.len() >> 10
+        );
+        let shared = Arc::new(Shared {
+            device: device.clone(),
+            handle,
+            file,
+            new: AtomicUsize::new(0),
+            epoch: Instant::now(),
+            last_new_ms: AtomicU64::new(0),
+            leaving: AtomicBool::new(false),
+            stop: Mutex::new(false),
+            wake: Condvar::new(),
+            writing: Mutex::new(()),
+        });
+        let theirs = shared.clone();
+        let saver = std::thread::Builder::new()
+            .name("nativ64-pipecache".into())
+            .spawn(move || theirs.run())
+            .map_err(|e| log_once(format!("no pipeline cache saver thread: {e}")))
+            .ok();
+        Ok(PipelineCache {
+            shared,
+            saver,
+            #[cfg(test)]
+            loaded: data.len(),
+        })
+    }
+
+    pub fn handle(&self) -> vk::PipelineCache {
+        self.shared.handle
+    }
+
+    /// Counts a pipeline created with the cache.
+    pub fn added(&self) {
+        let now = self.shared.epoch.elapsed().as_millis() as u64;
+        self.shared.last_new_ms.store(now, Ordering::Relaxed);
+        self.shared.new.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The process is leaving: stops the saver for good, then writes the file on the calling
+    /// thread.
+    pub fn save_and_stop(&self) {
+        self.shared.leaving.store(true, Ordering::Release);
+        *lock(&self.shared.stop) = true;
+        self.shared.wake.notify_one();
+        self.shared.save();
+    }
+
+    /// Writes the file now, on the calling thread.
+    #[cfg(test)]
+    pub fn save(&self) {
+        self.shared.save();
+    }
+
+    #[cfg(test)]
+    pub fn loaded(&self) -> usize {
+        self.loaded
+    }
+}
+
+impl Drop for PipelineCache {
+    fn drop(&mut self) {
+        *lock(&self.shared.stop) = true;
+        self.shared.wake.notify_one();
+        match self.saver.take() {
+            Some(t) => {
+                let _ = t.join();
+            }
+            None => self.shared.save(),
+        }
+        // SAFETY: the saver is gone and the owner drops this before its device.
+        unsafe {
+            self.shared
+                .device
+                .destroy_pipeline_cache(self.shared.handle, None)
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::gpu_or_skip;
+    use super::*;
+
+    fn dir(what: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("nativ64-pipecache-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn the_file_follows_xdg_and_the_app_id() {
+        let os = |s: &str| Some(OsString::from(s));
+        let path = |a, e, x, h| file_for(a, e, x, h).map(|p| p.display().to_string());
+        assert_eq!(
+            path(os("app"), Some("exe"), os("/c"), os("/h")).as_deref(),
+            Some("/c/nativ64/app/pipelines.bin")
+        );
+        assert_eq!(
+            path(None, Some("exe"), os("relative"), os("/h")).as_deref(),
+            Some("/h/.cache/nativ64/exe/pipelines.bin")
+        );
+        assert_eq!(
+            path(os("a/b"), None, None, os("/h")).as_deref(),
+            Some("/h/.cache/nativ64/a_b/pipelines.bin")
+        );
+        assert_eq!(
+            path(os(".."), None, os("/c"), None).as_deref(),
+            Some("/c/nativ64/title/pipelines.bin")
+        );
+        assert_eq!(path(None, None, None, None), None);
+    }
+
+    #[test]
+    fn a_save_waits_for_a_quiet_period() {
+        assert!(!quiet_enough(0, Duration::from_secs(60)));
+        assert!(!quiet_enough(100, SAVE_QUIET - Duration::from_millis(1)));
+        assert!(quiet_enough(1, SAVE_QUIET));
+    }
+
+    #[test]
+    fn an_oversized_cache_is_deleted_not_loaded_or_written() {
+        let dir = dir("cap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pipelines.bin");
+        std::fs::write(&file, [1u8; 10]).unwrap();
+        assert_eq!(read_capped(&file, 10).unwrap().len(), 10);
+        assert!(read_capped(&file, 9).unwrap().is_empty());
+        assert!(!file.exists());
+
+        assert!(write_capped(&file, &[2u8; 10], 10).unwrap());
+        assert_eq!(std::fs::read(&file).unwrap(), [2u8; 10]);
+        assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
+        assert!(!file.exists());
+        assert!(!write_capped(&file, &[3u8; 11], 10).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_tmp_files_are_removed() {
+        let dir = dir("tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("pipelines.bin");
+        for n in [
+            "pipelines.bin",
+            "pipelines.bin.123.tmp",
+            "pipelines.bin.9.tmp",
+            "other.tmp",
+        ] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        remove_stale_tmp(&file);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["other.tmp", "pipelines.bin"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_header_of_another_device_is_not_accepted() {
+        let props = vk::PhysicalDeviceProperties {
+            vendor_id: 7,
+            device_id: 9,
+            pipeline_cache_uuid: [3; 16],
+            ..Default::default()
+        };
+        let mut good = Vec::new();
+        for w in [32u32, 1, 7, 9] {
+            good.extend(w.to_le_bytes());
+        }
+        good.extend([3; 16]);
+        assert!(accepted(&good, &props));
+        assert!(!accepted(&good[..31], &props));
+        for at in [0, 4, 8, 12, 20] {
+            let mut bad = good.clone();
+            bad[at] ^= 0x40;
+            assert!(!accepted(&bad, &props), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_saved_cache_loads_and_a_foreign_file_is_dropped() {
+        let Some(gpu) = gpu_or_skip() else { return };
+        let dir = dir("load");
+        let file = dir.join("sub").join("pipelines.bin");
+        // SAFETY: a query on the device's own physical device.
+        let props = unsafe { gpu.instance.get_physical_device_properties(gpu.phys) };
+        let open = || PipelineCache::open(&gpu.device, &props, file.clone()).unwrap();
+
+        let c = open();
+        assert_eq!(c.loaded(), 0);
+        drop(c);
+        assert!(!file.exists(), "nothing new, nothing written");
+
+        let c = open();
+        c.added();
+        c.save();
+        let size = std::fs::metadata(&file).unwrap().len() as usize;
+        assert!(size >= 32);
+        drop(c);
+
+        let c = open();
+        assert_eq!(c.loaded(), size);
+        // the drop saves what no save took
+        std::fs::remove_file(&file).unwrap();
+        c.added();
+        drop(c);
+        assert!(file.exists());
+        assert_eq!(std::fs::read_dir(dir.join("sub")).unwrap().count(), 1);
+
+        std::fs::write(&file, b"not a pipeline cache, and long enough for one").unwrap();
+        let c = open();
+        assert_eq!(c.loaded(), 0);
+        assert!(!file.exists());
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
