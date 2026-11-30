@@ -742,15 +742,24 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
     }))
 }
 
-/// Refuses wave-dependent operations unless the host subgroup matches the console wave.
-/// A narrower subgroup misses lanes; a wider one mixes independent console waves.
+/// The stage's waves are whatever invocations the host groups: no program can rely on which
+/// vertices or pixels share one, nor on every lane being launched.
+pub fn host_composes_waves(rec: &Record) -> bool {
+    matches!(rec.data, StageData::Vertex(_) | StageData::Pixel(_))
+}
+
+/// Refuses wave-dependent operations unless the host subgroup can stand for a console wave:
+/// it is as wide, or the waves are `host_composed` and a wave64 program runs on 32, each
+/// subgroup being a console wave whose lanes 32..63 were not launched. Otherwise a narrower
+/// subgroup misses lanes; a wider one mixes independent console waves.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
     subgroup_size: u32,
+    host_composed: bool,
 ) -> Result<(), SpirvError> {
     let wave = if func.wave32 { 32 } else { 64 };
-    if subgroup_size == wave {
+    if subgroup_size == wave || (host_composed && wave == 64 && subgroup_size == 32) {
         return Ok(());
     }
     let Some(d) = structure::wave_dependence(func, st) else {
@@ -792,7 +801,7 @@ pub fn translate_stage(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let st = structure::structure(&func).map_err(StageError::Structure)?;
-    refuse_wave(&func, &st, subgroup_size).map_err(StageError::Spirv)?;
+    refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec)).map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
 }
 

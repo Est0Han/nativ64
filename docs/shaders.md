@@ -675,7 +675,8 @@ comes first: wave-dependent programs require equal wave and subgroup widths.
 `subgroupSize` (`translate_stage`, `translate_pair`; part of the pipeline cache key). A program
 whose wave (32 or 64) differs from the subgroup width is `Unsupported` (the same path as
 every other gap, so the
-pipeline is not replayed and the log names the reason and the offset) when any stage of it has:
+pipeline is not replayed and the log names the reason and the offset) when a compute or mesh
+stage of it, or a vertex or pixel stage outside the case below, has:
 
 | Depends on the wave: refused | Accepted on any size |
 |---|---|
@@ -684,6 +685,17 @@ pipeline is not replayed and the log names the reason and the offset) when any s
 | a mask compared with zero or a mask, unless both are wave-uniform | spill slots, the console lane index of compute |
 | reductions and scans | a min / max / and / or reduction or inclusive scan of a wave-uniform value |
 | the wave-wide branch of a speculated region (7a), unless its mask is wave-uniform | such a vote on a mask every lane of the wave agrees on (constants, all-ones EXEC) |
+
+**Vertex and pixel on 32** (`io::host_composes_waves`). A wave64 vertex or pixel program runs
+on subgroups of exactly 32: each subgroup stands for a console wave whose lanes 32..63 were not
+launched, as in the last, partial wave of a draw. The host composes these waves as the console's
+hardware does, so ballots, first lanes, votes and reductions over the subgroup are that wave's
+results (XCL runs these stages the same way, `../xcl-mirror/docs/wave64-on-wave32.md`, "Vertex
+and pixel shaders"). What a half-filled wave would get wrong there, reads and writes of absent
+lanes, does not arise here: spill slots are variables, whole-wave sections become one subgroup
+operation, and a `v_readlane` at a computed lane, other `v_writelane`s and `ds_bpermute` are
+refused. **[unverified]** that no program assumes a wave with more than 32 launched lanes; masks
+are tracked for the invocations present only, as in any partial subgroup of a 64-wide host.
 
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
@@ -730,10 +742,8 @@ scalars it changes read only by the lanes that entered) might accept some; not m
    `v_readlane k` picks half `k / 32`. Exact, but a second emission mode with its own tests,
    about twice the vector code and registers in each invocation (more VRAM for spills), and
    `Proved` guards lost. Only wave-dependent programs would use it.
-3. **Pixel and vertex** cannot be split (the host composes their waves). Without a size of 64
-   they stay refused, unless it is accepted that a host subgroup behaves as a half-filled
-   wave64: the console does not fix which pixels share a wave, but this is **[unverified]** for
-   what the compiled programs assume.
+3. **Pixel and vertex** cannot be split (the host composes their waves): on 32 they run as
+   half-filled waves (above, built). Other widths stay refused.
 
 ## Inputs and outputs
 

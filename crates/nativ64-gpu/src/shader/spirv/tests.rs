@@ -5377,7 +5377,7 @@ fn host_lane_numbers_are_refused_beside_a_console_lane_index() {
 /// The refusal of `fun` on subgroups of `size`, if any.
 fn narrow(fun: &Func, size: u32) -> Option<String> {
     let s = structure(fun).unwrap_or_else(|e| panic!("{e}"));
-    crate::shader::io::refuse_wave(fun, &s, size)
+    crate::shader::io::refuse_wave(fun, &s, size, false)
         .err()
         .map(|e| e.to_string())
 }
@@ -5431,6 +5431,41 @@ fn a_wave_dependent_program_needs_subgroups_as_wide_as_its_wave() {
     let speculated = words(&SPECULATED);
     assert!(narrow(&speculated, 8).unwrap().contains("wave-wide branch"));
     assert_eq!(narrow(&speculated, 64), None);
+}
+
+#[test]
+fn a_wave64_vertex_or_pixel_program_runs_each_subgroup_of_32_as_a_partial_wave() {
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_bcnt1_i32_b64 s4, vcc",
+        "[w64] v_readfirstlane_b32 s5, v0",
+    ];
+    let (fun, s) = wave_ok(&lines);
+    let composed = |fun: &Func, size| crate::shader::io::refuse_wave(fun, &s, size, true).is_ok();
+    assert!(narrow(&func(&lines), 32).is_some());
+    assert!(composed(&func(&lines), 32));
+    assert!(composed(&func(&lines), 64));
+    // other widths stay refused, as does a wave32 program below its wave
+    assert!(!composed(&func(&lines), 16));
+    assert!(!composed(&func(&lines), 128));
+    let wave32 = func(&[
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_bcnt1_i32_b32 s4, vcc_lo",
+    ]);
+    let s32 = structure(&wave32).unwrap();
+    assert!(crate::shader::io::refuse_wave(&wave32, &s32, 16, true).is_err());
+    // each half of 64 invocations on subgroups of 32 computes what a console wave of 64
+    // computes when only its lanes 0..31 are launched
+    let split = lock(&fun, &s, 64, 32, |l| vec![(V0, l)]);
+    for (half, out) in split.chunks(32).enumerate() {
+        let base = 32 * half as u32;
+        let console = lock(&fun, &s, 32, 64, |l| vec![(V0, base + l)]);
+        for (a, b) in out.iter().zip(&console) {
+            assert_eq!(get(a, Reg::S(4)), get(b, Reg::S(4)));
+            assert_eq!(get(a, Reg::S(5)), get(b, Reg::S(5)));
+        }
+        assert_eq!(get(&out[0], Reg::S(5)), base);
+    }
 }
 
 #[test]

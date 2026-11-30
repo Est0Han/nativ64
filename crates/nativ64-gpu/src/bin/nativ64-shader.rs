@@ -1110,7 +1110,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
                 continue;
             };
             e[1] += 1;
-            let refused = shader::io::refuse_wave(&func, &st, subgroup).is_err();
+            let composed = shader::io::host_composes_waves(rec);
+            let refused = shader::io::refuse_wave(&func, &st, subgroup, composed).is_err();
             if refused {
                 narrow.entry(name.to_string()).or_default()[0] += 1;
                 if let Some(d) = structure::wave_dependence(&func, &st) {
