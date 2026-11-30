@@ -99,9 +99,11 @@ python -I tools/import_map.py game/*.exe game/*.dll \
     --out reports/import-map.html
 ```
 
-Run it after each mirror sync to follow VIctory's progress. On the executable and the
-package DLLs (VIctory `63bcca4`), 962 imported functions (587 from the
-executable, 351 of them imported by it alone):
+Run it after each mirror sync to follow VIctory's progress. The checked-in cards are
+**historical snapshots**, not current coverage of `main`: VIctory `63bcca4` for the Linux
+comparison, nativ64 `ddbb2f7` for the library. Their import inventory contains 962 imported
+functions from the executable and package DLLs (587 from the executable, 351 of them
+imported by it alone):
 
 - Windows view: 115 implemented by VIctory (12.9%, the headline), 773 borrowed from host
   Windows (host), 72 shipped, 2 unresolved (`oleaut32` #4 and #6, they trap). The
@@ -111,8 +113,9 @@ executable, 351 of them imported by it alone):
 - Linux view: 46 portable, 69 tied to Windows, 580 host APIs to write (C/C++ runtime 240,
   system 155, threads & sync 95, network & crypto 48, files 18, other 24), 2 unresolved,
   265 shipped (46 of 697 = 6.6%).
-- nativ64 view: 476 of 697 functions answered natively by nativ64 (68.3%, the headline), 221
-  still to write, same 265 shipped. 697 is the 962 imported functions minus the 265 shipped.
+- nativ64 view at `ddbb2f7`: 476 of 697 functions answered natively by nativ64 (68.3%,
+  the historical headline), 221 still to write, same 265 shipped. 697 is the 962 imported
+  functions minus the 265 shipped.
   Do not confuse it with "resolved by any means": the Windows view's 773 borrowed host
   functions are not nativ64's work, and a figure of 289 (41.5% of 697) is a stale count from
   an earlier library state, not a metric of this map.
@@ -148,16 +151,65 @@ percentage. Functions the library registers but the game does not import are ign
 
 ## README chart
 
-`--svg PATH` also writes a static SVG card of one view (`--svg-view NAME`, default the last tab;
-`--svg-note TEXT` goes in the footer, e.g. the VIctory commit). It is embedded in `README.md`:
+`tools/import_map.py --svg PATH` writes a static SVG card of one view (`--svg-view NAME`,
+default the last tab; `--svg-note TEXT` goes in the footer). It generates both
+`docs/import-map-nativ64.svg` and `docs/import-map-linux.svg` embedded in `README.md`.
 
-    python -I tools/import_map.py game/*.exe game/*.dll --status reports/status-victory-windows.json \
-        --status reports/status-victory-linux.json --svg docs/import-map-linux.svg \
-        --svg-view "Linux native" --svg-note "VIctory $(git -C ../VIctory-mirror rev-parse --short HEAD)"
+**The repository alone is insufficient to refresh these cards or the 697 / 68.3% line.**
+The generator parses the title's executable and package DLLs to build the import inventory
+and identify shipped exports. `nativ64-status` can generate the library's registrations
+without them, but cannot tell which registrations the title imports. The Linux comparison
+also requires a VIctory checkout. Do not infer new coverage from registry totals, edit
+cells by hand or reuse the historical denominator without checking the input inventory.
 
-The library's own card (`docs/import-map-nativ64.svg`, first in `README.md`) is regenerated
-after each addition, with the three status files of "Library view":
+A maintainer with their own legally obtained copy must run the following **from the
+nativ64 repository root**. Keep the executable and all package DLLs locally in `game/`
+and the VIctory checkout at `../VIctory-mirror` (or adjust that path):
 
-    python -I tools/import_map.py game/*.exe game/*.dll --status reports/status-victory-windows.json \
-        --status reports/status-victory-linux.json --status reports/status-nativ64.json \
-        --svg docs/import-map-nativ64.svg --svg-view nativ64 --svg-note "nativ64 $(git rev-parse --short HEAD)"
+```bash
+mkdir -p reports
+python3 -I tools/victory_status.py --victory ../VIctory-mirror --view windows \
+    --out reports/status-victory-windows.json
+python3 -I tools/victory_status.py --victory ../VIctory-mirror --view linux \
+    --out reports/status-victory-linux.json
+cargo run -q -p nativ64 --bin nativ64-status > reports/status-nativ64.json
+
+python3 -I tools/import_map.py game/*.exe game/*.dll \
+    --status reports/status-victory-windows.json \
+    --status reports/status-victory-linux.json \
+    --status reports/status-nativ64.json \
+    --out reports/import-map.html --json reports/import-map.json \
+    --svg docs/import-map-nativ64.svg --svg-view nativ64 \
+    --svg-note "nativ64 $(git rev-parse --short HEAD)"
+
+python3 -I tools/import_map.py game/*.exe game/*.dll \
+    --status reports/status-victory-windows.json \
+    --status reports/status-victory-linux.json \
+    --status reports/status-nativ64.json \
+    --out reports/import-map.html --json reports/import-map.json \
+    --svg docs/import-map-linux.svg --svg-view "Linux native" \
+    --svg-note "VIctory $(git -C ../VIctory-mirror rev-parse --short HEAD)"
+```
+
+Check that the local report's `errors` object is empty and that every intended executable
+and DLL was included: the tool can write a report even when an input fails to parse. Then
+read the `nativ64` view's `totals`: the numerator is `native`, and the denominator is the
+sum of all statuses except `shipped`. Round `100 * native / denominator` to one decimal
+place, as the cards do. Update the README and the historical figures above only from that
+verified report, recording both source revisions. Any area breakdown must come from the
+same report. Keep `reports/`, import lists and all input files private; only the aggregate
+cards may be committed under the exception in `CONTRIBUTING.md`.
+
+## Social preview
+
+`docs/social-preview.svg` is the editable source of `docs/social-preview.png`. No separate
+social-preview generator is checked in. Its API grid is illustrative, not measured import
+coverage; neither file claims a current function count or percentage. Refresh it without
+the title's files, from the repository root, using librsvg's renderer:
+
+```bash
+rsvg-convert --output docs/social-preview.png docs/social-preview.svg
+```
+
+Review the rendered PNG alongside the SVG after changing the text. Do not substitute
+screenshots or other content derived from the title.

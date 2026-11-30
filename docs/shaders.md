@@ -12,6 +12,23 @@ identically); **[VIctory]** read in VIctory's `victory-shader` (GPL-3, facts onl
 here; **[spec]** from AMD/Khronos documents, not checked here; **[unverified]** a guess to
 confirm.
 
+## Reported corpus snapshot
+
+Measured at `1996b7e` with a 32-lane host subgroup: **11,586 of 19,066 programs translated
+and validated with `spirv-val`**:
+
+| Stage | Translated and validated | Programs |
+|---|---:|---:|
+| Compute (`cs`) | 745 | 2,718 |
+| Mesh (`mesh`) | 5,877 | 6,681 |
+| Pixel (`ps`) | 3,847 | 8,517 |
+| Vertex (`vs`) | 1,117 | 1,150 |
+| **Total** | **11,586** | **19,066** |
+
+The private input corpus is not distributed. `spirv-val` acceptance does not establish
+rendering correctness or GPU execution. The chunk-by-chunk figures below document earlier
+development checks, not current totals.
+
 ## Sources
 
 - **Blobs.** The executable embeds 10 DXBC containers (1 VS, 9 PS); the rest live in

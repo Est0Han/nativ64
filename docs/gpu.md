@@ -4,6 +4,17 @@
 graphics memory, DirectStorage, later `xg_xs`), apart from `crates/nativ64`, which stays host
 APIs only (libc as its only dependency).
 
+## Reported run status
+
+Not playable yet. On an RTX 2070 the run reaches the legal screens and intro, then the
+first 3D scene, which renders black. A crash ends long runs: the title's own hang watchdog
+fires when its main thread stalls for 30 s (under investigation). Speed is a blocker.
+`spirv-val` validity of the shaders is not proof of correct rendering.
+
+At 1080p, the goal is under 10 GB RAM and 4 GB VRAM; runs are capped at 10 GB of RAM. The
+virtual console memory allowance and the backend's image/import caps described below are
+separate limits, not total process or device memory measurements.
+
 ## Role
 
 - Same registry type as the library: exports are `nativ64::Export` values declared with

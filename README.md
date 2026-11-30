@@ -10,6 +10,7 @@
 > extracted from them, and never will. You must own a legitimate copy of any title you run
 > and dump it yourself. The project does not name any specific game or publisher, in the
 > repository or in issues and pull requests, and asks contributors to do the same. See
+> [Official repository, forks and legal](#official-repository-forks-and-legal) and
 > [Legal and contributions](#legal-and-contributions).
 
 Compatibility layers and recompilers already run Xbox Series code on a Windows PC.
@@ -25,21 +26,6 @@ The library is not tied to one game: the functions it implements are the same fo
 title. Priorities come from the import map, which reads a game's import tables and shows
 what is done and what is left. The first title measured is a large open-world game; more
 titles can be added to the map, and functions shared by many games come first.
-
-![nativ64 coverage](docs/import-map-nativ64.svg)
-
-<details>
-<summary>For comparison, what the first base already covers natively</summary>
-
-![Linux-native coverage](docs/import-map-linux.svg)
-
-</details>
-
-For that first title (executable and package DLLs), 697 system functions are needed from
-Windows (excluding the 265 its own DLLs ship). 46 already have portable code in
-[VIctory](https://github.com/Marvisak/VIctory), the compatibility layer used as the first
-base, 69 have VIctory code that still calls Windows, and **580 are host Windows APIs a
-native port must write**.
 
 ## Stability first
 
@@ -81,40 +67,49 @@ control.
 
 ## Status
 
-Early, and **not playable yet**. Where things stand (2026-11-27), for the first title
-measured:
+![nativ64 pipeline status](docs/status-pipeline.svg)
+
+Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
+
+Early, and **not playable yet**. Measured on an **RTX 2070**: the legal screens and intro
+are reached, then the first 3D scene, which renders black. A crash ends long runs (the
+title's own hang watchdog fires when its main thread stalls for 30 s; under investigation),
+and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
   maps the executable and its package DLLs, resolves imports, sets up the TEB/PEB, TLS and
   guest threads, and handles structured exceptions ([`docs/seh.md`](docs/seh.md)).
-- **Windows and Xbox API layer.** The `nativ64` library implements the host APIs the title
-  imports (C runtime, synchronization, handles, threads, heap, time, modules, a first set of
-  system calls, console service stubs). Import map coverage as of its last refresh: 476 of
-  the 697 host functions the title needs are answered natively by nativ64, 68.3% ([`docs/import-map.md`](docs/import-map.md)).
+- **Windows and Xbox API layer.** The `nativ64` library implements host APIs (C runtime,
+  synchronization, handles, threads, heap, time and modules), alongside console service
+  stubs. **476 of 697 host functions (68.3%)** is the historical `ddbb2f7` import-map
+  snapshot; [refresh the map](docs/import-map.md#readme-chart) for current coverage.
 - **GPU layer.** `nativ64-gpu` implements the console's Direct3D 12 interface as recorded
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
   ([`docs/gpu.md`](docs/gpu.md)).
-- **Own shader translator.** RDNA2 (GFX10) shader programs are decoded, turned into an IR and
-  emitted as SPIR-V: vertex, pixel and, since the last milestone, compute programs
-  ([`docs/shaders.md`](docs/shaders.md)).
-- **On screen.** The setup and legal screens render, and the intro video decodes. The
-  title does not reach gameplay.
+- **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
+  pixel and vertex stages. At `1996b7e` (subgroup 32), **11,586 of 19,066 programs** translate
+  and pass `spirv-val`: **745 of 2,718 compute, 5,877 of 6,681 mesh, 3,847 of 8,517 pixel
+  and 1,117 of 1,150 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
+  Passing `spirv-val` is not proof of correct rendering.
+- **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
+  capped at 10 GB of RAM.
 
-Next: the memory peak while the title loads, keyboard input, cross-lane shader operations and
-mesh shaders.
+Next: fix the black first scene, find the cause of the crash, and improve speed and memory
+use.
 
-Host functions still to write for the first title (221 of 697):
+<details>
+<summary>Historical import-map coverage cards</summary>
 
-| Area | To write |
-|---|---|
-| System | 85 |
-| C/C++ runtime (`api-ms-win-crt-*`) | 18 |
-| Network & crypto | 47 |
-| Threads & sync | 23 |
-| Files | 10 |
-| Memory | 19 |
-| Loader | 3 |
-| Other (Xbox services, graphics, input, audio...) | 16 |
+These cards are **historical snapshots**, not current coverage of `main`: nativ64 at
+`ddbb2f7`, and the Linux comparison at VIctory `63bcca4`. Refreshing them needs the title's
+executable and package DLLs, which are not in this repository
+([refresh commands](docs/import-map.md#readme-chart)).
+
+![Historical nativ64 coverage at ddbb2f7](docs/import-map-nativ64.svg)
+
+![Historical Linux-native coverage at VIctory 63bcca4](docs/import-map-linux.svg)
+
+</details>
 
 ## Requirements
 
@@ -208,6 +203,16 @@ host APIs and a Vulkan path, and is meant to sit under any of them.
 
 nativ64 contains no code from these projects; they are read as references for how the
 console's interfaces behave.
+
+## Official repository, forks and legal
+
+This repository and the [project Discord](#community) are the only official channels.
+Forks are not reviewed or endorsed by the project and do not speak for it.
+
+The project contains no game files, keys, decrypted executables or game names, and
+accepts none. Users must own the title and supply their own legally obtained copy.
+Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md): DCO sign-off, pure native
+implementations, and no code copied from GPL or LGPL projects.
 
 ## Legal and contributions
 

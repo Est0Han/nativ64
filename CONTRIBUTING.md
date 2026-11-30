@@ -5,17 +5,19 @@ requests for code.
 
 ## Review rules (read first)
 
-nativ64 ships no game files and never will. Users own and dump their own copy. Maintainers
-check **every** pull request for the points below (the legal ones first); if one is broken we will ask you to
-remove the content and to squash it out of the branch history (a later commit that deletes
-it is not enough) before merging. A pull request that keeps it is closed.
+nativ64 contains no game files, keys, decrypted executables or game names, and accepts
+none. Users must own the title and supply their own legally obtained copy, dumped by
+themselves. Maintainers check **every** pull request for the points below (the legal ones
+first); if one is broken we will ask you to remove the content and to squash it out of the
+branch history (a later commit that deletes it is not enough) before merging. A pull
+request that keeps it is closed.
 
-- **Never name the game, its publisher or its executable**, in code, docs, tests, commit
-  messages, issues, pull requests or comments. Write "the title".
-- **Never commit** game files, console system files, dumps, extracted shader blobs,
-  textures, audio, logs, screenshots or crash reports that contain game data or game
-  strings. This covers issue and pull request attachments too. The only exception is the
-  aggregate coverage chart in `docs/`.
+- **Never name the title, its publisher, places, characters or executable**, in code,
+  docs, tests, commit messages, issues, pull requests or comments. Write "the title".
+- **Never commit** game files, keys, decrypted executables, console system files, dumps,
+  extracted shader blobs, textures, audio, logs, screenshots or crash reports that contain
+  game data or game strings. This covers issue and pull request attachments too. The only
+  exception is the aggregate coverage chart in `docs/`.
 - **Clean room.** No code copied from proprietary SDKs or leaked sources, and none from GPL
   or LGPL projects, Wine included: this project is MIT OR Apache-2.0. Read them for facts
   (behaviour, layouts, error codes), then write your own code and tests. Code from
