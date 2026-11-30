@@ -4753,7 +4753,7 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn a_pixel_image_load_without_an_origin_is_refused_when_images_are_written() {
+    fn a_pixel_image_load_without_an_origin_uses_the_record_when_images_are_written() {
         let pre = [
             "v_mov_b32 v0, 0",
             "s_mov_b32 s9, 0",
@@ -4777,11 +4777,13 @@ pub(crate) mod stage {
         ]);
         let store =
             "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm";
-        let (_, op) = refused(&ps_tables(&ps_after(
-            &[],
-            &[&with_store[..], &[load, store]].concat(),
-        )));
-        assert!(op.contains("without an origin"), "{op}");
+        let t = translate_full(
+            &ps_tables(&ps_after(&[], &[&with_store[..], &[load, store]].concat())),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
     }
 
     #[test]
@@ -5998,7 +6000,7 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn an_image_loaded_from_a_run_time_slot_is_an_srv_unless_a_row_is_a_uav() {
+    fn an_ambiguous_image_slot_selects_its_binding_from_the_view_record() {
         let lines = [
             "s_lshl_b32 s10, s4, 5",
             "s_add_u32 s2, s5, s10",
@@ -6013,15 +6015,174 @@ pub(crate) mod stage {
         let t = translate_full(&cs_blob(&lines, &c), None);
         assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
         assert_eq!(count_op(&t.words, OP_IMAGE_READ), 0);
-        // a UAV row: which slot is which is not known
+        // With a UAV row, either binding can be selected at run time.
         c.used = vec![(0, 0, 5), (3, 8, 5)];
-        let (_, op) = refused_cs(&cs_blob(&lines, &c));
-        assert!(op.contains("no used-resource row"), "{op}");
-        assert!(
-            op.contains("image_load at +") && op.contains("dynamic or merged table slot"),
-            "{op}"
-        );
-        assert!(op.contains("SRV/UAV kind is unproved"), "{op}");
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+        assert!(t.images && t.storage_images && !t.memory_addresses);
+        // Both kinds carry the size metadata, so a numeric size read keeps the selection.
+        let mut numeric = lines.to_vec();
+        numeric.insert(5, "s_and_b32 s4, s25, 0xc0000000");
+        let t = translate_full(&cs_blob(&numeric, &c), None);
+        assert_eq!(count_op(&t.words, OP_IMAGE_READ), 1);
+    }
+
+    /// Two constant slots without exact used-resource rows: replay must supply their kind.
+    fn cs_runtime_image_copy(inactive: bool) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "v_mov_b32 v5, 0x10001",
+            "v_mov_b32 v6, 0",
+            "v_mov_b32 v8, 1.0",
+            "v_mov_b32 v9, 1.0",
+            "v_mov_b32 v10, 1.0",
+            "v_mov_b32 v11, 1.0",
+            "s_mov_b64 s[10:11], exec",
+        ]);
+        if inactive {
+            lines.push("s_mov_b64 exec, 0");
+        }
+        lines.extend([
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            // Repeat the load to check that one temporary is shared, with a fresh value.
+            "image_load v[8:11], v5, s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            "image_store v[8:11], [v0, v1, v6], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
+            "s_mov_b64 exec, s[10:11]",
+            "buffer_store_dwordx4 v[8:11], off, s[12:15], 0",
+        ]);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [1, 1, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 16, 5)]; // neither offset 0 nor 32 is named
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn runtime_image_binding_selection_guards_accesses_and_reuses_one_vec4() {
+        for inactive in [false, true] {
+            let t = translate_full(&cs_runtime_image_copy(inactive), None);
+            assert!(!t.memory_addresses);
+            let ops = insts(&t.words);
+            let v4 = ops.iter().find(|(op, a)| *op == 23 && a[2] == 4).unwrap().1[0];
+            let ptr = ops
+                .iter()
+                .find(|(op, a)| *op == 32 && a[1..] == [7, v4])
+                .unwrap()
+                .1[0];
+            // One 16-byte Function variable, regardless of the number of image loads.
+            assert_eq!(
+                ops.iter()
+                    .filter(|(op, a)| *op == 59 && a[0] == ptr && a[2] == 7)
+                    .count(),
+                1
+            );
+            let guarded: Vec<_> = ops
+                .iter()
+                .filter(|(op, _)| *op == 250)
+                .map(|(_, a)| a[1])
+                .collect();
+            let mut block = 0;
+            let mut loads = HashMap::new();
+            for (op, a) in &ops {
+                if *op == 248 {
+                    block = a[0];
+                } // Label
+                if *op == 61 {
+                    loads.insert(a[1], block);
+                } // Load
+                let image = match *op {
+                    OP_IMAGE_FETCH | OP_IMAGE_READ => Some(a[2]),
+                    OP_IMAGE_WRITE => Some(a[0]),
+                    _ => None,
+                };
+                if let Some(image) = image {
+                    assert!(guarded.contains(&block), "unguarded image access");
+                    assert_eq!(loads[&image], block, "descriptor loaded before its guard");
+                }
+            }
+            assert_eq!(count_op(&t.words, OP_IMAGE_FETCH), 2);
+            assert_eq!(count_op(&t.words, OP_IMAGE_READ), 2);
+            assert_eq!(count_op(&t.words, OP_IMAGE_WRITE), 1);
+        }
+    }
+
+    #[test]
+    fn dispatch_selects_runtime_image_bindings_and_preserves_inactive_results() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for inactive in [false, true] {
+            let t = translate_full(&cs_runtime_image_copy(inactive), None);
+            for source in [None, Some(false), Some(true)] {
+                let mut table = vec![0; 16];
+                table[0] = u32::from_le_bytes(*b"nVEW");
+                table[1] = if source.is_some() {
+                    2
+                } else if inactive {
+                    u32::MAX // even the record must not be dereferenced outside EXEC
+                } else {
+                    0
+                };
+                table[8] = table[0];
+                let mut images = vec![StageImage {
+                    index: 3,
+                    storage: true,
+                    three_d: true,
+                    extent: [1, 1, 1],
+                    texels: vec![-1.0; 4],
+                    wide: false,
+                }];
+                if let Some(storage) = source {
+                    images.push(StageImage {
+                        index: 2,
+                        storage,
+                        three_d: false,
+                        extent: [2, 2, 1],
+                        texels: (0..16).map(|k| k as f32).collect(),
+                        wide: false,
+                    });
+                }
+                for destination in [0, 2, 3] {
+                    // A sampled 2D source is deliberately also the destination of a 3D
+                    // store: its tag must prevent touching the unbound storage descriptor.
+                    if destination == 2 && source != Some(false) {
+                        continue;
+                    }
+                    table[9] = destination;
+                    let Some(g) = gpu else { continue };
+                    let (out, back) = g
+                        .run_stage(&t.words, [1, 1, 1], &[], &[(5, table.clone())], &images, 4)
+                        .unwrap();
+                    let expected = if inactive {
+                        vec![1.0; 4]
+                    } else if source.is_none() {
+                        vec![0.0; 4]
+                    } else {
+                        vec![12.0, 13.0, 14.0, 15.0]
+                    };
+                    assert_eq!(
+                        out,
+                        expected
+                            .iter()
+                            .map(|f| f32::to_bits(*f))
+                            .collect::<Vec<_>>(),
+                        "source {source:?}, inactive {inactive}"
+                    );
+                    let written = if inactive || destination != 3 {
+                        vec![-1.0; 4]
+                    } else {
+                        expected
+                    };
+                    assert_eq!(
+                        back[0], written,
+                        "source {source:?}, destination {destination}, inactive {inactive}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -6079,11 +6240,12 @@ pub(crate) mod stage {
         assert!(op.contains("image_store") && op.contains("kind 0"), "{op}");
         // a slot no used row names
         c.used = vec![(3, 8, 5)];
-        lines[9] = "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        lines[9] =
+            "image_load_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
         assert!(
-            op.contains("table s5+0x0") && op.contains("image_load at +"),
+            op.contains("table s5+0x0") && op.contains("image_load_mip at +"),
             "{op}"
         );
     }

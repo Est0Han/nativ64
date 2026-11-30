@@ -780,6 +780,8 @@ pub(in crate::shader::spirv) struct Res {
     tmp: Option<u32>,
     /// The same for the high dword of a 64-bit result.
     tmp_hi: Option<u32>,
+    /// One vec4 result shared by image loads with run-time binding selection.
+    tmp_image: Option<u32>,
 }
 
 impl Res {
@@ -818,6 +820,7 @@ impl Res {
             static_vars: Vec::new(),
             tmp: None,
             tmp_hi: None,
+            tmp_image: None,
         }
     }
 }
@@ -1010,14 +1013,17 @@ impl<'a> Tr<'a> {
     }
 
     /// Proven size/type/mip fields of the image descriptor the registry index names,
-    /// from its numeric view record (kind 2), independent of SRV/UAV image binding.
+    /// from its numeric view record (kind 2 or 3), independent of SRV/UAV image binding.
     fn texture_words(&mut self, index: u32) -> [u32; 3] {
         let rec = self.record(index);
         let tb = self.g.t_bool();
         let tu = self.g.t_u32();
         let kind = self.bda_u32(rec);
         let two = self.g.k(2);
-        let is_texture = self.g.op(Op::IEqual, tb, &[kind, two]);
+        let three = self.g.k(3);
+        let sampled = self.g.op(Op::IEqual, tb, &[kind, two]);
+        let storage = self.g.op(Op::IEqual, tb, &[kind, three]);
+        let is_texture = self.g.op(Op::LogicalOr, tb, &[sampled, storage]);
         [8, 12, 16].map(|o| {
             let a = self.add_k64(rec, o);
             let w = self.bda_u32(a);
@@ -2501,26 +2507,27 @@ impl<'a> Tr<'a> {
                 let graphics = matches!(self.io(), StageIo::Vertex(_) | StageIo::Pixel(_));
                 // a graphics stage has no rows to say the slot is an SRV: with an image write in
                 // the program it may be the UAV that is written, which a fetch would misread
-                if !store && graphics && self.res().analysis.image_writes {
-                    return refuse(
-                        "an image load through a descriptor without an origin in a vertex or \
-                         pixel program that writes images",
-                    );
-                }
-                (!store && !self.io().has_uav_rows()).then_some(0)
+                (!store
+                    && !self.io().has_uav_rows()
+                    && !(graphics && self.res().analysis.image_writes))
+                    .then_some(0)
             }
         };
-        let Some(kind) = kind else {
+        // A storage view exposes just one mip. Until explicit mip access on that binding
+        // is implemented, a run-time tag cannot make an ambiguous *_mip access safe.
+        if kind.is_none() && mip {
             let slot = match origin {
                 Some((sgpr, offset)) => format!("table s{sgpr}+{offset:#x}"),
                 None => "a dynamic or merged table slot".into(),
             };
             return refuse(&format!("an image whose table slot no used-resource row names: {name} at +{:#x}, {slot}; SRV/UAV kind is unproved", c.inst.instr.at));
-        };
-        if (store && kind != 3) || !matches!(kind, 0 | 3) {
-            return refuse(&format!("{name} on a resource of kind {kind}"));
         }
-        if kind == 3 && mip {
+        if let Some(kind) = kind {
+            if (store && kind != 3) || !matches!(kind, 0 | 3) {
+                return refuse(&format!("{name} on a resource of kind {kind}"));
+            }
+        }
+        if kind == Some(3) && mip {
             return refuse(&format!("{name} on a UAV"));
         }
         // the coordinates (and the mip level)
@@ -2548,9 +2555,18 @@ impl<'a> Tr<'a> {
         self.non_uniform(index);
         let tf = self.g.t_f32();
         let v4 = self.vec4(Class::Float);
+        // Unknown/merged slots use replay's explicit image tag, never the absence of a
+        // used-resource row. Do not dereference an inactive lane's descriptor index.
+        let runtime_kind = if kind.is_none() {
+            let rec = self.record(index);
+            Some(match c.active {
+                Some(active) => self.guarded_load(rec, active)?,
+                None => self.bda_u32(rec),
+            })
+        } else {
+            None
+        };
         if store {
-            let (var, img) = self.storage_array(dim);
-            let image = self.array_element(var, img, index);
             if c.srcs[0].len() != 4 {
                 return bad("an image store whose data is not four dwords");
             }
@@ -2560,32 +2576,80 @@ impl<'a> Tr<'a> {
                 chans.push(self.g.as_f32(bits));
             }
             let texel = self.g.op(Op::CompositeConstruct, v4, &chans);
-            self.guarded(c.active, |t| {
+            let active = if let Some(tag) = runtime_kind {
+                let tb = self.g.t_bool();
+                let three = self.g.k(3);
+                let storage = self.g.op(Op::IEqual, tb, &[tag, three]);
+                Some(self.and(storage, c.active))
+            } else {
+                c.active
+            };
+            self.guarded(active, |t| {
+                let (var, img) = t.storage_array(dim);
+                let image = t.array_element(var, img, index);
                 t.g.op0(Op::ImageWrite, &[image, coord, texel]);
                 Ok(())
             })?;
             return Ok(Some(Vec::new()));
         }
-        let res = if kind == 0 {
-            let (var, img) = self.texture_array(dim);
-            let image = self.array_element(var, img, index);
-            let lod = if mip {
-                comps[ncoord as usize]
-            } else {
-                self.g.k(0)
-            };
-            // ImageOperands Lod
-            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
+        let lod = if mip {
+            comps[ncoord as usize]
         } else {
-            let (var, img) = self.storage_array(dim);
-            let image = self.array_element(var, img, index);
-            self.g.op(Op::ImageRead, v4, &[image, coord])
+            self.g.k(0)
+        };
+        let res = if let Some(tag) = runtime_kind {
+            let tmp = if let Some(tmp) = self.res().tmp_image {
+                tmp
+            } else {
+                let ptr = self.g.t_ptr(StorageClass::Function, v4);
+                let tmp = self.g.m.id();
+                self.g.locals.extend(inst(
+                    Op::Variable,
+                    &[ptr, tmp, StorageClass::Function as u32],
+                ));
+                self.res().tmp_image = Some(tmp);
+                tmp
+            };
+            let zero = self.g.m.global(Op::ConstantNull, Some(v4), &[]);
+            self.g.store(tmp, zero);
+            for (value, storage) in [(2, false), (3, true)] {
+                let tb = self.g.t_bool();
+                let value = self.g.k(value);
+                let matches = self.g.op(Op::IEqual, tb, &[tag, value]);
+                let active = self.and(matches, c.active);
+                self.guarded(Some(active), |t| {
+                    let texel = t.image_read_at(dim, index, coord, storage, lod);
+                    t.g.store(tmp, texel);
+                    Ok(())
+                })?;
+            }
+            self.g.load(v4, tmp)
+        } else {
+            self.image_read_at(dim, index, coord, kind == Some(3), lod)
         };
         let mut vals = Vec::new();
         for ch in (0..4).filter(|ch| m.dmask >> ch & 1 != 0) {
             vals.push(self.g.op(Op::CompositeExtract, tf, &[res, ch]));
         }
         Ok(Some(self.image_results(c, vals, m.d16, "an image load")?))
+    }
+
+    /// Fetch through the sampled binding or read through the storage binding. Keep the
+    /// descriptor load inside the selected branch: the other binding may have no image.
+    fn image_read_at(&mut self, dim: u8, index: u32, coord: u32, storage: bool, lod: u32) -> u32 {
+        let (var, img) = if storage {
+            self.storage_array(dim)
+        } else {
+            self.texture_array(dim)
+        };
+        let image = self.array_element(var, img, index);
+        let v4 = self.vec4(Class::Float);
+        if storage {
+            self.g.op(Op::ImageRead, v4, &[image, coord])
+        } else {
+            // ImageOperands Lod
+            self.g.op(Op::ImageFetch, v4, &[image, coord, 2, lod])
+        }
     }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {

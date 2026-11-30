@@ -13,8 +13,8 @@
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
 //!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
 //!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
-//!   console would hold (size, mip range, type), for programs that compute with them. Kind 0 is
-//!   anything else.
+//!   console would hold (size, mip range, type), for programs that compute with them. Kind 3
+//!   is an unordered texture (`{3, dxgi format, 0, ...}`); kind 0 is anything else.
 //! * `HostBuf`: a persistently mapped, device-addressable buffer (the table and the arena).
 //!
 //! shortcuts: the view table is host-visible memory only (no staging into device-local
@@ -447,13 +447,7 @@ enum Rec {
 /// The record of one registry view: a buffer view of memory that translates is kind 1.
 fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
     match buffer_view(view) {
-        None => texture_words(view).map_or(Rec::None, |(format, words)| {
-            let mut r = [0u8; RECORD];
-            for (k, w) in [2, format].into_iter().chain(words).enumerate() {
-                r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            Rec::Texture(r)
-        }),
+        None => image_record(view).map_or(Rec::None, Rec::Texture),
         Some((format, address, size, stride)) => match mem.translate(address, size.max(1)) {
             None => Rec::Retry,
             Some(m) => {
@@ -478,6 +472,23 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
             }
         },
     }
+}
+
+/// Image binding provenance and numeric metadata in the record: kind 3 for an unordered view
+/// (UAV, placed or not), kind 2 for a sampled one, then `texture_words` (which filters the
+/// dimensions) for both.
+fn image_record(view: &View) -> Option<[u8; RECORD]> {
+    let kind = if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+        3
+    } else {
+        2
+    };
+    let (format, words) = texture_words(view)?;
+    let mut r = [0u8; RECORD];
+    for (k, w) in [kind, format].into_iter().chain(words).enumerate() {
+        r[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(r)
 }
 
 /// `(dxgi format, image descriptor words 1 to 3)` of a 1D, 2D, 3D or cube
@@ -935,6 +946,62 @@ mod tests {
         vd[..3].copy_from_slice(&[28, 4, 3]);
         let (_, words) = texture_words(&View::Placed(true, rd, vd)).unwrap();
         assert_eq!(words[2], 9 << 28 | 0x33000);
+        // a placed UAV is a storage record (kind 3), not a sampled one
+        let placed = image_record(&View::Placed(true, rd, vd)).unwrap();
+        assert_eq!(u32_at(&placed, 0), 3);
+        assert_eq!(u32_at(&placed, 8), words[0]);
+    }
+
+    #[test]
+    fn a_one_dimensional_unordered_view_keeps_its_numeric_words() {
+        let rd = crate::d3d12::resource::ResourceDesc {
+            dimension: TEXTURE1D,
+            alignment: 0,
+            width: 513,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let res = resource_at(0x1000, rd);
+        let (_, words) = texture_words(&View::Unordered(res, 0, None)).unwrap();
+        let rec = image_record(&View::Unordered(res, 0, None)).unwrap();
+        assert_eq!(u32_at(&rec, 0), 3);
+        assert_eq!(u32_at(&rec, 8), words[0]);
+        assert_eq!(u32_at(&rec, 12), words[1]);
+        assert_eq!(u32_at(&rec, 16), words[2]);
+        assert_ne!(&rec[8..20], &[0; 12]);
+    }
+
+    #[test]
+    fn image_records_distinguish_sampled_storage_and_non_image_views() {
+        let res = texture_with(8, 4, 1);
+        let sampled = image_record(&View::Shader(res, None)).unwrap();
+        let storage = image_record(&View::Unordered(res, 0, None)).unwrap();
+        assert_eq!(sampled.len(), 32);
+        assert_eq!(storage.len(), sampled.len());
+        assert_eq!((u32_at(&sampled, 0), u32_at(&sampled, 4)), (2, 28));
+        assert_eq!((u32_at(&storage, 0), u32_at(&storage, 4)), (3, 28));
+        // A storage record carries the same numeric metadata as `texture_words`.
+        assert_eq!(&storage[8..16], &sampled[8..16]);
+        assert_ne!(&storage[8..16], &[0; 8]);
+        let mut desc = [0; 10];
+        desc[0] = 41;
+        desc[1] = 4;
+        let storage = image_record(&View::Unordered(res, 0, Some(desc))).unwrap();
+        assert_eq!(u32_at(&storage, 4), 41);
+        for view in [
+            View::Constant(0x1000, 16),
+            View::Sampler([0; 13]),
+            View::ConsoleSampler([0; 27]),
+            View::Unordered(0, 0, None),
+        ] {
+            assert_eq!(image_record(&view), None);
+        }
     }
 
     fn texture_with(width: u64, height: u32, mips: u16) -> usize {

@@ -366,6 +366,15 @@ impl Gpu {
             for &(k, v) in user {
                 put32(4 * k as u64, v);
             }
+            // Eight 32-byte view records, beyond the root block and before the tables.
+            put64(384, base + 768);
+            for image in images {
+                assert!(image.index < 8);
+                put32(
+                    768 + 32 * u64::from(image.index),
+                    if image.storage { 3 } else { 2 },
+                );
+            }
             let shader = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
                 .map_err(e)?;

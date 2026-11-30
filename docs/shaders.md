@@ -1027,19 +1027,26 @@ The layout and used tables say which root slot each user SGPR range is and how m
 descriptor has. A numeric read additionally needs a supported descriptor interpretation and
 a proof of which bits it consumes; the registry index is never a native address or number.
 
-**Remaining descriptor refusals.** These two failures are distinct and remain refused:
+**Descriptor provenance and remaining refusals.** These two failures are distinct:
 
 - **No used-resource row names the image slot.** `Analysis::origin` traces a constant
   `(table SGPR, byte offset)` through loads, copies, agreeing phis and scalar spills.
   `io::used_rows` currently retains only root-type-3 SRV/UAV rows, and
   `StageIo::descriptor_kind` matches an exact offset. Heap rows (types 5/6), indexed
   descriptor ranges and disagreeing/dynamic origins therefore need more provenance.
-  A safe extension must preserve the row's root type and establish the meaning/bounds
-  of its lower-bound/stride fields before matching a range. Alternatively, replay can
-  publish an explicit SRV/UAV image kind and the translator can branch to the correct
-  fetch/read/write path. The numeric view-record kind cannot do this: kind 2 names
-  both sampled and unordered textures, and samplers remain kind 0. Choosing an image
-  binding from absence of a row is not a proof.
+  Matching those ranges still requires preserving the row's root type and establishing
+  the meaning/bounds of its lower-bound/stride fields. For non-mip loads/stores whose
+  kind is unknown, replay now supplies explicit provenance in the existing view record:
+  kind 2 is a sampled texture, kind 3 an unordered texture, and kind 0 a hole or sampler.
+  A load branches to `OpImageFetch` at level zero for kind 2 or `OpImageRead` for kind 3;
+  a store executes `OpImageWrite` only for kind 3. Other tags return zero/drop the write.
+  The descriptor load itself is inside the selected branch, and EXEC guards both the
+  metadata read and the image access. Existing statically classified accesses keep
+  their binding; a store to a known SRV is still refused. Ambiguous `*_mip` accesses
+  remain refused: a storage view exposes one mip, not the sampled view's mip range.
+  Both tags carry the size metadata words, so numeric size reads stay valid under run-time selection.
+  The SPIR-V image types and operations follow the
+  [Khronos image instructions](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#_image_instructions).
 - **Loaded descriptor words used as numbers.** Our heap slots hold a tag/index, not native
   V#/T#/S# bytes. A backwards bit-demand analysis follows scalar/vector copies, mixed and
   agreeing phis, and scalar spills to the original table load. Constant masks, logical
@@ -1069,10 +1076,10 @@ extracting dimensions or mip levels does not require an image instruction consum
 same load. `texture_words` checks the view-record kind at run time, selecting the three
 reconstructed words for an image and zero for other kinds as before.
 Known incompatible operand roles and unsupported image dimensions still refuse numeric
-reads. This does not classify an image as SRV or UAV or introduce an image binding.
+reads. Kind 2 (sampled) or kind 3 (unordered 2D/3D) in the record classifies the binding.
 Image size metadata now covers sampled and unordered views, including placed textures and
-1D/array views; UAV base and last mip are both the selected mip slice. This metadata never
-chooses an SRV/UAV binding: the existing row/provenance checks still do that. Samplers,
+1D/array views; UAV base and last mip are both the selected mip slice. The kind tag, not the
+metadata, chooses a run-time SRV/UAV binding; row/provenance checks still decide static ones. Samplers,
 unresolved stride/selector interpretations and unsupported dimensions remain refused.
 Copies and spills transfer operand roles without turning ordinary numeric values into
 registry indices.
@@ -1153,12 +1160,24 @@ The fixed program set contains every success of both comparison versions:
 
 These are standalone translation/validation counts; device execution was not run.
 
+Refusals identify the consumer instruction/block and the constant table origin when
+known, or say that the slot is dynamic/merged. Synthetic tests cover missing exact rows,
+dynamic slots and ambiguous mip refusals. The run-time
+image selection modules validate with `spirv-val`; device vectors check sampled/storage
+reads, null slots, stores to sampled/null slots, and inactive results, including an
+invalid inactive descriptor index. The records stay 32 bytes and use the existing table;
+there is no new buffer, staging allocation or persistent cache. Inspection of the emitted
+module checks that two dynamic reads share one 16-byte Function temporary. This is a
+static allocation measurement; driver allocation and register usage are not measured.
+
 **View table.** At submit the backend appends, for each registry entry not yet materialized,
 a 32-byte record `{u32 kind, u32 format, u64 address, u32 size or width/height, u32
 depth/layers/mips, u32 image slot, u32 sampler slot}` to a device buffer, and creates the
 Vulkan object: `VkImageView` into `textures[]` (sampled) or `images[]` (storage), `VkSampler`
 into `samplers[]`. One descriptor set, three `UPDATE_AFTER_BIND | PARTIALLY_BOUND` arrays sized
 from device limits, bound once; slot = registry index (one namespace, holes allowed).
+Unordered textures (placed or not) carry kind 3, their view format and the same numeric
+size/type/mip words as sampled views; they do not claim a synthesized native descriptor.
 Buffers (CBV, raw/structured SRV/UAV) never need a descriptor: they are title memory, read by
 `PhysicalStorageBuffer` pointers. Typed buffers (`buffer_load_format`, MTBUF) use the format
 in the record and convert in the shader (chunk 9).
@@ -1227,6 +1246,25 @@ encodings, cmpx EXEC, modifiers, inline/literal inputs, zeros, infinities and su
   second and at presents); `NATIV64_TRACE_DRAWS=1` prints one line per presented frame (Vulkan: plus `drawn=` and `skips=` of that frame; frames
   1..120, then every 60th: draws by kind, clears, copies, pipeline ids); `nativ64-shader` (a bin
   of `nativ64-gpu`) prints a blob's parts, stage data, layout and disassembly, and translates it.
+
+Coverage check (2026-11-30, baseline `218d798`): the 19,101-file local DXBC corpus
+was read with `nativ64-shader --spirv --stats --subgroup 32`, in 32 sequential batches
+of at most 600 files under `nice -n 19`, before and after the image-kind change.
+These are standalone stage totals; synthetic and real exporter pairs are separate.
+
+| Stage | Validated before | Validated after | Gain |
+|---|---:|---:|---:|
+| cs | 745 | 763 | +18 |
+| mesh | 5866 | 5866 | +0 |
+| ps | 3847 | 4085 | +238 |
+| vs | 1113 | 1113 | +0 |
+| Total | 11571 | 11827 | +256 |
+
+IR and structured counts are unchanged. No stage's validated count decreases in
+any batch, and every counted translation passes `spirv-val --target-env vulkan1.2`;
+the reports contain no invalid modules. The corpus contents were checked unchanged.
+Workspace tests, stable formatting and clippy with warnings denied pass. The synthetic
+image-selection device vectors also pass on llvmpipe.
 
 ## Real validation
 

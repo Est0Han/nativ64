@@ -1004,3 +1004,8 @@ c1808285	[w64] s_cselect_b64 s[2:3], -1, 0
 03ff058700f00700	s_and_b32 s5, s3, 0x7f000
 03ff0a8700010000	s_and_b32 s10, s3, 0x100
 010380be	s_mov_b32 s0, s1
+0a1f04f00008060001060000	image_load_mip v[8:11], [v0, v1, v6], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+f202127e	v_mov_b32 v9, 1.0
+f202167e	v_mov_b32 v11, 1.0
+7e048abe	s_mov_b64 s[10:11], exec
+19f50487	s_and_b32 s4, s25, 0xc0000000
