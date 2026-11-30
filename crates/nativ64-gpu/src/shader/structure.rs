@@ -24,7 +24,7 @@ use std::fmt;
 mod dependence;
 mod uniform;
 mod wave;
-pub use dependence::{wave_dependence, wave_exchanges, WaveDependence};
+pub use dependence::{console_exchanges, wave_dependence, wave_exchanges, WaveDependence};
 use uniform::narrows;
 pub use uniform::{Dom, ExecClass, LaneUse};
 pub use wave::{Scan, WaveOp};
@@ -393,7 +393,7 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
             if let Some(name) = cross_lane_use(&m, inst) {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
-                    name,
+                    name: uniform::mask_use_refusal(f, &m, inst).unwrap_or(name),
                 });
             }
         }

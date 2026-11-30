@@ -15,6 +15,8 @@ use crate::shader::ir::{BlockId, Func, Inst, Reg, Src, Term, Val, ValDef};
 pub enum LaneUse {
     /// A mask uniform over every bit of its dword, read by `v_mov_b32` as 0 or -1.
     MaskDword,
+    /// Reassemble a nonuniform mask dword before a VGPR move.
+    MaskWord { half: u8 },
     /// A full-mask DPP16 right shift within each row of 16, under whole-wave EXEC.
     RowShift { amount: u8, zero: bool },
     /// `v_readfirstlane` / `v_readlane` of a value every lane holds: a copy.
@@ -43,6 +45,8 @@ pub enum LaneUse {
     /// `s_ff1_i32` of a lane mask: the host lane of the first invocation whose bit is set. A
     /// host lane number, so it is only ever read as the lane of a `ReadHostLane`.
     FirstSet,
+    /// The exact console index of the first set bit, including an empty mask (-1).
+    MaskFirst,
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
     /// `v_mbcnt_lo(mask, x)` is `x` plus the number of invocations before this one whose bit
@@ -111,6 +115,118 @@ fn mask_operand(m: &Masks, inst: &Inst, k: usize) -> bool {
     d.iter().any(is_mask)
         && d.iter()
             .all(|s| is_mask(s) || matches!(s, Src::Const(0) | Src::Undef))
+}
+
+/// The console half represented by a mask dword. Do not reinterpret a high half as a
+/// low half, or accept a phi whose halves have been mixed. Cycles remain unproved.
+fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8> {
+    if !seen.insert(v) {
+        return None;
+    }
+    let value = &f.vals[v.0 as usize];
+    let result = match value.def {
+        ValDef::Arg => match value.reg {
+            Reg::ExecLo => Some(0),
+            Reg::ExecHi => Some(1),
+            _ => None,
+        },
+        ValDef::Phi { .. } => None,
+        ValDef::Inst { block, index } => {
+            let i = &f.blocks[block].insts[index];
+            let k = i.dsts.iter().position(|&(_, x)| x == v)?;
+            let half = (k % if f.wave32 { 1 } else { 2 }) as u8;
+            if i.instr.name().starts_with("v_cmp") {
+                Some(half)
+            } else if super::mask_op(&i.instr).is_some() {
+                let mut valid = true;
+                for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
+                    valid &= match src {
+                        Src::Const(c) => *c == 0 || *c == u32::MAX,
+                        Src::Val(x) if m.masks.contains(x) => {
+                            m.uniform.get(x) == Some(&None)
+                                || mask_half(f, m, *x, seen) == Some(half)
+                        }
+                        _ => false,
+                    };
+                }
+                // The current ALU expands non-mask scalar operands from their low word.
+                // Do not broaden that model to different scalar low/high words here.
+                for dwords in &i.srcs {
+                    if dwords.len() == 2 && dwords.iter().any(|s| matches!(s, Src::Const(_))) {
+                        valid &= dwords[0] == dwords[1];
+                    }
+                }
+                // WQM needs quad-wise reasoning about the mask, not a bitwise copy.
+                valid &= !i.instr.name().starts_with("s_wqm");
+                valid &= !i.imps.iter().any(|(r, src)| {
+                    *r == Reg::Scc && matches!(src, Src::Val(x) if m.scc_of.contains_key(x))
+                });
+                for (_, src) in i
+                    .imps
+                    .iter()
+                    .filter(|(r, _)| *r == if half == 0 { Reg::ExecLo } else { Reg::ExecHi })
+                {
+                    valid &= match src {
+                        Src::Val(x) => mask_half(f, m, *x, seen) == Some(half),
+                        Src::Const(c) => *c == 0 || *c == u32::MAX,
+                        _ => false,
+                    };
+                }
+                valid.then_some(half)
+            } else {
+                None
+            }
+        }
+    };
+    seen.remove(&v);
+    result
+}
+
+/// Every mask dword still denotes its original console half; zero dwords are allowed.
+fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
+    mask_operand(m, inst, 0)
+        && inst.srcs[0].iter().enumerate().all(|(k, src)| match src {
+            Src::Const(0) => true,
+            Src::Val(v) => {
+                m.uniform.get(v) == Some(&None)
+                    || mask_half(f, m, *v, &mut HashSet::new()) == Some(k as u8)
+            }
+            _ => false,
+        })
+}
+
+/// Explain why a mask-data consumer was not accepted, without weakening the proof.
+pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> {
+    let name = i.instr.name();
+    if i.instr.dpp.is_some() || !i.srcs.iter().flatten().any(|s| m.is_mask_src(s)) {
+        return None;
+    }
+    let reason = if name == "v_mov_b32" {
+        if i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            "masked move modifiers are not supported"
+        } else if matches!(i.srcs[0][0], Src::Val(v)
+            if mask_half(f, m, v, &mut HashSet::new()).is_none())
+        {
+            "mask dword provenance is not proved"
+        } else {
+            "mask reconstruction under per-lane control flow is not proved"
+        }
+    } else if name.starts_with("s_ff1_i32_b") {
+        if !canonical_mask(f, m, i) {
+            "mask dword provenance is not proved"
+        } else if m
+            .lanes
+            .values()
+            .any(|u| matches!(u, LaneUse::LaneIndex { .. }))
+        {
+            "host ballot index mixed with console lane index"
+        } else {
+            "mask reconstruction under per-lane control flow is not proved"
+        }
+    } else {
+        return None;
+    };
+    Some(format!("{name} ({reason})"))
 }
 
 /// The quad permutation of a `ds_swizzle_b32` or a DPP instruction, when it stays inside the
@@ -610,6 +726,14 @@ pub(super) fn lane_use(
     {
         return Some(LaneUse::MaskDword);
     }
+    if n == "v_mov_b32" && i.sdwa.is_none() && i.mods == Default::default() {
+        if let Some(Src::Val(v)) = src(0) {
+            if m.masks.contains(&v) {
+                return mask_half(f, m, v, &mut HashSet::new())
+                    .map(|half| LaneUse::MaskWord { half });
+            }
+        }
+    }
     let lane_of = |s: Option<Src>| match s {
         Some(Src::Const(c)) => Some((c & if f.wave32 { 31 } else { 63 }) as u8),
         _ => None,
@@ -669,11 +793,14 @@ pub(super) fn lane_use(
         return Some(LaneUse::BallotCount);
     }
     if n.starts_with("s_ff1_i32_b") && mask_operand(m, inst, 0) {
-        return inst
+        if inst
             .dsts
             .first()
             .is_some_and(|(_, v)| first_set.contains(v))
-            .then_some(LaneUse::FirstSet);
+        {
+            return Some(LaneUse::FirstSet);
+        }
+        return canonical_mask(f, m, inst).then_some(LaneUse::MaskFirst);
     }
     if (n == "v_mbcnt_lo_u32_b32" || n == "v_mbcnt_hi_u32_b32") && mask_operand(m, inst, 0) {
         let hi = n == "v_mbcnt_hi_u32_b32";
@@ -751,7 +878,10 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
             if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
-                if matches!(u, LaneUse::RowShift { .. }) {
+                if matches!(
+                    u,
+                    LaneUse::RowShift { .. } | LaneUse::MaskFirst | LaneUse::MaskWord { .. }
+                ) {
                     let (divergent, looping) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
                     if divergent.contains(&b) || looping.contains(&b) {

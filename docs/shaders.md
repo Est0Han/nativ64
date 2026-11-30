@@ -761,6 +761,38 @@ translate branch votes, first-lane reads and mask counts on 32 and 64 without ex
 compute/mesh entry points and probe modules pass `spirv-val`. The device test also includes
 repeated first-lane and vote exchanges; GPU execution and full-corpus counts remain unverified here.
 
+**Mask first-set indices.** `s_ff1_i32_b32/b64` may also return an index used as data,
+not just as a `v_readlane` operand. Each input dword is balloted separately, then the
+first nonzero dword supplies `findLSB` (plus 32 for the high half); both zero returns
+`0xffffffff` (AMD RDNA2 ISA, §12.3). Mask dwords must retain their original low/high
+half, and unproved phis or divergent per-lane flow stay refused. A scalar word proved
+all-zero or all-one keeps its bits even in an unlaunched half. Minimal synthetic
+reproduction (wave64):
+
+```text
+v_cmp_lt_u32 vcc, 3, v0
+s_ff1_i32_b64 s5, vcc
+v_mov_b32 v2, s5
+```
+
+`v_mov_b32 v1, vcc_lo` after a vector comparison is another mask-data consumer:
+it copies the complete dword, not just the destination lane's bit. A globally uniform
+mask still expands its bit to `0`/`0xffffffff`; other proved mask dwords use the same
+ballot reconstruction, with the original low/high half preserved and EXEC gating only
+the VGPR write. Partial scalar constants and different non-mask scalar halves remain
+refused: the existing mask ALU does not yet establish their per-lane bits. Refusals
+identify unproved provenance, per-lane control flow, modifiers, or index mixing.
+
+Compute/mesh exchange numeric mask words and indices only in a block every workgroup
+invocation runs once. This applies even at equal subgroup and wave widths: Vulkan does
+not promise any mapping of local indices to subgroup lanes, so two host ballots cannot
+simply be concatenated or their lane numbers used as console indices.
+Each invocation atomically ORs its bit into the appropriate console word, addressed by
+`LocalInvocationIndex`. Three workgroup barriers order initialization, collection and
+retirement of readers. Storage is bounded at `8 * ceil(workgroup_lanes / wave_width)` bytes,
+reused between mask exchanges; there is no CPU allocation or upload. This is a static
+storage bound, not a GPU memory measurement. Device execution remains to be checked.
+
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
 

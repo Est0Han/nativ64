@@ -774,20 +774,33 @@ pub fn refuse_wave(
             ),
         }));
     }
+    let console = if host_composed {
+        HashSet::new()
+    } else {
+        structure::console_exchanges(func, st).map_err(|d| {
+            SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!("{} at +{:#x}", d.what, d.at),
+            })
+        })?
+    };
     let wave = if func.wave32 { 32 } else { 64 };
     let halves = wave == 64 && subgroup_size == 32;
     if subgroup_size == wave || (host_composed && halves) {
-        return Ok(HashSet::new());
+        return Ok(console);
     }
     let d = if halves {
         match structure::wave_exchanges(func, st) {
-            Ok(at) => return Ok(at),
+            Ok(mut at) => {
+                at.extend(console);
+                return Ok(at);
+            }
             Err(d) => d,
         }
     } else {
         match structure::wave_dependence(func, st) {
             Some(d) => d,
-            None => return Ok(HashSet::new()),
+            None => return Ok(console),
         }
     };
     Err(SpirvError::Unsupported(spirv::Unsupported {

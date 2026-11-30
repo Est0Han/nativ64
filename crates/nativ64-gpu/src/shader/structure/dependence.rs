@@ -72,8 +72,9 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::Quad { .. } => None,
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip => None,
+        LaneUse::MaskWord { .. } => Some("a mask dword copied to a VGPR"),
         LaneUse::BallotCount => Some("a lane count of a mask"),
-        LaneUse::FirstSet => Some("the first lane of a mask"),
+        LaneUse::FirstSet | LaneUse::MaskFirst => Some("the first lane of a mask"),
         LaneUse::FirstLane => Some("the first active lane"),
         LaneUse::ReadHostLane => Some("a read of another lane"),
         LaneUse::Rank { .. } => Some("a rank in a mask"),
@@ -226,7 +227,7 @@ fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
 
 /// The operations of `f` that need the whole wave in one subgroup, in block order, each with
 /// whether the two 32-lane halves of a wave64 can exchange it through workgroup memory: a
-/// first active lane or a branch vote in workgroup-uniform control flow, so every invocation
+/// first active lane, mask word/index or branch vote in workgroup-uniform control flow, so every invocation
 /// meets the same dynamic instances of the exchange's barriers.
 fn dependences<'a>(
     f: &'a Func,
@@ -242,7 +243,15 @@ fn dependences<'a>(
                 continue;
             };
             if let Some(what) = needs_the_wave(f, m, inst, u) {
-                let exchange = u == LaneUse::FirstLane && flow.is_some_and(|flow| flow[b]);
+                let exchange = matches!(
+                    u,
+                    LaneUse::FirstLane | LaneUse::MaskFirst | LaneUse::MaskWord { .. }
+                ) && flow.is_some_and(|flow| flow[b]);
+                let what = if u == LaneUse::MaskFirst && !exchange {
+                    "the first lane of a mask without proved workgroup convergence"
+                } else {
+                    what
+                };
                 found.push((WaveDependence { at, what }, exchange));
             }
         }
@@ -265,6 +274,31 @@ fn dependences<'a>(
 /// The first operation of `f` that needs the whole wave in one subgroup, in block order.
 pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
     dependences(f, s, None).next().map(|(d, _)| d)
+}
+
+/// Numeric mask words/indices use console lane order.
+/// Even equal subgroup widths do not prove Vulkan's local-index-to-subgroup mapping.
+/// Compute and mesh therefore exchange these values in converged workgroup flow.
+pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
+    let flow = workgroup_flow(f, s);
+    let mut at = HashSet::new();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for i in &blk.insts {
+            if matches!(
+                s.masks.lanes.get(&i.instr.at),
+                Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. })
+            ) {
+                if !flow[b] {
+                    return Err(WaveDependence {
+                        at: i.instr.at,
+                        what: "console lane addressing without proved workgroup convergence",
+                    });
+                }
+                at.insert(i.instr.at);
+            }
+        }
+    }
+    Ok(at)
 }
 
 /// The byte offsets of the wave-dependent operations of `f` when the two halves of its waves

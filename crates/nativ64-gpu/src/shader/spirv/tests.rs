@@ -338,6 +338,72 @@ fn interp_wave(
                         st.out.insert((reg, false), xs[first]);
                     }
                 }
+                Some(u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst)) => {
+                    let exchange = s.exchange.contains(&i.instr.at);
+                    let width = if exchange {
+                        if f.wave32 {
+                            32
+                        } else {
+                            64
+                        }
+                    } else {
+                        host
+                    };
+                    let positions: Vec<usize> = sts
+                        .iter()
+                        .enumerate()
+                        .map(|(n, st)| if exchange { st.lane as usize } else { n })
+                        .collect();
+                    let mut results = Vec::new();
+                    for n in 0..sts.len() {
+                        let group = positions[n] / width;
+                        let mut words = [0u32; 2];
+                        for (j, st) in sts.iter().enumerate() {
+                            if positions[j] / width != group {
+                                continue;
+                            }
+                            let lane = positions[j] % width;
+                            let half = lane / 32;
+                            let src = match u {
+                                LaneUse::MaskWord { half: wanted } if half == wanted as usize => {
+                                    i.srcs[0].first()
+                                }
+                                LaneUse::MaskFirst => i.srcs[0].get(half),
+                                _ => None,
+                            };
+                            if src.is_some_and(|src| nonzero(rd(&st.env, *src).unwrap())) {
+                                words[half] |= 1 << (lane % 32);
+                            }
+                        }
+                        for (half, src) in i.srcs[0].iter().enumerate() {
+                            if matches!(src, Src::Val(v) if s.masks.uniform.get(v) == Some(&None)) {
+                                let half = match u {
+                                    LaneUse::MaskWord { half } => half as usize,
+                                    _ => half,
+                                };
+                                words[half] = if nonzero(rd(&sts[n].env, *src)?) {
+                                    u32::MAX
+                                } else {
+                                    0
+                                };
+                            }
+                        }
+                        results.push(match u {
+                            LaneUse::MaskWord { half } => words[half as usize],
+                            _ => {
+                                let bits = u64::from(words[0]) | (u64::from(words[1]) << 32);
+                                if bits == 0 {
+                                    u32::MAX
+                                } else {
+                                    bits.trailing_zeros()
+                                }
+                            }
+                        });
+                    }
+                    for (st, value) in sts.iter_mut().zip(results) {
+                        lane_inst(f, s, at, st, Some(Swap::Result(value)))?;
+                    }
+                }
                 Some(LaneUse::RowShift { amount, zero }) => {
                     let xs: Vec<_> = sts
                         .iter()
@@ -2723,31 +2789,34 @@ fn a_uniform_mask_copied_to_a_vgpr_keeps_all_its_bits() {
 }
 
 #[test]
-fn a_lane_mask_copied_to_a_vgpr_still_needs_its_other_bits() {
-    // A vector comparison and an EXEC-derived word can have different bits in one dword.
-    assert_eq!(
-        first_cross_lane(&["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo",]),
-        "v_mov_b32"
-    );
-    assert_eq!(
-        first_cross_lane(&[
-            "s_cmp_gt_u32 s0, s1",
-            "s_cselect_b32 s2, -1, 0",
-            "s_and_b32 s2, exec_lo, s2",
-            "v_mov_b32 v1, s2",
-        ]),
-        "v_mov_b32"
-    );
-    // a partial constant mask is not all-ones or all-zeros: no uniform expansion
+fn a_lane_mask_move_reassembles_the_word_instead_of_expanding_one_bit() {
+    let lines = ["v_cmp_lt_u32_e32 vcc_lo, 3, v0", "v_mov_b32 v1, vcc_lo"];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for out in lock(&fun, &st, 32, 32, |l| vec![(V0, l)]) {
+        assert_eq!(get(&out, Reg::V(1)), 0xfffffff0);
+    }
+    let lines = [
+        "s_cmp_gt_u32 s0, s1",
+        "s_cselect_b32 s2, -1, 0",
+        "s_and_b32 s2, exec_lo, s2",
+        "v_mov_b32 v1, s2",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for out in lock(&fun, &st, 32, 32, |_| vec![(S0, 9), (S1, 8)]) {
+        assert_eq!(get(&out, Reg::V(1)), u32::MAX);
+    }
+    // Partial scalar constants need bit extraction the mask ALU does not yet prove.
     assert_eq!(
         first_cross_lane(&[
             "s_cmp_gt_u32 s0, s1",
             "s_cselect_b32 s2, -1, 0",
             "s_and_b32 s3, s2, 0xffff",
             "v_cndmask_b32 v0, v1, v2, s3",
-            "v_mov_b32 v1, s3",
+            "v_mov_b32 v1, s3"
         ]),
-        "v_mov_b32"
+        "v_mov_b32 (mask dword provenance is not proved)"
     );
 }
 
@@ -7529,16 +7598,18 @@ fn ballots_count_find_and_rank_the_set_lanes_of_the_host_group() {
 }
 
 #[test]
-fn a_ballot_lane_number_that_is_read_as_data_is_refused() {
-    // the first set lane is a host lane: shifting it into a mask would mix it with console lanes
-    assert_eq!(
-        first_cross_lane(&[
-            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
-            "s_ff1_i32_b32 s5, vcc_lo",
-            "s_lshl_b32 s6, s5, 1",
-        ]),
-        "s_ff1_i32_b32"
-    );
+fn a_first_set_lane_can_feed_scalar_arithmetic() {
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_ff1_i32_b32 s5, vcc_lo",
+        "s_lshl_b32 s6, s5, 1",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    assert!(narrow(&fun, 16).unwrap().contains("first lane"));
+    for out in lock(&fun, &st, 32, 32, |l| vec![(V0, l)]) {
+        assert_eq!(get(&out, S6), 8);
+    }
 }
 
 #[test]
@@ -8219,6 +8290,155 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
         match bad.iter().find(|(_, d)| d.is_none()) {
             Some((w, _)) => println!("{what}: as the evaluator with subgroups of {w}"),
             None => panic!("{what}: {bad:?}"),
+        }
+    }
+}
+
+#[test]
+fn first_set_mask_indices_can_be_used_as_data() {
+    for wave64 in [false, true] {
+        let lines = if wave64 {
+            vec![
+                "[w64] v_cmp_lt_u32 vcc, 3, v0",
+                "[w64] s_ff1_i32_b64 s5, vcc",
+                "[w64] v_mov_b32 v2, s5",
+            ]
+        } else {
+            vec![
+                "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+                "s_ff1_i32_b32 s5, vcc_lo",
+                "v_mov_b32 v2, s5",
+            ]
+        };
+        let (fun, mut st) = wave_ok(&lines);
+        assert!(st.masks.lanes.values().any(|u| *u == LaneUse::MaskFirst));
+        let width = if wave64 { 64 } else { 32 };
+        module_of(&fun).unwrap();
+        for first in [0, 1, 31, 32, 63, 64] {
+            let expected = if first < width { first } else { u32::MAX };
+            for out in lock(&fun, &st, width, width as usize, |l| {
+                vec![(V0, if l == first { 4 } else { 0 })]
+            }) {
+                assert_eq!(get(&out, Reg::V(2)), expected);
+            }
+            if wave64 {
+                st.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+                validate(&translate_wave(&fun, &st, 128).unwrap().words);
+                for (l, out) in lock(&fun, &st, 128, 32, |l| {
+                    vec![(V0, if l % 64 == first { 4 } else { 0 })]
+                })
+                .iter()
+                .enumerate()
+                {
+                    assert_eq!(get(out, Reg::V(2)), expected, "lane {l}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_set_mask_exchange_requires_workgroup_convergence() {
+    for lines in [
+        vec![
+            "s_cmp_eq_u32 s0, 0",
+            "s_cbranch_scc1 3",
+            "[w64] v_cmp_lt_u32 vcc, 3, v0",
+            "[w64] s_ff1_i32_b64 s5, vcc",
+            "[w64] v_mov_b32 v2, s5",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 3, v0",
+            "[w64] s_ff1_i32_b64 s5, vcc",
+            "[w64] v_mov_b32 v2, s5",
+            "s_add_u32 s0, s0, 1",
+            "s_cmp_lt_u32 s0, 4",
+            "s_cbranch_scc1 -6",
+        ],
+    ] {
+        let (fun, st) = wave_ok(&lines);
+        module_of(&fun).unwrap();
+        let e = crate::shader::io::refuse_wave(&fun, &st, 32, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("workgroup convergence"), "{e}");
+    }
+}
+
+#[test]
+fn first_set_refuses_unproved_scalar_mask_halves() {
+    let lines = [
+        "s_mov_b32 s0, 0",
+        "s_mov_b32 s1, -1",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_b64 s[2:3], vcc, s[0:1]",
+        "[w64] s_ff1_i32_b64 s5, s[2:3]",
+        "[w64] v_mov_b32 v2, s5",
+    ];
+    assert_eq!(
+        first_cross_lane(&lines),
+        "s_ff1_i32_b64 (mask dword provenance is not proved)"
+    );
+}
+
+#[test]
+fn mask_word_moves_exchange_both_halves_and_keep_inactive_destinations() {
+    for (source, half) in [
+        ("[w64] v_mov_b32 v1, vcc_lo", 0),
+        ("[w64] v_mov_b32 v1, vcc_hi", 1),
+    ] {
+        let lines = ["[w64] v_cmp_lt_u32 vcc, 3, v0", source];
+        let (fun, mut st) = wave_ok(&lines);
+        assert_eq!(lane_uses(&lines), [LaneUse::MaskWord { half }]);
+        module_of(&fun).unwrap();
+        st.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+        validate(&translate_wave(&fun, &st, 128).unwrap().words);
+        for (l, out) in lock(&fun, &st, 128, 32, |l| vec![(V0, l % 64)])
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                get(out, Reg::V(1)),
+                if half == 0 { 0xfffffff0 } else { u32::MAX },
+                "lane {l}"
+            );
+        }
+    }
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s4, vcc_lo",
+        "v_mov_b32 v1, vcc_lo",
+    ];
+    let (fun, st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for (l, out) in lock(&fun, &st, 32, 32, |l| vec![(V0, l), (V1, 123)])
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(get(out, V1), if l > 3 { 0xfffffff0 } else { 123 });
+    }
+}
+
+#[test]
+fn first_set_preserves_uniform_scalar_bits_in_unlaunched_halves() {
+    let lines = [
+        "s_cmp_eq_u32 s8, s9",
+        "[w64] s_cselect_b64 s[2:3], -1, 0",
+        "s_mov_b32 s2, 0",
+        "[w64] s_ff1_i32_b64 s5, s[2:3]",
+        "[w64] v_mov_b32 v2, s5",
+    ];
+    let (fun, mut st) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    for exchange in [false, true] {
+        if exchange {
+            st.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+        }
+        validate(&translate_wave(&fun, &st, 32).unwrap().words);
+        for (a, b, expected) in [(7, 7, 32), (7, 9, u32::MAX)] {
+            for out in lock(&fun, &st, 32, 32, |_| vec![(Reg::S(8), a), (Reg::S(9), b)]) {
+                assert_eq!(get(&out, Reg::V(2)), expected);
+            }
         }
     }
 }

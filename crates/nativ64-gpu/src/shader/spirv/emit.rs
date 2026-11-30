@@ -617,6 +617,8 @@ struct Tr<'a> {
     /// The workgroup arrays of `wave_first_lane`, one dword per console wave of the group:
     /// the first lane's key and its value.
     exchange_vars: Option<[u32; 2]>,
+    /// Two dwords per console wave, reused after the exchange retirement barrier.
+    mask_exchange: Option<u32>,
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
@@ -822,6 +824,7 @@ fn build<'a>(
         slots,
         leaves,
         exchange_vars: None,
+        mask_exchange: None,
         sg_id: None,
         local_id: None,
         wave_lanes: lanes,
@@ -1070,6 +1073,17 @@ impl Tr<'_> {
                     continue;
                 }
                 Some(LaneUse::WaveSkip) => continue,
+                Some(u @ (LaneUse::MaskFirst | LaneUse::MaskWord { .. })) => {
+                    let words = self.mask_words(i)?;
+                    let r = match u {
+                        LaneUse::MaskWord { half } => words[half as usize],
+                        _ => self.first_mask_bit(words),
+                    };
+                    let (reg, val) = i.dsts[0];
+                    let pred = self.exec_pred(b, k, i)?;
+                    self.guarded(pred, |t| t.write(reg, val, Opd::V(r)))?;
+                    continue;
+                }
                 // the first lane EXEC lets run: the host's first active invocation, or, where
                 // the instruction runs under a narrower guard, the first one whose guard holds
                 // the host subgroup is half the wave: through workgroup memory
@@ -1359,6 +1373,138 @@ impl Tr<'_> {
             });
         }
         acc.unwrap_or_else(|| self.g.kb(false))
+    }
+
+    /// Reassemble both dwords independently: the mask IR repeats the invocation's bit in
+    /// each half, but an operand can contain a zero half or two different masks.
+    fn mask_words(&mut self, i: &Inst) -> R<[u32; 2]> {
+        let mut bits = [self.g.kb(false); 2];
+        let mut uniform_words = [None; 2];
+        for (k, src) in i.srcs[0].iter().enumerate() {
+            let x = self.read(*src)?;
+            let half = match self.s.masks.lanes[&i.instr.at] {
+                LaneUse::MaskWord { half } => half as usize,
+                _ => k,
+            };
+            bits[half] = self.mask_bit(&[x]);
+            // A scalar word proved all-zero/all-one also describes absent lanes. A
+            // ballot alone would lose those bits in a partial wave.
+            if matches!(src, Src::Val(v) if self.s.masks.uniform.get(v) == Some(&None)) {
+                let (ones, zero) = (self.g.k(u32::MAX), self.g.k(0));
+                uniform_words[half] = Some(self.g.select(bits[half], ones, zero));
+            }
+        }
+        let mut words = if self.s.exchange.contains(&i.instr.at) {
+            self.exchange_mask(bits)?
+        } else {
+            let tu = self.g.t_u32();
+            let mut words = [self.g.k(0); 2];
+            for k in 0..2 {
+                let ballot = self.g.ballot(bits[k]);
+                words[k] = self.g.op(Op::CompositeExtract, tu, &[ballot, k as u32]);
+            }
+            words
+        };
+        for k in 0..2 {
+            if let Some(word) = uniform_words[k] {
+                words[k] = word;
+            }
+        }
+        Ok(words)
+    }
+
+    fn first_mask_bit(&mut self, [lo, hi]: [u32; 2]) -> u32 {
+        let low = self.g.iun(IUn::FindLsb, lo);
+        let high = self.g.iun(IUn::FindLsb, hi);
+        let (zero, thirty_two, absent) = (self.g.k(0), self.g.k(32), self.g.k(u32::MAX));
+        let upper = self.g.ibin(IBin::Add, high, thirty_two);
+        let has_high = self.g.icmp(ICmp::Ne, hi, zero);
+        let upper = self.g.select(has_high, upper, absent);
+        let has_low = self.g.icmp(ICmp::Ne, lo, zero);
+        self.g.select(has_low, low, upper)
+    }
+
+    /// Collect a console wave mask through workgroup memory. Vulkan gives no mapping from local
+    /// indices to subgroup lanes: insert each bit at its console index instead of assuming
+    /// two ballots happen to be the low and high halves. The caller proves converged flow.
+    fn exchange_mask(&mut self, bits: [u32; 2]) -> R<[u32; 2]> {
+        let lanes = match self.stage.as_ref().map(|s| s.io()) {
+            Some(StageIo::Compute(c)) => c.group.iter().product(),
+            Some(StageIo::Mesh(m)) => m.group_lanes,
+            Some(_) => return bad("a mask exchange outside compute or mesh"),
+            None => self.wave_lanes.ok_or_else(|| {
+                SpirvError::Malformed("a mask exchange in a probe of one lane".into())
+            })?,
+        };
+        let tu = self.g.t_u32();
+        let array = match self.mask_exchange {
+            Some(v) => v,
+            None => {
+                let width = if self.f.wave32 { 32 } else { 64 };
+                let count = self.g.k(2 * lanes.div_ceil(width));
+                let arr = self.g.m.global(Op::TypeArray, None, &[tu, count]);
+                let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
+                let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
+                self.g.m.name(v, "wave_mask");
+                match self.stage.as_mut() {
+                    Some(s) => s.vars.push(v),
+                    None => self.extra_iface.push(v),
+                }
+                self.mask_exchange = Some(v);
+                v
+            }
+        };
+        let index = match self.stage {
+            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
+            None => self.local_index(),
+        };
+        let (zero, one, five, six, mask) = (
+            self.g.k(0),
+            self.g.k(1),
+            self.g.k(5),
+            self.g.k(6),
+            self.g.k(31),
+        );
+        let wave_shift = if self.f.wave32 { five } else { six };
+        let wave = self.g.ibin(IBin::Shr, index, wave_shift);
+        let base = self.g.ibin(IBin::Shl, wave, one);
+        let upper = self.g.ibin(IBin::Add, base, one);
+        let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let low_at = self.g.op(Op::AccessChain, ptr, &[array, base]);
+        let high_at = self.g.op(Op::AccessChain, ptr, &[array, upper]);
+        let lane = self.g.ibin(IBin::And, index, mask);
+        let half = self.g.ibin(IBin::Shr, index, five);
+        let half = self.g.ibin(IBin::And, half, one);
+        let low_half = if self.f.wave32 {
+            self.g.kb(true)
+        } else {
+            self.g.icmp(ICmp::Eq, half, zero)
+        };
+        let high_half = self.g.bnot(low_half);
+        let low_bit = self.g.band(low_half, bits[0]);
+        let high_bit = self.g.band(high_half, bits[1]);
+        let bit = self.g.bor(low_bit, high_bit);
+        let value = self.g.ibin(IBin::Shl, one, lane);
+        let value = self.g.select(bit, value, zero);
+        let slot = self.g.select(low_half, base, upper);
+        let at = self.g.op(Op::AccessChain, ptr, &[array, slot]);
+        // Lane zero initializes both words, including an unlaunched upper half.
+        let mask63 = self.g.k(if self.f.wave32 { 31 } else { 63 });
+        let console_lane = self.g.ibin(IBin::And, index, mask63);
+        let leader = self.g.icmp(ICmp::Eq, console_lane, zero);
+        let (wg, semantics) = (self.g.k(2), self.g.k(0x108));
+        self.guarded(Some(leader), |t| {
+            t.g.store(low_at, zero);
+            t.g.store(high_at, zero);
+            Ok(())
+        })?;
+        self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+        self.g.op(Op::AtomicOr, tu, &[at, wg, zero, value]);
+        self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+        let words = [self.g.load(tu, low_at), self.g.load(tu, high_at)];
+        // All readers finish before a later exchange reuses the bounded array.
+        self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+        Ok(words)
     }
 
     /// The value `x` has in the first lane of this invocation's console wave64 that `pred`
