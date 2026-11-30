@@ -373,6 +373,10 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             }
         }
     };
+    if matches!(format, vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT) {
+        log_once("an integer sampled view needs an integer shader image type".into());
+        return None;
+    }
     let mut swizzle = components(mapping);
     if dxgi == 65 || (dxgi == 0 && t.desc.format == 65) {
         swizzle = super::format::a8_swizzle(swizzle);
@@ -527,6 +531,10 @@ fn storage_view_of_format(
             }
         }
     };
+    if matches!(format, vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT) {
+        log_once("an integer storage view needs an integer shader image type".into());
+        return None;
+    }
     let format = if wide {
         if !matches!(format, vk::Format::R32G32_UINT | vk::Format::R32G32_SINT) {
             return None;

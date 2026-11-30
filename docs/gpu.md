@@ -298,11 +298,21 @@ significant bit, whereas Vulkan packed names start at the most significant bit:
 
 | DXGI | Vulkan | Storage |
 | --- | --- | --- |
+| 3 R32G32B32A32_UINT | R32G32B32A32_UINT | 16 bytes |
+| 42 R32_UINT | R32_UINT | 4 bytes |
 | 85 B5G6R5_UNORM | R5G6B5_UNORM_PACK16 | 2 bytes |
 | 86 B5G5R5A1_UNORM | A1R5G5B5_UNORM_PACK16 | 2 bytes |
 | 115 B4G4R4A4_UNORM | A4R4G4B4_UNORM_PACK16 | 2 bytes |
 | 88/92 B8G8R8X8_UNORM/TYPELESS | B8G8R8A8_UNORM, implicit alpha one | 4 bytes |
 | 93 B8G8R8X8_UNORM_SRGB | B8G8R8A8_SRGB, implicit alpha one | 4 bytes |
+
+DXGI 3 and 42 colour attachments use raw `u32` pixel exports (`io::dxgi_class`),
+with blending disabled per attachment before SRC1 detection. Write masks remain active;
+logic operations remain refused. Full and rectangular RTV clears convert numeric float
+arguments to the UINT clear union. These mappings do not enable integer sampled/storage
+images: the corresponding views are refused until the translator supplies integer image
+types. No new upload or persistent CPU image copy is introduced; allocations retain the
+existing image budget and lifetime. Memory usage has not been measured on a device.
 
 A4R4G4B4 is an optional core Vulkan 1.3 format; image creation can fail when the
 device lacks support. There is no expanded RGBA fallback for unsupported packed formats. X8 alpha

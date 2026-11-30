@@ -516,7 +516,7 @@ impl<'g> VkBackend<'g> {
                     color = [att(
                         true,
                         vk::ClearValue {
-                            color: vk::ClearColorValue { float32: c },
+                            color: format::clear_color(img.info.format, c),
                         },
                     )];
                     info = info.color_attachments(&color);

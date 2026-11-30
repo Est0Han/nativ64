@@ -301,9 +301,9 @@ fn blend_factor(f: u32) -> Result<vk::BlendFactor, String> {
 
 /// Dual-source mode changes the meaning of the PS's MRT1 export. Only effective, enabled
 /// blend state counts; D3D12 supports this mode on target 0 alone.
-fn dual_source(f: &FixedState, targets: usize, supported: bool) -> Result<bool, String> {
-    let dual = (0..targets).any(|i| {
-        let b = &f.targets[if f.independent_blend { i } else { 0 }];
+fn dual_source(f: &FixedState, formats: &[u32], supported: bool) -> Result<bool, String> {
+    let dual = formats.iter().enumerate().any(|(i, &format)| {
+        let b = target_blend(f, i, format);
         b.enable
             && [b.src, b.dst, b.src_alpha, b.dst_alpha]
                 .iter()
@@ -312,7 +312,7 @@ fn dual_source(f: &FixedState, targets: usize, supported: bool) -> Result<bool, 
     if dual && !supported {
         return Err("dual-source blending needs dualSrcBlend, which this device lacks".into());
     }
-    if dual && targets != 1 {
+    if dual && formats.len() != 1 {
         return Err("dual-source blending needs a single color target at slot 0".into());
     }
     Ok(dual)
@@ -355,6 +355,21 @@ fn x8_blend(b: &Blend) -> Blend {
     x.src_alpha = one(b.src_alpha);
     x.dst_alpha = one(b.dst_alpha);
     x
+}
+
+/// The effective blend state, including formats which cannot blend. Apply this before
+/// detecting dual-source mode too: ignored SRC1 factors must not change the PS interface.
+fn target_blend(f: &FixedState, slot: usize, format: u32) -> Blend {
+    let b = f.targets[if f.independent_blend { slot } else { 0 }];
+    if io::dxgi_class(format) != io::Class::Float {
+        Blend { enable: false, ..b }
+    } else if io::a8_target(format) {
+        a8_blend(&b)
+    } else if matches!(format, 88 | 92 | 93) {
+        x8_blend(&b)
+    } else {
+        b
+    }
 }
 
 fn attachment(b: &Blend) -> Result<vk::PipelineColorBlendAttachmentState, String> {
@@ -607,7 +622,7 @@ fn build(
     let vs_bytes = stage(pd, producer).ok_or("no vertex or mesh stage")?;
     let fixed = fixed_state(g)?;
     check_fixed(&fixed, g, gpu.caps.conservative)?;
-    let dual_source = dual_source(&fixed, g.target_formats.len(), gpu.caps.dual_src_blend)?;
+    let dual_source = dual_source(&fixed, &g.target_formats, gpu.caps.dual_src_blend)?;
     let vs = parse_stage(vs_bytes, producer)?;
     let vio = io::stage_io(&vs, &[], None).ok_or("the producer stage has no I/O")?;
     match (&vio, support) {
@@ -741,21 +756,11 @@ fn build(
     } else {
         None
     };
-    let blends: Vec<_> = (0..color.len())
-        .map(|i| {
-            let b = &fixed.targets[if fixed.independent_blend { i } else { 0 }];
-            if g.target_formats.get(i).is_some_and(|&f| io::a8_target(f)) {
-                attachment(&a8_blend(b))
-            } else if g
-                .target_formats
-                .get(i)
-                .is_some_and(|&f| matches!(f, 88 | 92 | 93))
-            {
-                attachment(&x8_blend(b))
-            } else {
-                attachment(b)
-            }
-        })
+    let blends: Vec<_> = g
+        .target_formats
+        .iter()
+        .enumerate()
+        .map(|(i, &format)| attachment(&target_blend(&fixed, i, format)))
         .collect::<Result<_, _>>()?;
     let mut rows = vs.record().map(|r| r.layout.clone()).unwrap_or_default();
     for r in ps
@@ -1111,6 +1116,31 @@ mod a8_tests {
     use super::*;
 
     #[test]
+    fn integer_targets_ignore_blending_and_src1_factors_per_slot() {
+        let mut f = FixedState::default();
+        f.targets[0] = Blend {
+            enable: true,
+            src: 16,
+            write_mask: 5,
+            ..Blend::default()
+        };
+        for format in [3, 42] {
+            let a = attachment(&target_blend(&f, 0, format)).unwrap();
+            assert_eq!(a.blend_enable, vk::FALSE);
+            assert_eq!(a.color_write_mask.as_raw(), 5);
+            assert_eq!(dual_source(&f, &[format], false), Ok(false));
+            // A shared blend state still applies to the float target in a mixed MRT set.
+            assert_eq!(
+                attachment(&target_blend(&f, 1, 28)).unwrap().blend_enable,
+                vk::TRUE
+            );
+            assert!(dual_source(&f, &[format, 28], true).is_err());
+        }
+        f.targets[0].logic_enable = true;
+        assert!(attachment(&target_blend(&f, 0, 42)).is_err());
+    }
+
+    #[test]
     fn dual_source_factors_follow_d3d12_order() {
         for (f, expected) in [
             (16, vk::BlendFactor::SRC1_COLOR),
@@ -1142,15 +1172,15 @@ mod a8_tests {
                 );
                 let mut fixed = FixedState::default();
                 fixed.targets[0] = b;
-                assert_eq!(dual_source(&fixed, 1, true), Ok(true));
-                assert!(dual_source(&fixed, 1, false)
+                assert_eq!(dual_source(&fixed, &[28], true), Ok(true));
+                assert!(dual_source(&fixed, &[28], false)
                     .unwrap_err()
                     .contains("dualSrcBlend"));
-                assert!(dual_source(&fixed, 2, true)
+                assert!(dual_source(&fixed, &[28, 28], true)
                     .unwrap_err()
                     .contains("single color target"));
                 fixed.targets[0].enable = false;
-                assert_eq!(dual_source(&fixed, 1, false), Ok(false));
+                assert_eq!(dual_source(&fixed, &[28], false), Ok(false));
             }
         }
         assert!(blend_factor(12).is_err());
@@ -1165,11 +1195,11 @@ mod a8_tests {
             src: 16,
             ..Blend::default()
         };
-        assert_eq!(dual_source(&f, 2, false), Ok(false));
+        assert_eq!(dual_source(&f, &[28, 28], false), Ok(false));
         f.independent_blend = true;
-        assert_eq!(dual_source(&f, 1, false), Ok(false));
-        assert_eq!(dual_source(&f, 0, false), Ok(false));
-        assert!(dual_source(&f, 2, true).is_err());
+        assert_eq!(dual_source(&f, &[28], false), Ok(false));
+        assert_eq!(dual_source(&f, &[], false), Ok(false));
+        assert!(dual_source(&f, &[28, 28], true).is_err());
     }
 
     #[test]

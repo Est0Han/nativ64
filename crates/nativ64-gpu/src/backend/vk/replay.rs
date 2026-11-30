@@ -1157,7 +1157,7 @@ impl<'g> VkBackend<'g> {
                         cb,
                         img.image,
                         vk::ImageLayout::GENERAL,
-                        &vk::ClearColorValue { float32: *color },
+                        &format::clear_color(img.info.format, *color),
                         &[range(vk::ImageAspectFlags::COLOR, mip, 1, layer, n)],
                     )
                 };

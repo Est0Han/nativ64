@@ -3245,6 +3245,69 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn integer_target_exports_store_raw_u32_channels() {
+        use spirv::{Decoration, Op, StorageClass};
+        let mut lines = VREGS.to_vec();
+        lines.extend(["exp mrt0, v2, v3, v4, v5", "exp mrt1, v2, v3, v4, v5 done"]);
+        let ps = ps_blob(0, &lines);
+        // Both UINT formats, alone and beside a float target. Locate the actual output
+        // pointer/vector/scalar chain so an accidentally float-typed export fails here.
+        for formats in [&[3, 42][..], &[42, 3], &[3, 28], &[28, 42]] {
+            let (_, p) = io::translate_pair(&vs_blob(), &ps, formats, 64).unwrap();
+            validate(&p.words);
+            let all = insts(&p.words);
+            for (loc, &format) in formats.iter().enumerate() {
+                let var = decorations(&p.words)
+                    .iter()
+                    .find(|d| d.1 == Decoration::Location as u32 && d.2 == [loc as u32])
+                    .unwrap()
+                    .0;
+                let pointer = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::Variable as u32 && o[1] == var)
+                    .unwrap()
+                    .1[0];
+                let vector = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::TypePointer as u32 && o[0] == pointer)
+                    .unwrap();
+                assert_eq!(vector.1[1], StorageClass::Output as u32);
+                let scalar = all
+                    .iter()
+                    .find(|(op, o)| *op == Op::TypeVector as u32 && o[0] == vector.1[2])
+                    .unwrap()
+                    .1[1];
+                let ty = all
+                    .iter()
+                    .find(|(_, o)| o.first() == Some(&scalar))
+                    .unwrap();
+                if format == 28 {
+                    assert_eq!(ty.0, Op::TypeFloat as u32);
+                } else {
+                    assert_eq!((ty.0, &ty.1[1..]), (Op::TypeInt as u32, &[32, 0][..]));
+                }
+                // Every store uses a value of the scalar's exact type, with no numerical
+                // float-to-integer conversion (registers already contain integer bits).
+                for (_, chain) in all
+                    .iter()
+                    .filter(|(op, o)| *op == Op::AccessChain as u32 && o[2] == var)
+                {
+                    let store = all
+                        .iter()
+                        .find(|(op, o)| *op == Op::Store as u32 && o[0] == chain[1])
+                        .unwrap();
+                    let value = all
+                        .iter()
+                        .find(|(_, o)| o.get(1) == Some(&store.1[1]))
+                        .unwrap();
+                    assert_eq!(value.1[0], scalar);
+                }
+            }
+            assert!(!all.iter().any(|(op, _)| matches!(*op, x if x == Op::ConvertFToU as u32 || x == Op::ConvertFToS as u32)));
+        }
+    }
+
+    #[test]
     fn dual_source_exports_share_location_zero_with_distinct_indices() {
         use spirv::Decoration::{Index, Location};
         let mut lines = VREGS.to_vec();
