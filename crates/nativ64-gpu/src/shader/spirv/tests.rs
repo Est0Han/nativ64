@@ -4955,6 +4955,9 @@ pub(crate) mod stage {
         let (chunk, op) = refused(&vs_with(&lines, one_table));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+        assert!(op.contains("s_and_b32 operand 0 at +0x24"), "{op}");
+        assert!(op.contains("table s8+0x0"), "{op}");
+        assert!(op.contains("requested dword is not reconstructed"), "{op}");
     }
 
     #[test]
@@ -5352,6 +5355,11 @@ pub(crate) mod stage {
         c.used = vec![(0, 0, 5), (3, 8, 5)];
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+        assert!(
+            op.contains("image_load at +") && op.contains("dynamic or merged table slot"),
+            "{op}"
+        );
+        assert!(op.contains("SRV/UAV kind is unproved"), "{op}");
     }
 
     #[test]
@@ -5412,6 +5420,10 @@ pub(crate) mod stage {
         lines[9] = "image_load v[8:11], v[0:1], s[24:31] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
         let (_, op) = refused_cs(&cs_blob(&lines, &c));
         assert!(op.contains("no used-resource row"), "{op}");
+        assert!(
+            op.contains("table s5+0x0") && op.contains("image_load at +"),
+            "{op}"
+        );
     }
 
     const OP_IMAGE_TEXEL_POINTER: u32 = 60;

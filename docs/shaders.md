@@ -916,6 +916,36 @@ descriptor has; tracing cross-checks them and refuses mismatches. A loaded descr
 words are used as numbers (bit extraction, compare) is an error first; fallback if a title
 needs it: the view table also holds a synthesized RDNA2 descriptor per view.
 
+**Remaining descriptor refusals.** These two failures are distinct and remain refused:
+
+- **No used-resource row names the image slot.** `Analysis::origin` traces a constant
+  `(table SGPR, byte offset)` through loads, copies, agreeing phis and scalar spills.
+  `io::used_rows` currently retains only root-type-3 SRV/UAV rows, and
+  `StageIo::descriptor_kind` matches an exact offset. Heap rows (types 5/6), indexed
+  descriptor ranges and disagreeing/dynamic origins therefore need more provenance.
+  A safe extension must preserve the row's root type and establish the meaning/bounds
+  of its lower-bound/stride fields before matching a range. Alternatively, replay can
+  publish an explicit SRV/UAV image kind and the translator can branch to the correct
+  fetch/read/write path. The current view-record kind cannot do this: kind 2 names
+  sampled textures, while unordered textures and samplers both become `Rec::None`
+  (kind 0). Choosing an image binding from absence of a row is not a proof.
+- **Loaded descriptor words used as numbers.** Our heap slots hold a tag/index, not native
+  V#/T#/S# bytes. Analysis allows numeric uses of buffer word 2 (`num_records`) and image
+  words 1..3 (the size/type/mip fields currently synthesized by `texture_words`), following
+  copies and agreeing phis; other words are opaque. Supporting an additional read requires
+  identifying its exact consumer/bitfield, then supplying that field from registered view
+  metadata and testing its layout independently. A general solution needs a separate native
+  descriptor representation, including format/selectors, dimensions, mip/layer ranges,
+  sampler fields and a policy for native addresses, nulls, placed and raw descriptors.
+  The translated registry index must stay separate from numeric descriptor contents.
+
+Refusals now identify the consumer instruction/block and the constant table origin when
+known, or say that the slot is dynamic/merged. Synthetic tests cover missing exact rows,
+ambiguous run-time slots and an unreconstructed numeric dword. Existing SRV/UAV paths and
+the supported numeric fields still validate. These diagnostics establish no corpus-specific
+cause or coverage gain; deciding which of the extensions above is needed requires the
+manager's sanitized instruction/metadata classification, not game bytes in the repository.
+
 **View table.** At submit the backend appends, for each registry entry not yet materialized,
 a 32-byte record `{u32 kind, u32 format, u64 address, u32 size or width/height, u32
 depth/layers/mips, u32 image slot, u32 sampler slot}` to a device buffer, and creates the
