@@ -476,6 +476,8 @@ pub(in crate::shader::spirv) struct Res {
     sampler_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
+    /// The same binding seen as `R32ui` images for the atomics, by image dimension.
+    atomic_images: BTreeMap<u8, (u32, u32)>,
     /// The workgroup memory (compute) and its size in dwords.
     lds: Option<u32>,
     /// Static samplers: set 1, binding k = `samplers[k]`.
@@ -494,10 +496,11 @@ impl Res {
         (
             !self.textures.is_empty()
                 || !self.images.is_empty()
+                || !self.atomic_images.is_empty()
                 || self.sampler_array.is_some()
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
-            !self.images.is_empty(),
+            !self.images.is_empty() || !self.atomic_images.is_empty(),
         )
     }
 
@@ -508,6 +511,7 @@ impl Res {
             textures: BTreeMap::new(),
             sampler_array: None,
             images: BTreeMap::new(),
+            atomic_images: BTreeMap::new(),
             lds: None,
             formats: None,
             samplers: Vec::new(),
@@ -617,21 +621,24 @@ impl<'a> Tr<'a> {
         self.g.op(Op::Load, t, &[a, 2, 8])
     }
 
+    /// The `Function` variable a guarded access writes its result to.
+    fn tmp_var(&mut self) -> u32 {
+        if let Some(v) = self.res().tmp {
+            return v;
+        }
+        let tu = self.g.t_u32();
+        let pf = self.g.t_ptr(StorageClass::Function, tu);
+        let v = self.g.m.id();
+        self.g
+            .locals
+            .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+        self.res().tmp = Some(v);
+        v
+    }
+
     /// The value at `addr` when `valid`, else 0.
     fn guarded_load(&mut self, addr: u32, valid: u32) -> R<u32> {
-        let tmp = match self.res().tmp {
-            Some(v) => v,
-            None => {
-                let tu = self.g.t_u32();
-                let pf = self.g.t_ptr(StorageClass::Function, tu);
-                let v = self.g.m.id();
-                self.g
-                    .locals
-                    .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
-                self.res().tmp = Some(v);
-                v
-            }
-        };
+        let tmp = self.tmp_var();
         let tu = self.g.t_u32();
         let zero = self.g.k(0);
         self.g.store(tmp, zero);
@@ -947,6 +954,7 @@ impl<'a> Tr<'a> {
             Enc::Mubuf | Enc::Mtbuf => self.mubuf(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_load") => self.image_load(c),
             Enc::Mimg if c.inst.instr.name().starts_with("image_store") => self.image_store(c),
+            Enc::Mimg if c.inst.instr.name().starts_with("image_atomic") => self.image_atomic(c),
             Enc::Mimg => self.image_sample(c),
             Enc::Ds => self.ds(c),
             _ => Ok(None),
@@ -1759,6 +1767,164 @@ impl<'a> Tr<'a> {
 
     fn image_store(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         self.image_ls(c, true)
+    }
+
+    /// The storage-image array of this dimension seen as `R32ui` images (set 0, binding 1,
+    /// aliasing `storage_array`'s): atomics need a 32-bit integer format and sampled type.
+    fn atomic_array(&mut self, dim: u8) -> (u32, u32) {
+        if let Some(&t) = self.res().atomic_images.get(&dim) {
+            return t;
+        }
+        let (d, arrayed, _) = Self::image_dim(dim).expect("a dimension that was checked");
+        for cap in [
+            Capability::RuntimeDescriptorArray,
+            Capability::StorageImageArrayNonUniformIndexing,
+            Capability::ShaderNonUniform,
+        ] {
+            self.g.m.capability(cap);
+        }
+        if d == 0 {
+            self.g.m.capability(Capability::Image1D);
+        }
+        let tu = self.g.t_u32();
+        // sampled 2 (storage), format R32ui (33)
+        let img = self
+            .g
+            .m
+            .global(Op::TypeImage, None, &[tu, d, 0, arrayed, 0, 2, 33]);
+        let arr = self.g.m.global(Op::TypeRuntimeArray, None, &[img]);
+        let var = self.global(StorageClass::UniformConstant, arr);
+        self.g
+            .m
+            .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
+        self.g.m.decorate(var, Decoration::Binding, &[BIND_STORAGE]);
+        self.g.m.name(var, &format!("atomic_images_dim{dim}"));
+        self.res().atomic_images.insert(dim, (var, img));
+        (var, img)
+    }
+
+    /// `image_atomic_*` of the unsigned and bitwise operations on a UAV: an atomic on the
+    /// texel pointer of the `R32ui` image the registry index in the slot names, its old value
+    /// returned with glc. The signed, wrapping and float forms are left to the table.
+    fn image_atomic(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let name = i.name();
+        let op = match name.strip_prefix("image_atomic_") {
+            Some("swap") => Op::AtomicExchange,
+            Some("cmpswap") => Op::AtomicCompareExchange,
+            Some("add") => Op::AtomicIAdd,
+            Some("sub") => Op::AtomicISub,
+            Some("umin") => Op::AtomicUMin,
+            Some("umax") => Op::AtomicUMax,
+            Some("and") => Op::AtomicAnd,
+            Some("or") => Op::AtomicOr,
+            Some("xor") => Op::AtomicXor,
+            _ => return Ok(None),
+        };
+        let cmp = op == Op::AtomicCompareExchange;
+        let m = i.img;
+        if m.d16 || m.tfe || m.lwe {
+            return refuse(&format!("{name} with d16, tfe or lwe"));
+        }
+        let ndata = 1 + usize::from(cmp);
+        // a dmask of twice the data dwords is a 64-bit atomic (an `R64ui` image)
+        if u32::from(m.dmask) == (1 << (2 * ndata)) - 1 {
+            return refuse(&format!("a 64-bit {name}"));
+        }
+        if u32::from(m.dmask) != (1 << ndata) - 1 {
+            return refuse(&format!("{name} with dmask {:#x}", m.dmask));
+        }
+        let dim = match m.dim {
+            0 | 1 | 2 | 5 => m.dim,
+            d => return refuse(&format!("{name} on dimension {d}")),
+        };
+        let (_, _, ncoord) = Self::image_dim(dim).expect("a dimension that was checked");
+        if c.srcs.len() != 3 || c.srcs[2].len() < 8 || c.srcs[0].len() != ndata {
+            return bad("an image atomic whose operands do not match its form");
+        }
+        if c.inst.dsts.len() > 1 {
+            return bad("an image atomic with more than one result");
+        }
+        let addr = &c.srcs[1];
+        let words = if m.a16 {
+            (ncoord as usize).div_ceil(2)
+        } else {
+            ncoord as usize
+        };
+        if addr.len() != words {
+            return refuse(&format!("{name} with an address of {} dwords", addr.len()));
+        }
+        // the slot: a UAV, as only a UAV takes an atomic; a used-resource row that says
+        // otherwise is refused
+        let first = match c.inst.srcs[2].first() {
+            Some(Src::Val(v)) => Some(*v),
+            _ => None,
+        };
+        let origin = first.and_then(|v| self.res().analysis.origin.get(&v).copied());
+        let loaded = first.is_some_and(|v| self.res().analysis.loaded.contains(&v));
+        if origin.is_none() && !loaded {
+            return refuse("an image that is not loaded from a table slot at a constant offset");
+        }
+        if let Some(kind) = origin.and_then(|(sgpr, off)| self.io().descriptor_kind(sgpr, off)) {
+            if kind != 3 {
+                return refuse(&format!("{name} on a resource of kind {kind}"));
+            }
+        }
+        let tu = self.g.t_u32();
+        let mut comps = Vec::new();
+        for k in 0..ncoord as usize {
+            let w = self.bits_of(addr[if m.a16 { k / 2 } else { k }]);
+            comps.push(if m.a16 {
+                let sh = self.g.k(16 * (k as u32 % 2));
+                let x = self.g.op(Op::ShiftRightLogical, tu, &[w, sh]);
+                let mask = self.g.k(0xffff);
+                self.g.op(Op::BitwiseAnd, tu, &[x, mask])
+            } else {
+                w
+            });
+        }
+        let coord = if ncoord == 1 {
+            comps[0]
+        } else {
+            let tv = self.g.m.global(Op::TypeVector, None, &[tu, ncoord]);
+            self.g.op(Op::CompositeConstruct, tv, &comps)
+        };
+        let data: Vec<u32> = c.srcs[0].iter().map(|&d| self.bits_of(d)).collect();
+        let index = self.bits_of(c.srcs[2][0]);
+        self.non_uniform(index);
+        let (var, img) = self.atomic_array(dim);
+        let pimg = self.g.t_ptr(StorageClass::UniformConstant, img);
+        let pimg = self.g.op(Op::AccessChain, pimg, &[var, index]);
+        self.non_uniform(pimg);
+        let ret = !c.inst.dsts.is_empty();
+        let tmp = if ret { Some(self.tmp_var()) } else { None };
+        if let Some(tmp) = tmp {
+            let zero = self.g.k(0);
+            self.g.store(tmp, zero);
+        }
+        self.guarded(c.active, |t| {
+            let pt = t.g.t_ptr(StorageClass::Image, tu);
+            let sample = t.g.k(0);
+            let texel = t.g.op(Op::ImageTexelPointer, pt, &[pimg, coord, sample]);
+            t.non_uniform(texel);
+            // scope Device, relaxed
+            let (scope, sem) = (t.g.k(1), t.g.k(0));
+            let old = if cmp {
+                // the data is {new value, compared value}
+                t.g.op(op, tu, &[texel, scope, sem, sem, data[0], data[1]])
+            } else {
+                t.g.op(op, tu, &[texel, scope, sem, data[0]])
+            };
+            if let Some(tmp) = tmp {
+                t.g.store(tmp, old);
+            }
+            Ok(())
+        })?;
+        let Some(tmp) = tmp else {
+            return Ok(Some(Vec::new()));
+        };
+        let old = self.g.load(tu, tmp);
+        Ok(Some(vec![self.lane_result(c, 0, old)]))
     }
 
     // -----------------------------------------------------------------------------------

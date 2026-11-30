@@ -600,3 +600,10 @@ a80c8ebe	s_brev_b64 s[14:15], 40
 00810080	s_add_u32 s0, s0, 1
 00840abf	s_cmp_lt_u32 s0, 4
 fcff85bf	s_cbranch_scc1 -4
+0a1154f00008040001000000	image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0a3154f00008040001000000	image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc
+0a3340f00008040001000000	image_atomic_cmpswap v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a135cf00008040001000000	image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+0a1150f00008040001000000	image_atomic_smin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0a1154f00008060001000000	image_atomic_umin v8, [v0, v1], s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+081164f000080000	image_atomic_or v8, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm

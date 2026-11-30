@@ -1751,7 +1751,18 @@ it says otherwise.
      UINT/SINT d16 would need u16 packing, not `PackHalf2x16`: refuse when integer images
      arrive. A load through a descriptor with no constant origin (runtime-indexed, or a phi of
      two slots) is an SRV fetch in a vertex or pixel program, which has no used-resource rows
-     **[unverified]**; it is refused when the program also writes images. `image_gather4_lz`:
+     **[unverified]**; it is refused when the program also writes images. `image_atomic_*`
+     (swap, cmpswap, add, sub, umin, umax, and, or, xor; 1D, 2D, 3D, 2D array, `a16`) →
+     `OpImageTexelPointer` + the atomic (scope Device, relaxed) on `atomic_images[]`, a second
+     view of binding 1 per dim with sampled type u32 and format `R32ui` (Vulkan requires a
+     32-bit integer format for image atomics); cmpswap data = {new, compared}; glc returns the
+     old value. The slot is a UAV: a used row of another kind is refused, no row (vertex and
+     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. Refused:
+     64-bit atomics (dmask twice the data, `R64ui` and `shaderImageInt64Atomics` needed: corpus
+     ps `image_atomic_umax` dmask 0x3), signed min/max (an `R32i` view), inc/dec (wrapping, no
+     SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
+     (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
+     `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
      `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_sample_d`:
      explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes

@@ -337,7 +337,7 @@ impl Gpu {
             .queue_priorities(&prio)];
         // Everything `missing` checked, plus the optional features the pipelines use when they
         // are there (clip distances, sample shading, wireframe, depth bounds, anisotropy,
-        // geometry shaders).
+        // geometry shaders, vertex and fragment stores and atomics).
         let have_f = Features::query(instance, phys);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
@@ -352,9 +352,9 @@ impl Gpu {
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
             .geometry_shader(have_f.core.geometry_shader != 0);
-        let core = core.vertex_pipeline_stores_and_atomics(
-            have_f.core.vertex_pipeline_stores_and_atomics != 0,
-        );
+        let core = core
+            .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
+            .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_float16(have_f.f12.shader_float16 != 0)

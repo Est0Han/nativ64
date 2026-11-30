@@ -4587,6 +4587,75 @@ pub(crate) mod stage {
         assert!(op.contains("no used-resource row"), "{op}");
     }
 
+    const OP_IMAGE_TEXEL_POINTER: u32 = 60;
+    const OP_ATOMIC_COMPARE_EXCHANGE: u32 = 230;
+    const OP_ATOMIC_UMIN: u32 = 237;
+
+    #[test]
+    fn image_atomics_go_through_a_texel_pointer_of_an_r32ui_image() {
+        let umin = "image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm";
+        let t = translate_full(&cs_image_copy(&[umin]), None);
+        let w = &t.words;
+        assert!(t.storage_images);
+        assert_eq!(count_op(w, OP_IMAGE_TEXEL_POINTER), 1);
+        assert_eq!(count_op(w, OP_ATOMIC_UMIN), 1);
+        // OpTypeImage %uint 2D, non-arrayed, storage, R32ui
+        assert!(insts(w)
+            .iter()
+            .any(|(op, o)| *op == 25 && o[2] == 1 && o[3..] == [0, 0, 0, 2, 33]));
+        // the store's array and the atomic's alias binding 1
+        assert_eq!(count(w, BINDING, &[1]), 2);
+        // glc: the old value comes back; cmpswap takes {new, compared}
+        let t = translate_full(
+            &cs_image_copy(&[
+                "image_atomic_umin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm glc",
+                "image_atomic_cmpswap v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            ]),
+            None,
+        );
+        assert_eq!(count_op(&t.words, OP_ATOMIC_UMIN), 1);
+        assert_eq!(count_op(&t.words, OP_ATOMIC_COMPARE_EXCHANGE), 1);
+        assert_eq!(count_op(&t.words, OP_IMAGE_TEXEL_POINTER), 2);
+    }
+
+    #[test]
+    fn unsupported_image_atomics_are_refused_by_name() {
+        // 64-bit
+        let (_, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert!(op.contains("64-bit image_atomic_umax"), "{op}");
+        // signed: the table's refusal
+        let (chunk, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_smin v8, [v0, v1], s[16:23] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert_eq!((chunk, op.as_str()), (9, "image_atomic_smin"));
+        // on the slot the rows call an SRV
+        let (_, op) = refused_cs(&cs_image_copy(&[
+            "image_atomic_umin v8, [v0, v1], s[24:31] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ]));
+        assert!(
+            op.contains("image_atomic_umin on a resource of kind 0"),
+            "{op}"
+        );
+    }
+
+    #[test]
+    fn a_pixel_image_atomic_takes_its_slot_as_a_uav() {
+        // a pixel program has no used-resource rows: only a UAV takes an atomic
+        let lines = [
+            "v_mov_b32 v0, 0",
+            "v_mov_b32 v8, 0",
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_waitcnt lgkmcnt(0)",
+            "image_atomic_or v8, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let t = translate_full(&ps_tables(&ps_after(&[], &lines)), None);
+        assert!(t.storage_images);
+        assert_eq!(count_op(&t.words, 241), 1); // OpAtomicOr
+    }
+
     #[test]
     fn compute_entries_the_translation_does_not_provide_are_refused() {
         let lines = ["s_mov_b32 s12, s0"];
