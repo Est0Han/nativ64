@@ -41,7 +41,8 @@ executable without any compatibility layer, and runs its entry point.
    with every array bounds-checked (`LoadError::BadExports`; a failing DLL is `LoadError::Dll`).
    An import binds to the shipped DLL's export first, then `nativ64::lookup` /
    `nativ64_gpu::lookup`, then a trap stub. `LoadOptions::native_modules` (env
-   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. A
+   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. With
+   `LoadOptions::map_named_dlls` (env `NATIV64_NAMED_DLLS=1`, off by default), a
    package DLL also brings in every package DLL whose file name it contains (ASCII or UTF-16),
    since it may `LoadLibrary` it (a middleware loader picking its provider); one that fails to
    map is reported and left out. Each
@@ -125,9 +126,14 @@ Other Zen-only instructions are reported as faults, not emulated, until a title 
   real title yet.
 - Delay-load imports. Ordinal imports resolve only against a package DLL (nativ64 has an
   ordinal table for `ws2_32` only).
-- `LoadLibrary*` only finds the DLLs mapped at start: the imported ones and those a package DLL
-  names. A DLL that only the exe names, or whose name is built at run time, is not found
-  (run-time loading would need `DllMain`, TLS slots on every live thread and a loader hook).
+- `LoadLibrary*` only finds the DLLs mapped at start: the imported ones and, with
+  `NATIV64_NAMED_DLLS`, those a package DLL names. Run-time loading would need `DllMain`, TLS
+  slots on every live thread and a loader hook.
+- Our title's upscaler DLL is only found with `NATIV64_NAMED_DLLS`. Without it, creating the
+  upscaler context fails and the title dies of an integer division by zero when the first scene
+  that upscales starts. With it, the run stops earlier, at the first method the DLL needs that
+  we lack (next: `GetCopyableFootprints`, device slot 38). Make it the default once that path
+  works.
 - Package DLLs: `DLL_PROCESS_DETACH`, `FreeLibrary` reference
   counts, forwarder cycles between DLLs (the module still loading binds to nativ64), the
   `image+0xOFF` fault report for DLL addresses.

@@ -23,6 +23,9 @@ pub struct LoadOptions {
     pub search_dirs: Vec<PathBuf>,
     /// Modules nativ64 provides even when the package ships a file of that name.
     pub native_modules: Vec<String>,
+    /// Also map the package DLLs whose file name a package DLL contains, for those it loads at
+    /// run time.
+    pub map_named_dlls: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -662,6 +665,9 @@ impl<'a> Ctx<'a> {
         self.dlls.push(img);
         let idx = self.dlls.len() - 1;
         self.state.insert(key.clone(), Some(idx));
+        if !self.opts.map_named_dlls {
+            return Ok(Some(idx));
+        }
         // A DLL may load another one of the package at run time (`LoadLibrary`), which only
         // finds modules mapped at start: map those it names too. One that cannot be mapped is
         // left out, as if the call had failed.
