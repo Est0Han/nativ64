@@ -63,6 +63,7 @@ pub struct Image {
 
 impl Image {
     pub fn load(data: &[u8], opts: &LoadOptions) -> Result<Image, LoadError> {
+        nativ64::xgameruntime::set_trace_enabled(opts.trace_imports);
         let mut ctx = Ctx::new(opts);
         let mut img = Image::load_one(data, &mut ctx, opts.base_hint, None)?;
         img.dlls = std::mem::take(&mut ctx.dlls);

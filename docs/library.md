@@ -53,9 +53,32 @@ The game runtime (`xgameruntime.rs`) serves its APIs from `QueryApiImpl(api, iid
 API, the user provider (`xuser.rs`: one offline local user "Player", signed in, every privilege)
 and the task queue / async provider (`xasync.rs`: queues with manual, thread-pool, serialized and
 immediate ports, async blocks completed through the block's queue; the minimum the user path
-needs). Their objects are `Table<N>`s of untyped slots built with `table!`; a slot with no method
+needs), plus the local game save provider (`xgamesave.rs`). Their objects are `Table<N>`s of untyped slots built with `table!`; a slot with no method
 is `slot_trap::<AREA, SLOT>` which logs the area and slot once and answers `E_NOTIMPL`. Every
 other API is refused and logged.
+
+XGameSave implements slots 3-29 (initialization, quota, container metadata/deletion,
+blob metadata/reads and transactional updates, including async results). The GUIDs and
+slot order were inspected as ABI facts in the reference loader's `xgamesave.rs`;
+[Microsoft's reference](https://learn.microsoft.com/gaming/gdk/docs/reference/system/xgamesave/xgamesave_members)
+defines the public signatures, structures and errors. Trailing unknown slots log once
+and return `E_NOTIMPL`. `--trace-imports` also prints one method name per save provider
+call, without any save names, paths or payloads.
+
+Local saves live at `$XDG_DATA_HOME/nativ64/saves/<key>` (default base
+`$HOME/.local/share`). This revision has no manifest identity reader: `<key>` is a
+stable hash of the registered package executable path and the API's SCID. Moving the
+package changes that key. Each `c-<container key>` directory holds the original `name`,
+`display`, `names/<blob key>` and `blobs/<blob key>` files. Original names are checked
+on lookup to refuse hash collisions and never become path components. Unsubmitted
+writes stay in leased `.update-*` directories, with a 16 MiB payload limit per update.
+Commit builds and syncs a `.pending-*` directory, then publishes it with atomic rename
+(or Linux `renameat2(RENAME_EXCHANGE)` for replacement). Reopening removes interrupted
+pending versions and abandoned updates while retaining live leases and committed saves.
+The file system must support atomic directory exchange. A process-shared file lock
+serializes commits; callbacks run after it is released. Quota is the minimum of
+256 MiB minus committed blob usage and available disk space. Reads hold file snapshots
+and copy directly into the caller's buffer; the provider keeps no payload cache.
 
 Diagnostics on stderr are off unless `NATIV64_LOG` lists channels (comma separated, read once):
 `debug` echoes the strings passed to `OutputDebugString*`, `seh` prints each exception as its

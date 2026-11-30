@@ -5,15 +5,14 @@
 //! runtime version and flags. Individual runtime APIs (`XSystem*`, `XUser*`, ...) are then
 //! fetched one by one through `QueryApiImpl`.
 //!
-//! The bootstrap calls are all that is modelled so far: initialization succeeds and keeps a
-//! count, `UninitializeApiImpl` undoes one. `QueryApiImpl(api GUID, interface GUID, out)` refuses
-//! every API with `E_GAMERUNTIME_API_NOT_FOUND` and a NULL out pointer until the individual
-//! APIs are implemented; each distinct (api, interface) pair is logged once. `XErrorReport` is accepted and
+//! Initialization keeps a reference count. `QueryApiImpl` serves the implemented
+//! providers and refuses unknown API/interface pairs with `E_GAMERUNTIME_API_NOT_FOUND`
+//! and a NULL output, logging each refused pair once. `XErrorReport` is accepted and
 //! ignored. No Wine oracle exists for this module (Wine has no game runtime).
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use crate::com::{
@@ -53,9 +52,10 @@ macro_rules! table {
 pub(crate) use table;
 
 /// Names of the areas a [`slot_trap`] can belong to.
-pub const AREAS: [&str; 2] = ["user", "task queue"];
+pub const AREAS: [&str; 3] = ["user", "task queue", "game save"];
 pub const AREA_USER: usize = 0;
 pub const AREA_QUEUE: usize = 1;
+pub const AREA_SAVE: usize = 2;
 
 static TRAPPED: Mutex<Option<HashSet<(usize, usize)>>> = Mutex::new(None);
 
@@ -84,6 +84,17 @@ pub extern "win64" fn slot_trap<const AREA: usize, const SLOT: usize>() -> i32 {
 pub unsafe fn method<F: Copy>(obj: *mut c_void, slot: usize) -> F {
     let table = *(obj as *const *const *const ());
     std::mem::transmute_copy(&*table.add(slot))
+}
+
+static TRACE: AtomicBool = AtomicBool::new(false);
+
+/// Enables provider method tracing alongside the loader's import trace.
+pub fn set_trace_enabled(enabled: bool) {
+    TRACE.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn trace_enabled() -> bool {
+    TRACE.load(Ordering::Relaxed)
 }
 
 pub const S_OK: i32 = 0;
@@ -237,7 +248,7 @@ extern "win64" fn event_write(_this: *mut c_void) -> i32 {
 
 static EVENT_VTBL: Table<4> = table!(4; event_write);
 
-/// The answer to a request for an API: the system, feature, event, user and task queue APIs exist.
+/// Dispatches implemented system, feature, event, user, task queue and game save APIs.
 fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     if *api == API_SYSTEM && *iid == IID_SYSTEM {
         Some(SystemObj::create(&SYSTEM_VTBL, &SYSTEM_IIDS, ()) as *mut c_void)
@@ -246,7 +257,9 @@ fn query_api(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     } else if *api == API_EVENT && *iid == API_EVENT {
         Some(new_object(&EVENT_VTBL, &EVENT_IIDS))
     } else {
-        crate::xuser::query(api, iid).or_else(|| crate::xasync::query(api, iid))
+        crate::xuser::query(api, iid)
+            .or_else(|| crate::xasync::query(api, iid))
+            .or_else(|| crate::xgamesave::query(api, iid))
     }
 }
 
@@ -295,7 +308,7 @@ win32! {
     Native fn XSystemGetDeviceType() -> u32 {
         crate::output::DEVICE_TYPE
     }
-    // (api GUID, interface GUID, out object): no API is available yet.
+    // (api GUID, interface GUID, out object): only known interface layouts are served.
     Native fn QueryApiImpl(api: *const Guid, iid: *const Guid, out: *mut *mut c_void) -> i32 {
         if !out.is_null() {
             *out = std::ptr::null_mut();
