@@ -28,9 +28,9 @@ use super::textures::placed_desc;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
+use crate::fx::HashMap;
 use crate::shader::resource::{buffer_selectors, dxgi_typed, typed_bytes, SamplerDesc};
 use ash::vk;
-use std::collections::HashMap;
 
 /// Descriptors per binding the bindless set is sized for, at most.
 const MAX_BINDLESS: u32 = 1 << 20;
@@ -270,7 +270,7 @@ impl<'g> Bindless<'g> {
                 set: vk::DescriptorSet::null(),
                 layout: vk::PipelineLayout::null(),
                 count: n,
-                statics: HashMap::new(),
+                statics: HashMap::default(),
             };
             let sizes: Vec<_> = kinds
                 .iter()
@@ -706,24 +706,7 @@ impl<'g> ViewTable<'g> {
     /// Per title range `(start, end)` (in address order, not overlapping), whether a record
     /// points into it.
     pub fn points_into(&self, ranges: &[(usize, usize)]) -> Vec<bool> {
-        let mut hit = vec![false; ranges.len()];
-        for &(a, b) in &self.spans {
-            if a >= b {
-                continue;
-            }
-            // the ranges starting before `b`; those ending past `a` overlap (ends are in
-            // order too, the ranges not overlapping)
-            let n = ranges.partition_point(|&(s, _)| (s as u64) < b);
-            for (h, _) in hit[..n]
-                .iter_mut()
-                .zip(&ranges[..n])
-                .rev()
-                .take_while(|(_, &(_, e))| e as u64 > a)
-            {
-                *h = true;
-            }
-        }
-        hit
+        spans_point_into(&self.spans, ranges)
     }
 
     fn grow(&mut self, need: usize) -> Result<()> {
@@ -801,8 +784,50 @@ impl<'g> ViewTable<'g> {
     }
 }
 
+/// Per range of `ranges` (in address order, not overlapping), whether a span of `spans`
+/// (`a >= b`: none) overlaps it.
+fn spans_point_into(spans: &[(u64, u64)], ranges: &[(usize, usize)]) -> Vec<bool> {
+    let mut hit = vec![false; ranges.len()];
+    // the extent of all the ranges: most records point elsewhere, which one comparison
+    // pair tells before the search
+    let (Some(&(first, _)), Some(&(_, last))) = (ranges.first(), ranges.last()) else {
+        return hit;
+    };
+    let (lo, hi) = (first as u64, last as u64);
+    for &(a, b) in spans {
+        if a >= b || b <= lo || a >= hi {
+            continue;
+        }
+        // the ranges starting before `b`; those ending past `a` overlap (ends are in
+        // order too, the ranges not overlapping)
+        let n = ranges.partition_point(|&(s, _)| (s as u64) < b);
+        for (h, _) in hit[..n]
+            .iter_mut()
+            .zip(&ranges[..n])
+            .rev()
+            .take_while(|(_, &(_, e))| e as u64 > a)
+        {
+            *h = true;
+        }
+    }
+    hit
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spans_pointing_into_ranges() {
+        let ranges = [(100, 200), (300, 400), (500, 600)];
+        let spans = [(0, 0), (150, 160), (50, 90), (390, 520), (700, 800)];
+        assert_eq!(spans_point_into(&spans, &ranges), [true, true, true]);
+        assert_eq!(spans_point_into(&spans[..3], &ranges), [true, false, false]);
+        assert_eq!(
+            spans_point_into(&[(200, 300), (0, 100)], &ranges),
+            [false; 3]
+        );
+        assert_eq!(spans_point_into(&spans, &[]), Vec::<bool>::new());
+    }
+
     use super::super::draw::tests::title_memory;
     use super::super::replay::tests::{buffer, resource_at, texture};
     use super::super::tests::gpu_or_skip;
