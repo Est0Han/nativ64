@@ -10,7 +10,7 @@
 
 use nativ64::api_ms_win_core_memory::Placement;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MEM_COMMIT: u32 = 0x1000;
@@ -149,6 +149,36 @@ fn live_slot(p: &PhysicalPool, number: usize) -> Option<usize> {
         .filter(|s| p.live.contains(s))
 }
 
+/// Counters of `XMemMapPhysicalPages*` for the profile report (`NATIV64_PROFILE`): calls that
+/// map pages, pages mapped, runs of consecutive slots, and calls whose pages form one run.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct MapStats {
+    pub calls: u64,
+    pub pages: u64,
+    pub runs: u64,
+    pub consecutive: u64,
+}
+
+static MAP_CALLS: AtomicU64 = AtomicU64::new(0);
+static MAP_PAGES: AtomicU64 = AtomicU64::new(0);
+static MAP_RUNS: AtomicU64 = AtomicU64::new(0);
+static MAP_CONSECUTIVE: AtomicU64 = AtomicU64::new(0);
+
+/// The counters since the last call, reset.
+pub fn take_map_stats() -> MapStats {
+    MapStats {
+        calls: MAP_CALLS.swap(0, Ordering::Relaxed),
+        pages: MAP_PAGES.swap(0, Ordering::Relaxed),
+        runs: MAP_RUNS.swap(0, Ordering::Relaxed),
+        consecutive: MAP_CONSECUTIVE.swap(0, Ordering::Relaxed),
+    }
+}
+
+/// How many runs of consecutive ascending slots `slots` is made of.
+fn slot_runs(slots: &[usize]) -> usize {
+    1 + slots.windows(2).filter(|w| w[1] != w[0] + 1).count()
+}
+
 /// Maps `pages` (numbers) consecutively from `address` over what is there; no pages unmaps `n`
 /// pages. `address` must lie in one VirtualAlloc/XMem reservation.
 fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
@@ -183,6 +213,13 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
         return false;
     }
     forget_views(&mut p, base, n);
+    let runs = slot_runs(&slots) as u64;
+    MAP_CALLS.fetch_add(1, Ordering::Relaxed);
+    MAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
+    MAP_RUNS.fetch_add(runs, Ordering::Relaxed);
+    if runs == 1 {
+        MAP_CONSECUTIVE.fetch_add(1, Ordering::Relaxed);
+    }
     for (i, &s) in slots.iter().enumerate() {
         add_view(&mut p, base + i * PHYSICAL_PAGE, s);
     }
@@ -1079,6 +1116,14 @@ mod tests {
             let plain = [0u8; 16];
             assert!(!all_holes(plain.as_ptr() as usize, plain.len()));
         }
+    }
+
+    #[test]
+    fn slot_runs_counts_breaks() {
+        assert_eq!(slot_runs(&[5]), 1);
+        assert_eq!(slot_runs(&[5, 6, 7]), 1);
+        assert_eq!(slot_runs(&[5, 7, 8, 3]), 3);
+        assert_eq!(slot_runs(&[6, 5]), 2);
     }
 
     #[test]

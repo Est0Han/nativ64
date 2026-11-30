@@ -64,6 +64,10 @@ pub(super) enum Count {
     Dropped,
     Rewritten,
     Imports,
+    /// Of those, the ones over pool windows and their bytes (MiB in the report).
+    ImportsPool,
+    ImportsPoolBytes,
+    ImportsAnonBytes,
     MeshSeen,
     MeshReplayed,
     MeshPipeline,
@@ -76,7 +80,7 @@ const PHASES: [&str; 17] = [
     "sync", "watch", "hash", "upload", "record", "dump", "image", "descr", "syncrec", "hostup",
     "placedup", "begin", "views", "import", "cmds", "disp", "mesh",
 ];
-const COUNTS: [&str; 20] = [
+const COUNTS: [&str; 23] = [
     "looked",
     "skipped",
     "scan_none",
@@ -91,6 +95,9 @@ const COUNTS: [&str; 20] = [
     "dropped",
     "rewritten",
     "imports",
+    "imports_pool",
+    "imports_pool_mb",
+    "imports_anon_mb",
     "mesh_seen",
     "mesh_replayed",
     "mesh_pipeline_skips",
@@ -100,7 +107,7 @@ const COUNTS: [&str; 20] = [
 ];
 
 static NANOS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
-static COUNT: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+static COUNT: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -144,13 +151,21 @@ pub(super) fn report(frame: u64, frames: u64) {
         let v = n.swap(0, Relaxed);
         line += &format!(
             " {name}={}",
-            if i == Count::Hashed as usize {
+            if i == Count::Hashed as usize
+                || i == Count::ImportsPoolBytes as usize
+                || i == Count::ImportsAnonBytes as usize
+            {
                 v >> 20
             } else {
                 v
             }
         );
     }
+    let m = crate::xmem::take_map_stats();
+    line += &format!(
+        " map_calls={} map_pages={} map_runs={} map_consecutive={}",
+        m.calls, m.pages, m.runs, m.consecutive
+    );
     eprintln!("{line}");
 }
 

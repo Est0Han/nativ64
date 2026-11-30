@@ -441,6 +441,12 @@ impl<'g> GpuMemory<'g> {
         drop(step);
         profile::stop(profile::Phase::Import, ti);
         profile::count(profile::Count::Imports, 1);
+        if crate::xmem::is_pool_backed(start) {
+            profile::count(profile::Count::ImportsPool, 1);
+            profile::count(profile::Count::ImportsPoolBytes, (end - start) as u64);
+        } else {
+            profile::count(profile::Count::ImportsAnonBytes, (end - start) as u64);
+        }
         profile::exec_since(profile::Exec::ImportNs, t0);
         profile::exec_add(profile::Exec::Imports, 1);
         let buffer = match imported {
