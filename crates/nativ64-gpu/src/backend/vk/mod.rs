@@ -20,6 +20,7 @@ mod memory;
 mod mesh;
 #[cfg(test)]
 mod mesh_tests;
+mod parallel;
 mod pipecache;
 mod pipeline;
 #[cfg(test)]

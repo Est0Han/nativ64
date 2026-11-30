@@ -403,9 +403,32 @@ fn get_affinity(tid: u32) -> Option<u64> {
     }
 }
 
+/// The logical processors (below 64) the process may run on: read before the title first
+/// narrows a thread's affinity (`set_affinity`).
+pub fn process_processors() -> u64 {
+    crate::topology::topology().all
+}
+
+/// Lets the calling thread run on all of `process_processors`. For host worker threads: a new
+/// thread starts with its creator's affinity, which the title may have narrowed to one core.
+pub fn unpin_current_thread() {
+    let all = process_processors();
+    // SAFETY: a zeroed set, filled below `CPU_SETSIZE`, then passed with its size. A refusal
+    // leaves the affinity as it was.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for i in (0..64usize).filter(|i| all >> i & 1 == 1) {
+            libc::CPU_SET(i, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set);
+    }
+}
+
 /// Sets the affinity of the thread; returns the previous mask or 0 with the last error set.
 /// `!0` means "all processors of the process".
 pub fn set_affinity(h: Handle, mask: usize) -> usize {
+    // before any thread is pinned
+    process_processors();
     let Some(o) = thread_arg(h) else { return 0 };
     let id = lock(&as_thread(&o).state).tid;
     let process = get_affinity(std::process::id()).unwrap_or(0);

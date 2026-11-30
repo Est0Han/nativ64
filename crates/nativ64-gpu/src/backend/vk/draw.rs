@@ -33,7 +33,7 @@ use crate::d3d12::info::get_descriptor_increment_size;
 use crate::d3d12::pipeline::PipelineData;
 use crate::xobj::{Iface, XObject};
 use ash::{vk, Device};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 
 /// Why a draw was not recorded.
@@ -270,6 +270,56 @@ impl<'g> DrawState<'g> {
     /// The state commands of a list.
     pub(super) fn track(&mut self, c: &Command) {
         self.list.apply(c);
+    }
+
+    /// Builds the pipelines the draws and dispatches of a submission miss, all together,
+    /// before it is recorded (`Pipelines::prefetch`), so that it waits for them once instead
+    /// of one after the other.
+    pub(super) fn prefetch_pipelines(&mut self, lists: &[Vec<Command>]) {
+        let mut wanted: Vec<(&PipelineData, bool)> = Vec::new();
+        let mut seen = HashSet::new();
+        for list in lists {
+            let mut state = ListState::default();
+            for c in list {
+                let (compute, mesh) = match c {
+                    Command::SetPipeline { .. }
+                    | Command::ClearState { .. }
+                    | Command::Topology(_) => {
+                        state.apply(c);
+                        continue;
+                    }
+                    Command::Draw { .. } | Command::DrawIndexed { .. } => (false, false),
+                    Command::DispatchMesh { .. } | Command::DispatchMeshX { .. } => (false, true),
+                    Command::Dispatch { .. } => (true, false),
+                    _ => continue,
+                };
+                let ptr = state.pipeline;
+                let rect = !compute && !mesh && state.topology == RECTANGLES;
+                if ptr == 0 || !seen.insert((ptr, rect, compute, mesh)) {
+                    continue;
+                }
+                // SAFETY: the pointer was recorded from a live pipeline object of ours.
+                let Some(pd) = (unsafe { pipeline_data(ptr) }) else {
+                    continue;
+                };
+                // what `try_draw` and `try_dispatch` refuse before they ask for a pipeline
+                let fits = match compute {
+                    true => pd.graphics.is_none(),
+                    false => {
+                        pd.graphics.is_some() && pd.stages.iter().any(|s| s.name == "mesh") == mesh
+                    }
+                };
+                if fits {
+                    wanted.push((pd, rect));
+                }
+            }
+        }
+        if wanted.is_empty() || self.bindless().is_none() {
+            return;
+        }
+        if let Some(Some(bl)) = self.bindless.as_mut() {
+            self.pipelines.prefetch(bl, &mut self.samplers, &wanted);
+        }
     }
 
     pub(super) fn reset_list(&mut self) {

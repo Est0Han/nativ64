@@ -4,7 +4,9 @@
 //! and pick the pipeline layout, chunk 10b), the fixed state read by `pipeline_state`, the formats from the
 //! description, and dynamic rendering (no render pass).
 //!
-//! A pipeline is built at the first draw that uses it and cached by its serial with its outcome:
+//! A pipeline is built for the first submission that uses it (all of a submission's missing
+//! ones together, on several threads, before it is recorded; a variant for another target
+//! format at its draw) and cached by its serial with its outcome:
 //! `Built`, or `Failed(reason)` logged once, after which its draws are skipped. A pipeline is
 //! refused (with the reason) when it has an unsupported stage, reads
 //! an address the backend cannot translate, uses a logic op, dual-source blending without
@@ -38,15 +40,18 @@
 use super::bindless::{Bindless, Layouts};
 use super::format::{self, FormatInfo, FLAG_DEPTH_STENCIL, FLAG_RENDER_TARGET};
 use super::sampler::SamplerCache;
-use super::{log_once, profile, Gpu};
+use super::{log_once, parallel, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
 use crate::shader::io::{self, StageIo};
 use crate::shader::native::RootLayout;
+use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// A built pipeline and what a draw needs to know about it.
 #[derive(Clone)]
@@ -114,31 +119,71 @@ impl<'g> Pipelines<'g> {
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         self.map.entry(key).or_insert_with(|| {
             let _step = profile::step(profile::Step::Pipeline);
-            let t0 = std::time::Instant::now();
-            trace::begin(pd, rect, formats);
-            let built = build(gpu, bindless, samplers, pd, rect, formats);
-            trace::end(pd, t0.elapsed());
+            let t0 = Instant::now();
+            let shared = Mutex::new((bindless, samplers));
+            let job = Job {
+                pd,
+                rect,
+                injected: injected(pd.serial),
+            };
+            let built = compile(gpu, &layouts_of(&shared), &job, formats);
             profile::exec_add(profile::Exec::Pipelines, 1);
             profile::exec_since(profile::Exec::PipelineNs, t0);
-            match built {
-                Ok(b) => Outcome::Built(b),
-                Err(why) => {
-                    let kind = if rect { " as a rectangle list" } else { "" };
-                    let tag = if pd.stages.iter().any(|s| s.name == "amplification") {
-                        " [amplification+mesh]"
-                    } else if pd.stages.iter().any(|s| s.name == "mesh") {
-                        " [mesh]"
-                    } else {
-                        ""
-                    };
-                    log_once(format!(
-                        "pipeline {}{tag} is not replayed{kind}: {why}",
-                        pd.serial
-                    ));
-                    Outcome::Failed(why)
-                }
-            }
+            outcome(pd, rect, built)
         })
+    }
+
+    /// Builds together, on several threads, those of `wanted` (pipeline, rectangle variant;
+    /// the description's formats) that have no outcome yet, and returns when all have one.
+    /// Translation and the driver's compile run side by side; the pipeline layouts, which
+    /// the batch shares, are made one at a time.
+    pub fn prefetch(
+        &mut self,
+        bindless: &mut Bindless<'_>,
+        samplers: &mut SamplerCache<'_>,
+        wanted: &[(&PipelineData, bool)],
+    ) {
+        let gpu = self.gpu;
+        let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
+        let mut seen = HashSet::new();
+        let jobs: Vec<Job> = wanted
+            .iter()
+            .filter(|&&(pd, rect)| {
+                !self.map.contains_key(&key(pd, rect)) && seen.insert((pd.serial, rect))
+            })
+            .map(|&(pd, rect)| Job {
+                pd,
+                rect,
+                injected: injected(pd.serial),
+            })
+            .collect();
+        if jobs.is_empty() {
+            return;
+        }
+        let _step = profile::step(profile::Step::Pipeline);
+        let t0 = Instant::now();
+        // the trace names the one pipeline being built
+        let workers = if trace::enabled() {
+            1
+        } else {
+            parallel::workers()
+        };
+        let shared = Mutex::new((bindless, samplers));
+        let layouts = layouts_of(&shared);
+        let built = parallel::map(&jobs, workers, |job| compile(gpu, &layouts, job, &[]));
+        profile::exec_add(profile::Exec::Pipelines, jobs.len() as u64);
+        profile::exec_since(profile::Exec::PipelineNs, t0);
+        if t0.elapsed() >= profile::SLOW_EXECUTE {
+            eprintln!(
+                "nativ64-gpu: compiled {} pipelines on up to {workers} threads in {} ms",
+                jobs.len(),
+                t0.elapsed().as_millis()
+            );
+        }
+        for (job, built) in jobs.iter().zip(built) {
+            self.map
+                .insert(key(job.pd, job.rect), outcome(job.pd, job.rect, built));
+        }
     }
 
     /// How many pipelines were built (tests).
@@ -162,6 +207,70 @@ impl Drop for Pipelines<'_> {
     }
 }
 
+/// One pipeline to build.
+struct Job<'a> {
+    pd: &'a PipelineData,
+    rect: bool,
+    /// Taken on the replay thread: the tests' injected modules are its own.
+    injected: Option<Injected>,
+}
+
+/// Makes the pipeline layout of a list of static samplers, from any thread of a batch.
+type LayoutsOf<'a> = dyn Fn(&[SamplerDesc]) -> Result<Layouts, String> + Sync + 'a;
+
+fn layouts_of<'a, 'b, 'c, 'g, 'h>(
+    shared: &'a Mutex<(&'b mut Bindless<'g>, &'c mut SamplerCache<'h>)>,
+) -> impl Fn(&[SamplerDesc]) -> Result<Layouts, String> + Sync + use<'a, 'b, 'c, 'g, 'h> {
+    move |statics| {
+        let mut both = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let (bindless, samplers) = &mut *both;
+        bindless.layouts(statics, samplers)
+    }
+}
+
+/// Builds one job, traced and timed (any thread).
+fn compile(
+    gpu: &Gpu,
+    layouts: &LayoutsOf<'_>,
+    job: &Job<'_>,
+    formats: &[u32],
+) -> Result<Built, String> {
+    let t0 = Instant::now();
+    trace::begin(job.pd, job.rect, formats);
+    let built = build(
+        gpu,
+        layouts,
+        job.pd,
+        job.rect,
+        formats,
+        job.injected.as_ref(),
+    );
+    trace::end(job.pd, t0.elapsed());
+    built
+}
+
+/// What is kept of a build; a refusal is logged.
+fn outcome(pd: &PipelineData, rect: bool, built: Result<Built, String>) -> Outcome {
+    match built {
+        Ok(b) => Outcome::Built(b),
+        Err(why) => {
+            let kind = if rect { " as a rectangle list" } else { "" };
+            let tag = if pd.stages.iter().any(|s| s.name == "amplification") {
+                " [amplification+mesh]"
+            } else if pd.stages.iter().any(|s| s.name == "mesh") {
+                " [mesh]"
+            } else {
+                ""
+            };
+            log_once(format!(
+                "pipeline {}{tag} is not replayed{kind}: {why}",
+                pd.serial
+            ));
+            Outcome::Failed(why)
+        }
+    }
+}
+
 /// What a pipeline creation is doing, for one that never returns: `NATIV64_PIPELINE_TRACE=<dir>`
 /// keeps `<dir>/pending.txt` naming the pipeline being built (serial, stage blob hashes as
 /// `NATIV64_DUMP_SHADERS` names them, phase) and writes each module handed to the driver as
@@ -172,6 +281,10 @@ mod trace {
     use std::fmt::Write as _;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    pub fn enabled() -> bool {
+        dir().is_some()
+    }
 
     fn dir() -> Option<PathBuf> {
         std::env::var_os("NATIV64_PIPELINE_TRACE").map(PathBuf::from)
@@ -455,7 +568,10 @@ fn validate(words: &[u32], what: &str) {
     }
     let dir = std::env::temp_dir().join(format!("nativ64-spv-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join(format!("{what}-{:08x}.spv", words.len()));
+    // several compiles validate at once: a file of its own each
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = dir.join(format!("{what}-{:08x}-{n}.spv", words.len()));
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     if std::fs::write(&file, bytes).is_err() {
         return;
@@ -575,14 +691,14 @@ fn color_formats(g: &GraphicsState) -> Result<Vec<(u32, vk::Format)>, String> {
 
 fn build(
     gpu: &Gpu,
-    bindless: &mut Bindless<'_>,
-    samplers: &mut SamplerCache<'_>,
+    layouts_of: &LayoutsOf<'_>,
     pd: &PipelineData,
     rect: bool,
     formats: &[u32],
+    injected: Option<&Injected>,
 ) -> Result<Built, String> {
     let Some(g) = pd.graphics.as_ref() else {
-        return build_compute(gpu, bindless, samplers, pd);
+        return build_compute(gpu, layouts_of, pd, injected);
     };
     let varied;
     let g = if formats.is_empty() {
@@ -725,7 +841,7 @@ fn build(
             .adapt(&mut t.words, vk::ShaderStageFlags::FRAGMENT)?;
     }
     // the pair's static samplers: both stages carry the whole list
-    let layouts = bindless.layouts(&tv.samplers, samplers)?;
+    let layouts = layouts_of(&tv.samplers)?;
     let input = if mesh {
         Input {
             bindings: Vec::new(),
@@ -1001,7 +1117,6 @@ fn build(
 }
 
 /// A translated module and the layout rows of its program.
-#[cfg(test)]
 type Injected = (Vec<u32>, Vec<RootLayout>);
 
 #[cfg(test)]
@@ -1026,15 +1141,15 @@ fn injected(_serial: u64) -> Option<(Vec<u32>, Vec<RootLayout>)> {
 /// layout of its static samplers, the push constant being the root block's address.
 fn build_compute(
     gpu: &Gpu,
-    bindless: &mut Bindless<'_>,
-    samplers: &mut SamplerCache<'_>,
+    layouts_of: &LayoutsOf<'_>,
     pd: &PipelineData,
+    injected: Option<&Injected>,
 ) -> Result<Built, String> {
     if let Some(s) = pd.stages.iter().find(|s| s.name != "compute") {
         return Err(format!("a stage {} in a compute pipeline", s.name));
     }
-    let (mut words, static_samplers, rows) = match injected(pd.serial) {
-        Some((words, rows)) => (words, Vec::new(), rows),
+    let (mut words, static_samplers, rows) = match injected {
+        Some((words, rows)) => (words.clone(), Vec::new(), rows.clone()),
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
@@ -1049,7 +1164,7 @@ fn build_compute(
     };
     gpu.subgroups
         .adapt(&mut words, vk::ShaderStageFlags::COMPUTE)?;
-    let layouts = bindless.layouts(&static_samplers, samplers)?;
+    let layouts = layouts_of(&static_samplers)?;
     validate(&words, "compute");
     trace::driver(pd, &[("compute", &words)]);
     let d = &gpu.device;

@@ -509,6 +509,39 @@ mod tests {
     }
 
     #[test]
+    fn the_pipelines_a_submission_misses_are_built_before_it_is_recorded() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipes: Vec<_> = (0..24).map(|_| compute_pipeline(Some(WRITER))).collect();
+        let bad = compute_pipeline(None);
+        // two lists, each pipeline twice, one that cannot be built
+        let list: Vec<_> = pipes
+            .iter()
+            .chain([&bad])
+            .flat_map(|&p| dispatch(p, out, index, table))
+            .collect();
+        let lists = [list.clone(), list];
+        b.draw.prefetch_pipelines(&lists);
+        assert_eq!(
+            (b.draw.pipelines.len(), b.draw.pipelines.built()),
+            (25, 24),
+            "the injected modules reach the worker threads"
+        );
+        b.execute(&lists);
+        assert_eq!(
+            (b.stats.dispatched, b.stats.dispatch_skips.pipeline),
+            (48, 2),
+            "{:?}",
+            b.stats
+        );
+        assert_eq!(b.draw.pipelines.len(), 25);
+        assert_eq!(words_at(out, 2), [0xCAFE_0000, 0xCAFE_0001]);
+    }
+
+    #[test]
     fn compute_and_graphics_root_arguments_are_apart() {
         let mut gfx = RootArgs::default();
         let mut cs = RootArgs::compute();

@@ -546,6 +546,7 @@ impl<'g> VkBackend<'g> {
         let _step = super::profile::step(super::profile::Step::Record);
         let t_record = std::time::Instant::now();
         let tr = super::profile::start();
+        self.draw.prefetch_pipelines(lists);
         let r = gpu.submit_once(|d, cb| {
             for list in lists {
                 self.stats.lists += 1;
