@@ -1358,7 +1358,9 @@ it says otherwise.
      Fixed state parsed from `GraphicsState.raw` (description and stream forms, same reader
      as the formats): blend per target (independent or not, logic op refused), write masks,
      alpha-to-coverage, sample mask, rasterizer (fill, cull, front CCW, depth bias / clamp /
-     slope, depth clip → `depthClampEnable = !clip`, conservative refused), depth-stencil,
+     slope, depth clip → `depthClampEnable = !clip`, conservative → overestimation with
+     `VK_EXT_conservative_rasterization` (no extra size; refused without the extension;
+     **[unverified]** against the console's tier), depth-stencil,
      IB strip cut. Formats → dynamic rendering formats (`format::lookup`). Vertex input from
      `input_layout`: each element matched with the VS input of the same semantic name and
      index (ISG1 row = location), binding = input slot, rate per class / step rate (step
@@ -1430,7 +1432,8 @@ it says otherwise.
      address can be reused), not by `shader::note_pipeline`'s id. Fixed state comes from
      `pipeline_state::fixed_state` (both raw forms; absent subobjects default as in D3D12).
      Refused with a reason (logged once, draws skipped as `pipeline`): stages other than VS and
-     PS, compute, a blend logic operation, dual-source factors, conservative rasterization,
+     PS, compute, a blend logic operation, dual-source factors, conservative rasterization
+     (later: only without the extension),
      more than one sample, patch topology types, instance step rates above 1, vertex formats
      without a mapping, a stage that needs images or reads untranslated addresses. Static
      rather than dynamic: cull mode, front face (`FrontCounterClockwise` false is `CLOCKWISE`

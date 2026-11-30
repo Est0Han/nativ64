@@ -13,8 +13,8 @@
 use super::subgroup::Subgroups;
 use super::{instance, log_once, vk_try, Result, VkError};
 use ash::{
-    ext::external_memory_host, ext::memory_budget, ext::mesh_shader, khr, vk, Device, Entry,
-    Instance,
+    ext::conservative_rasterization, ext::external_memory_host, ext::memory_budget,
+    ext::mesh_shader, khr, vk, Device, Entry, Instance,
 };
 use std::sync::Mutex;
 
@@ -66,6 +66,9 @@ pub(super) struct Caps {
     pub float16: bool,
     /// Shared vec4 varying locations, capped at the translator's portable ceiling.
     pub varying_locations: u32,
+    /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
+    /// becomes overestimation.
+    pub conservative: bool,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -225,7 +228,7 @@ impl Gpu {
                         instance.get_physical_device_properties(phys).limits,
                     )
                 };
-                let caps = Caps {
+                let mut caps = Caps {
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
@@ -235,12 +238,17 @@ impl Gpu {
                     varying_locations: (limits.max_vertex_output_components / 4)
                         .min(limits.max_fragment_input_components / 4)
                         .min(32),
+                    conservative: false,
                 };
                 // SAFETY: a valid device of this instance.
-                let memory_budget = unsafe { instance.enumerate_device_extension_properties(phys) }
-                    .unwrap_or_default()
+                let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
+                    .unwrap_or_default();
+                let memory_budget = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME));
+                caps.conservative = have_exts
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
@@ -401,6 +409,12 @@ impl Gpu {
             .any(|e| e.extension_name_as_c_str() == Ok(memory_budget::NAME))
         {
             exts.push(memory_budget::NAME.as_ptr());
+        }
+        if have
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME))
+        {
+            exts.push(conservative_rasterization::NAME.as_ptr());
         }
         let reconverge = Subgroups::query(instance, phys).max_reconvergence;
         if reconverge {

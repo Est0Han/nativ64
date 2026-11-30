@@ -8,7 +8,8 @@
 //! `Built`, or `Failed(reason)` logged once, after which its draws are skipped. A pipeline is
 //! refused (with the reason) when it has an unsupported stage, reads
 //! an address the backend cannot translate, uses a logic op, dual-source blending, conservative
-//! rasterization, multisampling, a patch or adjacency topology, an instance step rate above 1,
+//! rasterization without `VK_EXT_conservative_rasterization` (with it: overestimation),
+//! multisampling, a patch or adjacency topology, an instance step rate above 1,
 //! or a format with no Vulkan mapping. A rectangle list (list topology 17) uses a second variant
 //! of the pipeline with a geometry stage made from the vertex outputs (`spirv::rect`).
 //! Set `NATIV64_SHADER_VALIDATE` to have every module run through `spirv-val` (a failure is logged; the pipeline is still built).
@@ -581,7 +582,7 @@ fn build(
     }
     let vs_bytes = stage(pd, producer).ok_or("no vertex or mesh stage")?;
     let fixed = fixed_state(g)?;
-    check_fixed(&fixed, g)?;
+    check_fixed(&fixed, g, gpu.caps.conservative)?;
     let vs = parse_stage(vs_bytes, producer)?;
     let vio = io::stage_io(&vs, &[], None).ok_or("the producer stage has no I/O")?;
     match (&vio, support) {
@@ -861,6 +862,15 @@ fn build(
             .depth_bias_constant_factor(fixed.depth_bias as f32)
             .depth_bias_slope_factor(fixed.slope_bias)
             .line_width(1.0);
+        // D3D12 conservative rasterization (tier 1: a pixel any part of which the primitive
+        // covers) is overestimation by the device's own uncertainty, no extra size
+        let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
+            .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+        let rs = if fixed.conservative {
+            rs.push_next(&mut conservative)
+        } else {
+            rs
+        };
         let mask = [fixed.sample_mask];
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1)
@@ -1039,9 +1049,9 @@ fn build_compute(
 }
 
 /// The state the backend refuses rather than approximates.
-fn check_fixed(f: &FixedState, g: &GraphicsState) -> Result<(), String> {
-    if f.conservative {
-        return Err("conservative rasterization".into());
+fn check_fixed(f: &FixedState, g: &GraphicsState, conservative: bool) -> Result<(), String> {
+    if f.conservative && !conservative {
+        return Err("conservative rasterization without VK_EXT_conservative_rasterization".into());
     }
     if g.sample_count > 1 {
         return Err(format!("{} samples per pixel", g.sample_count));
