@@ -364,6 +364,39 @@ pub extern "win64" fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> H
     hr
 }
 
+/// `XAsyncRun(block, work)`: runs `work(block)` once on the block's work port; its return value
+/// is the call's result, with no payload.
+pub extern "win64" fn XAsyncRun(
+    block: *mut AsyncBlock,
+    work: Option<extern "win64" fn(*mut AsyncBlock) -> HRESULT>,
+) -> HRESULT {
+    static IDENTITY: u8 = 0;
+    extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        // SAFETY: valid provider data.
+        let data = unsafe { &*data };
+        match op {
+            OP_BEGIN => XAsyncSchedule(data.block, 0),
+            OP_DO_WORK => {
+                // SAFETY: the context is the `work` pointer `XAsyncRun` was given.
+                let work: extern "win64" fn(*mut AsyncBlock) -> HRESULT =
+                    unsafe { std::mem::transmute(data.context) };
+                work(data.block)
+            }
+            _ => S_OK,
+        }
+    }
+    let Some(work) = work else {
+        return E_INVALIDARG;
+    };
+    XAsyncBegin(
+        block,
+        work as *mut c_void,
+        (&raw const IDENTITY).cast(),
+        std::ptr::null(),
+        Some(provider),
+    )
+}
+
 /// Records the result (the first completion wins), wakes waiters and queues the block's
 /// completion routine on its completion port.
 pub extern "win64" fn XAsyncComplete(
@@ -671,6 +704,13 @@ extern "win64" fn m_begin(
 extern "win64" fn m_schedule(_: This, b: *mut AsyncBlock, delay: u32) -> HRESULT {
     XAsyncSchedule(b, delay)
 }
+extern "win64" fn m_run(
+    _: This,
+    b: *mut AsyncBlock,
+    work: Option<extern "win64" fn(*mut AsyncBlock) -> HRESULT>,
+) -> HRESULT {
+    XAsyncRun(b, work)
+}
 extern "win64" fn m_complete(_: This, b: *mut AsyncBlock, hr: HRESULT, size: usize) {
     XAsyncComplete(b, hr, size)
 }
@@ -750,7 +790,7 @@ static VTBL: Table<SLOTS> = table!(SLOTS;
     m_get_status,        // 3 XAsyncGetStatus
     m_get_result_size,   // 4
     m_cancel,            // 5
-    t::<6>(),            // XAsyncRun
+    m_run,               // 6 XAsyncRun
     m_begin,             // 7
     t::<8>(),            // (unknown)
     m_schedule,          // 9
@@ -944,6 +984,38 @@ mod tests {
             }
             _ => S_OK,
         }
+    }
+
+    #[test]
+    fn run_executes_the_work_once_and_returns_its_result() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "win64" fn work(_: *mut AsyncBlock) -> HRESULT {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            S_OK
+        }
+        extern "win64" fn failing(_: *mut AsyncBlock) -> HRESULT {
+            E_ABORT
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = block(q);
+        assert_eq!(XAsyncRun(&mut b, None), E_INVALIDARG);
+        assert_eq!(XAsyncRun(&mut b, Some(work)), S_OK);
+        assert_eq!(XAsyncGetStatus(&mut b, false), E_PENDING);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(XAsyncGetStatus(&mut b, true), S_OK);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        let mut used = 7;
+        assert_eq!(
+            XAsyncGetResult(&mut b, std::ptr::null(), 0, std::ptr::null_mut(), &mut used),
+            S_OK
+        );
+        assert_eq!(used, 0);
+        let mut f = block(q);
+        assert_eq!(XAsyncRun(&mut f, Some(failing)), S_OK);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(XAsyncGetStatus(&mut f, true), E_ABORT);
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]
