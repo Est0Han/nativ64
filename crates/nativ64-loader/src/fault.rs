@@ -14,6 +14,20 @@ static DLL_NAME: [[AtomicU8; NAME_LEN]; MAX_DLLS] =
 const ALT_STACK: usize = 64 * 1024;
 /// `NATIV64_NO_SEH=1`: faults are reported, not turned into guest exceptions.
 static NO_SEH: AtomicBool = AtomicBool::new(false);
+/// `NATIV64_FATAL_CORE=1`: a fatal report ends in `abort` (core dump) instead of exit 139.
+static FATAL_CORE: AtomicBool = AtomicBool::new(false);
+
+/// Ends the process after a fatal report. Async-signal-safe.
+fn die() -> ! {
+    // SAFETY: `signal`, `abort` and `_exit` are all async-signal-safe.
+    unsafe {
+        if FATAL_CORE.load(Ordering::Relaxed) {
+            libc::signal(libc::SIGABRT, libc::SIG_DFL);
+            libc::abort()
+        }
+        libc::_exit(139)
+    }
+}
 
 struct Buf {
     b: [u8; 1024],
@@ -134,7 +148,7 @@ fn report_unhandled(rec: *const nativ64::seh::ExceptionRecord) {
     ));
     say_location(r.address as u64);
     say(format_args!("\n"));
-    unsafe { libc::_exit(139) }
+    die()
 }
 
 const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
@@ -275,7 +289,7 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_vo
     let rsp = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RSP as usize] as u64 };
     say_host_frames(rip, rsp);
     say(format_args!("\n"));
-    unsafe { libc::_exit(139) }
+    die()
 }
 
 extern "C" fn on_alarm(_: i32) {
@@ -298,6 +312,10 @@ pub fn install(base: u64, size: usize) {
     IMAGE_SIZE.store(size, Ordering::Relaxed);
     NO_SEH.store(
         std::env::var_os("NATIV64_NO_SEH").is_some_and(|v| v != "0" && !v.is_empty()),
+        Ordering::Relaxed,
+    );
+    FATAL_CORE.store(
+        std::env::var_os("NATIV64_FATAL_CORE").is_some_and(|v| v != "0" && !v.is_empty()),
         Ordering::Relaxed,
     );
     nativ64::seh::set_fatal_hook(report_unhandled);
@@ -938,6 +956,36 @@ fn in_guest_code(rip: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fatal_report_exits_139_or_dumps_core_on_request() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "NATIV64_TEST_FATAL_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            // No core file from the test itself.
+            let none = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: limits and dump flag of this short-lived child process only.
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                libc::prctl(libc::PR_SET_DUMPABLE, 0);
+            }
+            FATAL_CORE.store(mode == "core", Ordering::Relaxed);
+            die();
+        }
+        let run = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["fatal_report_exits_139_or_dumps_core_on_request"])
+                .env(CHILD, mode)
+                .output()
+                .unwrap()
+                .status
+        };
+        assert_eq!(run("exit").code(), Some(139));
+        assert_eq!(run("core").signal(), Some(libc::SIGABRT));
+    }
 
     #[test]
     fn alternate_stacks_are_freed_at_thread_exit() {

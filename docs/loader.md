@@ -66,7 +66,10 @@ executable without any compatibility layer, and runs its entry point.
 `--timeout SECONDS` (default 20, 0 = none) prints `nativ64: timeout` and exits 124. A
 SIGSEGV/SIGILL/SIGBUS/SIGFPE/SIGTRAP (an `int3`) in guest code (handled on a sigaltstack, see `fault.rs`) prints the
 signal, fault address, RIP and `image+0xOFFSET` when RIP is inside the image, then exits 139. In guest code (and `NATIV64_NO_SEH` unset) the fault first becomes a Windows exception
-(docs/seh.md); only an unhandled one prints that report. A
+(docs/seh.md); only an unhandled one prints that report. An unhandled exception prints
+`nativ64: backtrace ...` and `nativ64: fatal exception ...` and also exits 139 (a log filter must keep
+`fatal`). `NATIV64_FATAL_CORE=1` ends either report with `abort` instead, so that the host keeps a
+core dump of the faulting state. A
 trap stub aborts (SIGABRT). Each guest thread, including its main thread, owns a 64 KiB
 alternate signal stack through a TLS guard. At thread exit the guard disables the stack
 before unmapping it; repeated setup calls reuse the same stack.
