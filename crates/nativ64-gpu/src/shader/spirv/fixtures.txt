@@ -615,3 +615,25 @@ fcff85bf	s_cbranch_scc1 -4
 080380f102046000	image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
 280380f101046000	image_get_lod v[4:5], v[1:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D_ARRAY
 080280f102046000	image_get_lod v4, v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D
+0a333cf00008040001000000	image_atomic_swap v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3f40f00008040001000000	image_atomic_cmpswap v[8:11], [v0, v1], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D unorm glc
+0a3344f00008040001000000	image_atomic_add v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3348f00008040001000000	image_atomic_sub v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3354f00008040001000000	image_atomic_umin v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a335cf00008040001000000	image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3360f00008040001000000	image_atomic_and v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3364f00008040001000000	image_atomic_or v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a3368f00008040001000000	image_atomic_xor v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc
+0a133cf00008040002000000	image_atomic_swap v[8:9], [v0, v2], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+0a133cf00008040003000000	image_atomic_swap v[8:9], [v0, v3], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+0a133cf00008040004000000	image_atomic_swap v[8:9], [v0, v4], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+8402044a	v_add_nc_u32 v2, 4, v1
+8802064a	v_add_nc_u32 v3, 8, v1
+8c02084a	v_add_nc_u32 v4, 12, v1
+ff02107e20010000	v_mov_b32 v8, 0x120
+8102127e	v_mov_b32 v9, 1
+8802127e	v_mov_b32 v9, 8
+ff02107e0df0feca	v_mov_b32 v8, 0xcafef00d
+ff02127eefbeadde	v_mov_b32 v9, 0xdeadbeef
+ff02147e19010000	v_mov_b32 v10, 0x119
+8b02167e	v_mov_b32 v11, 11

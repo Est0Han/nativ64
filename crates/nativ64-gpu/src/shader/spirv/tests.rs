@@ -4691,11 +4691,54 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_64_bit_image_atomic_goes_through_the_r64_view_of_binding_3() {
+        for (op, regs, dmask) in [
+            ("swap", "v[8:9]", 3),
+            ("add", "v[8:9]", 3),
+            ("sub", "v[8:9]", 3),
+            ("umin", "v[8:9]", 3),
+            ("umax", "v[8:9]", 3),
+            ("and", "v[8:9]", 3),
+            ("or", "v[8:9]", 3),
+            ("xor", "v[8:9]", 3),
+            ("cmpswap", "v[8:11]", 15),
+        ] {
+            let line = format!(
+                "image_atomic_{op} {regs}, [v0, v1], s[16:23] dmask:{dmask:#x} dim:SQ_RSRC_IMG_2D unorm glc"
+            );
+            let line: &'static str = Box::leak(line.into_boxed_str());
+            let t = translate_full(&cs_image_copy(&[line]), None);
+            let w = &t.words;
+            assert_eq!(count_op(w, OP_IMAGE_TEXEL_POINTER), 1, "{op}");
+            // OpTypeImage %ulong 2D, non-arrayed, storage, R64ui; binding 3
+            assert!(
+                insts(w)
+                    .iter()
+                    .any(|(o, a)| *o == 25 && a[3..] == [0, 0, 0, 2, 40]),
+                "{op}"
+            );
+            assert_eq!(count(w, BINDING, &[3]), 1, "{op}");
+            // Int64ImageEXT (5016) and Int64Atomics (12)
+            let caps: Vec<u32> = insts(w)
+                .iter()
+                .filter(|(o, _)| *o == 17)
+                .map(|(_, a)| a[0])
+                .collect();
+            assert!(caps.contains(&5016) && caps.contains(&12), "{op}: {caps:?}");
+        }
+    }
+
+    #[test]
     fn unsupported_image_atomics_are_refused_by_name() {
-        // 64-bit
-        let (_, op) = refused_cs(&cs_image_copy(&[
+        // 64-bit, on a host without `shaderImageInt64Atomics`
+        let p = cs_image_copy(&[
             "image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
-        ]));
+        ]);
+        let host = crate::shader::spirv::Host { image_int64: false };
+        let op = match io::translate_stage_on(&p, &[], None, 64, host) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => u.op,
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        };
         assert!(op.contains("64-bit image_atomic_umax"), "{op}");
         // signed: the table's refusal
         let (chunk, op) = refused_cs(&cs_image_copy(&[
@@ -5193,6 +5236,7 @@ pub(crate) mod stage {
                 three_d: false,
                 extent: [2, 2, 1],
                 texels: src.clone(),
+                wide: false,
             },
             StageImage {
                 index: 3,
@@ -5200,6 +5244,7 @@ pub(crate) mod stage {
                 three_d: true,
                 extent: [4, 4, 2],
                 texels: vec![-1.0; 4 * 4 * 4 * 2],
+                wide: false,
             },
         ];
         let (_, back) = g
@@ -5212,6 +5257,105 @@ pub(crate) mod stage {
         }
         // the second slice is untouched
         assert!(back[1][64..].iter().all(|&v| v == -1.0));
+    }
+
+    #[test]
+    fn dispatch_runs_64_bit_image_atomics_through_the_r64_view() {
+        let Some(g) = device() else { return };
+        if !g.image_int64 {
+            eprintln!("skipped: no shaderImageInt64Atomics on this device");
+            return;
+        }
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Each lane (x, y) of the 4x4 group works on texel (x, y) of an R32G32_UINT image:
+        // add (a carry from the low dword), umax (decided by the high dword) and cmpswap
+        // (matching one lane), each with glc; the old value is swapped into the rows 4.. 15.
+        let lines = [
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[16:23], s[2:3], 0x20",
+            "s_waitcnt lgkmcnt(0)",
+            "v_add_nc_u32 v2, 4, v1",
+            "v_add_nc_u32 v3, 8, v1",
+            "v_add_nc_u32 v4, 12, v1",
+            "v_mov_b32 v8, 0x120",
+            "v_mov_b32 v9, 1",
+            "image_atomic_add v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            "s_waitcnt vmcnt(0)",
+            "image_atomic_swap v[8:9], [v0, v2], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+            "v_mov_b32 v8, 0",
+            "v_mov_b32 v9, 8",
+            "image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            "s_waitcnt vmcnt(0)",
+            "image_atomic_swap v[8:9], [v0, v3], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+            "v_mov_b32 v8, 0xcafef00d",
+            "v_mov_b32 v9, 0xdeadbeef",
+            "v_mov_b32 v10, 0x119",
+            "v_mov_b32 v11, 11",
+            "image_atomic_cmpswap v[8:11], [v0, v1], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D unorm glc",
+            "s_waitcnt vmcnt(0)",
+            "image_atomic_swap v[8:9], [v0, v4], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+        ];
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [4, 4, 1]);
+        c.table = Some(5);
+        c.used = vec![(3, 8, 5)];
+        let t = translate_full(&cs_blob(&lines, &c), None);
+        let magic = u32::from_le_bytes(*b"nVEW");
+        let mut table = vec![0u32; 16];
+        table[8] = magic;
+        table[9] = 3;
+        // texel k = 4 y + x starts at k * 0x1_0000_0001 + 0xffff_fff0: the add carries
+        // texel 5 is the odd one: after the add its low dword matches the cmpswap's compare
+        // value (0x119) but its high dword (12, not 11) does not, so a compare of the low
+        // dword alone would swap it
+        let start = |k: u64| match k {
+            5 => 10 << 32 | 0xffff_fff9,
+            _ => k * 0x1_0000_0001 + 0xffff_fff0,
+        };
+        let mut texels = vec![f32::from_bits(0); 4 * 16 * 2];
+        for k in 0..16u64 {
+            texels[2 * k as usize] = f32::from_bits(start(k) as u32);
+            texels[2 * k as usize + 1] = f32::from_bits((start(k) >> 32) as u32);
+        }
+        let images = [StageImage {
+            index: 3,
+            storage: true,
+            three_d: false,
+            extent: [4, 16, 1],
+            texels,
+            wide: true,
+        }];
+        let (_, back) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[(5, table)], &images, 1)
+            .unwrap();
+        let got = |k: usize| {
+            u64::from(back[0][2 * k].to_bits()) | u64::from(back[0][2 * k + 1].to_bits()) << 32
+        };
+        for k in 0..16u64 {
+            let x = start(k);
+            let added = x.wrapping_add(0x1_0000_0120);
+            let maxed = added.max(8 << 32);
+            let swapped = if maxed == 0xb_0000_0119 {
+                0xdead_beef_cafe_f00d
+            } else {
+                maxed
+            };
+            assert_eq!(got(k as usize), swapped, "texel {k}");
+            assert_eq!(got(16 + k as usize), x, "old value of the add, texel {k}");
+            assert_eq!(
+                got(32 + k as usize),
+                added,
+                "old value of the umax, texel {k}"
+            );
+            assert_eq!(
+                got(48 + k as usize),
+                maxed,
+                "old value of the cmpswap, texel {k}"
+            );
+        }
+        // the compare matched one texel only; texel 5 matched on the low dword alone
+        assert_eq!(got(9), 0xdead_beef_cafe_f00d);
+        assert_eq!(got(5), 12 << 32 | 0x119);
     }
 
     #[test]
@@ -5233,6 +5377,7 @@ pub(crate) mod stage {
                 three_d: false,
                 extent: [2, 2, 1],
                 texels: null.clone(),
+                wide: false,
             },
             StageImage {
                 index: 3,
@@ -5240,6 +5385,7 @@ pub(crate) mod stage {
                 three_d: true,
                 extent: [4, 4, 2],
                 texels: vec![-1.0; 4 * 4 * 4 * 2],
+                wide: false,
             },
         ];
         let (_, back) = g

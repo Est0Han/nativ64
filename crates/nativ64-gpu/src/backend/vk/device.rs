@@ -18,6 +18,33 @@ use ash::{
 };
 use std::sync::Mutex;
 
+/// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
+/// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
+/// `R32G32_UINT` resources, seen through `R64_UINT` views).
+fn image_int64(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    if !have
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME))
+    {
+        return false;
+    }
+    let mut f = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f);
+    // SAFETY: a query on a physical device of this instance.
+    let fmt = unsafe {
+        instance.get_physical_device_features2(phys, &mut f2);
+        instance.get_physical_device_format_properties(phys, vk::Format::R64_UINT)
+    };
+    f.shader_image_int64_atomics != 0
+        && fmt.optimal_tiling_features.contains(
+            vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC,
+        )
+}
+
 pub struct Gpu {
     pub(super) device: Device,
     pub(super) ext_host: external_memory_host::Device,
@@ -69,6 +96,9 @@ pub(super) struct Caps {
     /// `VK_EXT_conservative_rasterization` is enabled: D3D12's conservative rasterization
     /// becomes overestimation.
     pub conservative: bool,
+    /// `VK_EXT_shader_image_atomic_int64` is enabled and `R64_UINT` is an atomic storage
+    /// image: 64-bit image atomics go through binding 3 of the bindless set.
+    pub image_int64: bool,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -193,6 +223,13 @@ fn type_rank(t: vk::PhysicalDeviceType) -> u32 {
 }
 
 impl Gpu {
+    /// What this device offers the shader translator.
+    pub fn host(&self) -> crate::shader::spirv::Host {
+        crate::shader::spirv::Host {
+            image_int64: self.caps.image_int64,
+        }
+    }
+
     /// Open the best device, honouring the `NATIV64_GPU` environment variable.
     pub fn open() -> Result<Gpu> {
         Gpu::open_with(std::env::var("NATIV64_GPU").ok().as_deref())
@@ -239,6 +276,7 @@ impl Gpu {
                         .min(limits.max_fragment_input_components / 4)
                         .min(32),
                     conservative: false,
+                    image_int64: false,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -249,6 +287,7 @@ impl Gpu {
                 caps.conservative = have_exts
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
+                caps.image_int64 = image_int64(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
                     .map(|support| (mesh_shader::Device::new(&instance, &device), support));
@@ -424,6 +463,12 @@ impl Gpu {
             .shader_maximal_reconvergence(true);
         let (fault_exts, device_fault) = super::fault::extensions(&have);
         exts.extend(fault_exts.iter().map(|n| n.as_ptr()));
+        let int64 = image_int64(instance, phys, &have);
+        if int64 {
+            exts.push(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME.as_ptr());
+        }
+        let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(true);
         let mut df = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
@@ -440,6 +485,9 @@ impl Gpu {
         }
         if device_fault {
             info = info.push_next(&mut df);
+        }
+        if int64 {
+            info = info.push_next(&mut ia64);
         }
         // SAFETY: `info` and its pointees outlive the call.
         let device = vk_try("vkCreateDevice", unsafe {

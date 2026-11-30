@@ -14,7 +14,7 @@ use super::ir::{self, EntryRegs, IrError, PS_INPUT_DWORDS};
 use super::native::{PsInput, Record, StageData, VsInput, VsOutput};
 use super::resource::Translated;
 use super::spirv::rect::RectInterface;
-use super::spirv::{self, SpirvError};
+use super::spirv::{self, Host, SpirvError};
 use super::structure::{self, StructError};
 use super::ParsedShader;
 
@@ -794,6 +794,17 @@ pub fn translate_stage(
     link: Option<&Link>,
     subgroup_size: u32,
 ) -> Result<Translated, StageError> {
+    translate_stage_on(p, targets, link, subgroup_size, Host::default())
+}
+
+/// `translate_stage` for a host that may lack what the default one has (`Host`).
+pub fn translate_stage_on(
+    p: &ParsedShader,
+    targets: &[u32],
+    link: Option<&Link>,
+    subgroup_size: u32,
+    host: Host,
+) -> Result<Translated, StageError> {
     if let Some(why) = link.and_then(|l| l.refusal.as_ref()) {
         return Err(StageError::Spirv(SpirvError::Unsupported(
             spirv::Unsupported {
@@ -814,7 +825,7 @@ pub fn translate_stage(
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
     st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
         .map_err(StageError::Spirv)?;
-    spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
+    spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 
 /// Translates a VS+PS (or mesh+PS) pair with the locations they share. The static samplers are one list
@@ -826,9 +837,20 @@ pub fn translate_pair(
     targets: &[u32],
     subgroup_size: u32,
 ) -> Result<(Translated, Translated), StageError> {
+    translate_pair_on(vs, ps, targets, subgroup_size, Host::default())
+}
+
+/// `translate_pair` for a host that may lack what the default one has (`Host`).
+pub fn translate_pair_on(
+    vs: &ParsedShader,
+    ps: &ParsedShader,
+    targets: &[u32],
+    subgroup_size: u32,
+    host: Host,
+) -> Result<(Translated, Translated), StageError> {
     let l = link(vs, ps);
-    let mut v = translate_stage(vs, targets, Some(&l), subgroup_size)?;
-    let mut p = translate_stage(ps, targets, Some(&l), subgroup_size)?;
+    let mut v = translate_stage_on(vs, targets, Some(&l), subgroup_size, host)?;
+    let mut p = translate_stage_on(ps, targets, Some(&l), subgroup_size, host)?;
     let mut shared = v.samplers.clone();
     let renumber: Vec<u32> = p
         .samplers

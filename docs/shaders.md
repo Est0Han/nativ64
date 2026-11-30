@@ -1133,7 +1133,8 @@ it says otherwise.
      image, 3 sampler), u32 dxgi format, u64 address, u32 size bytes (0xffffffff unbounded),
      u32 stride, u32 0, u32 0}`; only buffers read it. Images and samplers need no record:
      `textures[index]`, `samplers[index]` (set 0: binding 0 sampled images, binding 1 storage
-     images, binding 2 samplers; one variable per (dim, sampled type) aliasing the binding).
+     images, binding 2 samplers, binding 3 the `R64_UINT` views of the 64-bit image atomics;
+     one variable per (dim, sampled type) aliasing the binding).
      Static (Code) samplers: set 1, binding k = k-th distinct description, listed in the
      translation output for the backend to create as immutable samplers.
    * Bounds: `s_buffer_load*` and MUBUF reads past `size` (Loaded) or `num_records` (Built,
@@ -1769,9 +1770,21 @@ it says otherwise.
      view of binding 1 per dim with sampled type u32 and format `R32ui` (Vulkan requires a
      32-bit integer format for image atomics); cmpswap data = {new, compared}; glc returns the
      old value. The slot is a UAV: a used row of another kind is refused, no row (vertex and
-     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. Refused:
-     64-bit atomics (dmask twice the data, `R64ui` and `shaderImageInt64Atomics` needed: corpus
-     ps `image_atomic_umax` dmask 0x3), signed min/max (an `R32i` view), inc/dec (wrapping, no
+     pixel programs, run-time slots) is taken as one, since only a UAV takes an atomic. 64-bit
+     atomics (dmask twice the data dwords; D3D12 has no R64 format, they run on `R32G32_UINT`
+     or `R32G32_SINT` resources) → the same ops on `atomic64_images[]`, set 0 **binding 3**: an
+     `R64_UINT` view (usage narrowed to `STORAGE`) of the same image, sampled type u64, format
+     `R64ui` (`Int64`, `Int64Atomics`, `Int64ImageEXT`, `SPV_EXT_shader_image_int64`); data
+     = `OpBitcast` of uvec2(low, high), cmpswap {new, compared} as dword pairs, glc returns
+     the old value as two dwords. The low dword is the first data VGPR. It needs
+     `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`, set into the translator by
+     `spirv::set_image_int64`, default on for the tools); without it the form stays refused
+     (`a 64-bit image_atomic_*`). Binding 3 holds, per registry index, the `R64_UINT` view of an
+     unordered view whose Vulkan format is `R32G32_UINT` or `R32G32_SINT` (made at the first
+     descriptor write, cached on the image) and a 1x1 `R64_UINT` storage hole everywhere else.
+     Binding 3 and the sampler bindings double the descriptor counts of one set: the per-stage
+     and per-set storage and sampler limits are halved (`n` = 524272 on the RTX 2070).
+     Refused: signed min/max (an `R32i` view), inc/dec (wrapping, no
      SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
      (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
      `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:

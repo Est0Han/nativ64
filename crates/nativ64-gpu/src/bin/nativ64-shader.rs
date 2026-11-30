@@ -1122,7 +1122,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             st.exchange = wave.unwrap_or_default();
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
-                    .and_then(|()| spirv::translate_io(&func, &st, io))
+                    .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
                     .map(|t| t.words),
                 None => spirv::translate(&func, &st).map(|p| p.words),
             };

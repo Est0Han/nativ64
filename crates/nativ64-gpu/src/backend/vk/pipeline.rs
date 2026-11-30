@@ -603,8 +603,9 @@ fn build(
             }
             // The current translator has no amplification record/I/O. Keep its refusal
             // explicit; never substitute a compute shader for a TaskEXT entry point.
-            let translated = io::translate_stage(&shader, &[], None, gpu.subgroups.size)
-                .map_err(|e| format!("amplification translation: {e}"))?;
+            let translated =
+                io::translate_stage_on(&shader, &[], None, gpu.subgroups.size, gpu.host())
+                    .map_err(|e| format!("amplification translation: {e}"))?;
             Some((shader, translated))
         }
         None => None,
@@ -622,12 +623,14 @@ fn build(
                     s.varying_locations.min(gpu.caps.varying_locations)
                 }))
                 .map_err(|e| e.to_string())?;
-            let (a, b) = io::translate_pair(&vs, ps, &g.target_formats, gpu.subgroups.size)
-                .map_err(|e| e.to_string())?;
+            let (a, b) =
+                io::translate_pair_on(&vs, ps, &g.target_formats, gpu.subgroups.size, gpu.host())
+                    .map_err(|e| e.to_string())?;
             (a, Some(b))
         }
         None => (
-            io::translate_stage(&vs, &[], None, gpu.subgroups.size).map_err(|e| e.to_string())?,
+            io::translate_stage_on(&vs, &[], None, gpu.subgroups.size, gpu.host())
+                .map_err(|e| e.to_string())?,
             None,
         ),
     };
@@ -998,7 +1001,7 @@ fn build_compute(
         None => {
             let bytes = stage(pd, "compute").ok_or("no compute stage")?;
             let cs = parse_stage(bytes, "compute")?;
-            let t = io::translate_stage(&cs, &[], None, gpu.subgroups.size)
+            let t = io::translate_stage_on(&cs, &[], None, gpu.subgroups.size, gpu.host())
                 .map_err(|e| e.to_string())?;
             if t.memory_addresses {
                 return Err("a stage that reads memory through an address it loaded".into());

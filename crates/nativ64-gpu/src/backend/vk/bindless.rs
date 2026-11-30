@@ -195,13 +195,23 @@ impl<'g> Bindless<'g> {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
             gpu.instance
                 .get_physical_device_properties2(gpu.phys, &mut p2);
-            let n = [
-                p12.max_per_stage_descriptor_update_after_bind_sampled_images,
+            // Two storage bindings (1: the views, 3: their `R64_UINT` twins for the 64-bit
+            // atomics) and two sampler ones (2: plain, 4: the comparison variants for the
+            // depth compares) count against one limit each: those limits are halved.
+            let shared = [
                 p12.max_per_stage_descriptor_update_after_bind_storage_images,
                 p12.max_per_stage_descriptor_update_after_bind_samplers,
-                p12.max_descriptor_set_update_after_bind_sampled_images,
                 p12.max_descriptor_set_update_after_bind_storage_images,
                 p12.max_descriptor_set_update_after_bind_samplers,
+            ]
+            .into_iter()
+            .map(|l| l / 2)
+            .min()
+            .unwrap_or(0);
+            let n = [
+                p12.max_per_stage_descriptor_update_after_bind_sampled_images,
+                p12.max_descriptor_set_update_after_bind_sampled_images,
+                shared,
             ]
             .into_iter()
             .min()
@@ -218,6 +228,8 @@ impl<'g> Bindless<'g> {
                 vk::DescriptorType::SAMPLED_IMAGE,
                 vk::DescriptorType::STORAGE_IMAGE,
                 vk::DescriptorType::SAMPLER,
+                // the `R64_UINT` views of the storage images (64-bit atomics)
+                vk::DescriptorType::STORAGE_IMAGE,
             ];
             let bindings: Vec<_> = kinds
                 .iter()
@@ -231,7 +243,7 @@ impl<'g> Bindless<'g> {
                 })
                 .collect();
             let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
+                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 4];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = vk_try(

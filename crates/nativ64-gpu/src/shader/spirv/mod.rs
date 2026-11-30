@@ -12,7 +12,7 @@ pub mod emit;
 pub mod rect;
 
 pub use alu::Unsupported;
-pub use emit::{translate, translate_io, Probe, SpirvError};
+pub use emit::{translate, translate_io, Host, Probe, SpirvError};
 
 #[cfg(test)]
 mod gpu;

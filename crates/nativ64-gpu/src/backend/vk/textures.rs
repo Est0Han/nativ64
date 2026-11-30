@@ -129,6 +129,8 @@ pub(super) struct TexState {
     bound: Vec<vk::ImageView>,
     /// The same for binding 1 (storage images).
     bound1: Vec<vk::ImageView>,
+    /// The same for binding 3 (the `R64_UINT` views of the 64-bit atomics).
+    bound3: Vec<vk::ImageView>,
     /// The resources and placed images with a view.
     sources: Vec<usize>,
     source_set: HashSet<usize>,
@@ -143,6 +145,9 @@ pub(super) struct TexState {
     pub(super) ring: super::staging::StagingRing,
     /// The storage image of binding 1's holes.
     hole_storage: Option<Hole>,
+    /// The `R64_UINT` storage image of binding 3's holes (made when the device takes 64-bit
+    /// image atomics).
+    hole_atomic64: Option<Hole>,
     /// While the textures are synced in passes: an upload stops once `staged` reaches the cap
     /// (`UPLOAD_CAP`, or `cap` when set), leaves the rest for the next pass and sets `more`.
     pub(super) capped: bool,
@@ -217,9 +222,13 @@ impl TexState {
 
     /// Destroys the hole image; the queue is idle.
     pub(super) fn destroy(&mut self, d: &Device) {
-        for h in [self.hole.take(), self.hole_storage.take()]
-            .into_iter()
-            .flatten()
+        for h in [
+            self.hole.take(),
+            self.hole_storage.take(),
+            self.hole_atomic64.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             // SAFETY: made by `hole`; the queue is idle when the backend drops.
             unsafe {
@@ -424,6 +433,26 @@ const STORAGE_KEY: u32 = 1 << 31;
 /// image. One mip; a 3D view is the whole mip (a range of depth slices is not applied:
 /// logged). None when the image has no storage usage or the format has no storage view.
 fn storage_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
+    storage_view_of_format(gpu, t, desc, false)
+}
+
+/// The `R64_UINT` twin of the storage view of `t` that `desc` describes, for the 64-bit image
+/// atomics (binding 3): only of an `R32G32_UINT` or `R32G32_SINT` view, the 64-bit typed
+/// atomics of D3D12 running on those. Its usage is narrowed to `STORAGE` (the image's other
+/// usages are not supported by `R64_UINT`). None for any other format.
+fn atomic64_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Option<vk::ImageView> {
+    if !gpu.caps.image_int64 {
+        return None;
+    }
+    storage_view_of_format(gpu, t, desc, true)
+}
+
+fn storage_view_of_format(
+    gpu: &Gpu,
+    t: &mut TitleImage,
+    desc: Option<[u32; 10]>,
+    wide: bool,
+) -> Option<vk::ImageView> {
     if !t.storage {
         log_once(format!(
             "no unordered access to {:?}: not a storage image",
@@ -498,7 +527,15 @@ fn storage_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             }
         }
     };
-    if !gpu.storage_format(format) {
+    let format = if wide {
+        if !matches!(format, vk::Format::R32G32_UINT | vk::Format::R32G32_SINT) {
+            return None;
+        }
+        vk::Format::R64_UINT
+    } else {
+        format
+    };
+    if !wide && !gpu.storage_format(format) {
         log_once(format!("{format:?} cannot be a storage image"));
         return None;
     }
@@ -520,7 +557,8 @@ fn storage_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     if let Some(&v) = t.views.get(&key) {
         return Some(v);
     }
-    let ci = vk::ImageViewCreateInfo::default()
+    let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+    let mut ci = vk::ImageViewCreateInfo::default()
         .image(t.image)
         .view_type(ty)
         .format(format)
@@ -531,6 +569,9 @@ fn storage_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             base_array_layer: first,
             layer_count: layers,
         });
+    if wide {
+        ci = ci.push_next(&mut usage);
+    }
     // SAFETY: a valid image of ours; destroyed with it (`VkBackend::destroy`).
     match unsafe { gpu.device.create_image_view(&ci, None) } {
         Ok(v) => {
@@ -538,7 +579,11 @@ fn storage_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             Some(v)
         }
         Err(e) => {
-            log_once(format!("vkCreateImageView (storage) for {:?}: {e}", t.desc));
+            log_once(format!(
+                "vkCreateImageView (storage{}) for {:?}: {e}",
+                if wide { ", 64-bit" } else { "" },
+                t.desc
+            ));
             None
         }
     }
@@ -955,7 +1000,24 @@ impl<'g> VkBackend<'g> {
     /// The 1x1 zero RGBA8 view every index that is not a texture holds (`storage`: the one of
     /// binding 1, a storage image of its own, since shaders may write to it).
     fn hole(&mut self, d: &Device, cb: vk::CommandBuffer, storage: bool) -> Option<vk::ImageView> {
-        if let Some(h) = if storage {
+        self.hole_of(d, cb, storage, false)
+    }
+
+    /// `hole`, or (`wide`) the 1x1 `R64_UINT` storage image of binding 3's holes, never the
+    /// RGBA8 one (None when the device takes no 64-bit image atomics).
+    fn hole_of(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        storage: bool,
+        wide: bool,
+    ) -> Option<vk::ImageView> {
+        if wide && !self.gpu.caps.image_int64 {
+            return None;
+        }
+        if let Some(h) = if wide {
+            &self.tex.hole_atomic64
+        } else if storage {
             &self.tex.hole_storage
         } else {
             &self.tex.hole
@@ -965,7 +1027,11 @@ impl<'g> VkBackend<'g> {
         let g = self.gpu;
         let ci = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(if wide {
+                vk::Format::R64_UINT
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            })
             .extent(vk::Extent3D {
                 width: 1,
                 height: 1,
@@ -975,7 +1041,9 @@ impl<'g> VkBackend<'g> {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(if storage {
+            .usage(if wide {
+                vk::ImageUsageFlags::STORAGE
+            } else if storage {
                 vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST
             } else {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
@@ -1012,7 +1080,11 @@ impl<'g> VkBackend<'g> {
                     &vk::ImageViewCreateInfo::default()
                         .image(image)
                         .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .format(if wide {
+                            vk::Format::R64_UINT
+                        } else {
+                            vk::Format::R8G8B8A8_UNORM
+                        })
                         .subresource_range(sub),
                     None,
                 )
@@ -1040,19 +1112,23 @@ impl<'g> VkBackend<'g> {
                 &[],
                 &to_general,
             );
-            d.cmd_clear_color_image(
-                cb,
-                image,
-                vk::ImageLayout::GENERAL,
-                &vk::ClearColorValue { float32: [0.0; 4] },
-                &[sub],
-            );
+            if !wide {
+                d.cmd_clear_color_image(
+                    cb,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[sub],
+                );
+            }
             let made = Some(Hole {
                 image,
                 memory,
                 view,
             });
-            if storage {
+            if wide {
+                self.tex.hole_atomic64 = made;
+            } else if storage {
                 self.tex.hole_storage = made;
             } else {
                 self.tex.hole = made;
@@ -1128,6 +1204,17 @@ impl<'g> VkBackend<'g> {
         match self.tex.entries.get(i)?.clone() {
             Entry::Storage { res, desc } => match self.images.get_mut(&res) {
                 Some(Some(t)) => storage_view(self.gpu, t, desc),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The `R64_UINT` twin of `storage_view_of` (binding 3).
+    fn atomic64_view_of(&mut self, i: usize) -> Option<vk::ImageView> {
+        match self.tex.entries.get(i)?.clone() {
+            Entry::Storage { res, desc } => match self.images.get_mut(&res) {
+                Some(Some(t)) => atomic64_view(self.gpu, t, desc),
                 _ => None,
             },
             _ => None,
@@ -1272,6 +1359,7 @@ impl<'g> VkBackend<'g> {
                 self.tex.entries.resize(n, Entry::Hole);
                 self.tex.bound.resize(n, vk::ImageView::null());
                 self.tex.bound1.resize(n, vk::ImageView::null());
+                self.tex.bound3.resize(n, vk::ImageView::null());
             }
         }
         for (index, v) in changed {
@@ -1389,7 +1477,8 @@ impl<'g> VkBackend<'g> {
             if i < end && !again.contains(&i) {
                 let view = self.view_of(i);
                 let storage = matches!(self.tex.entries[i], Entry::Storage { .. })
-                    && self.storage_view_of(i).unwrap_or_default() != self.tex.bound1[i];
+                    && (self.storage_view_of(i).unwrap_or_default() != self.tex.bound1[i]
+                        || self.atomic64_view_of(i).unwrap_or_default() != self.tex.bound3[i]);
                 if storage || view.unwrap_or_default() != self.tex.bound[i] {
                     again.insert(i);
                 }
@@ -1403,9 +1492,11 @@ impl<'g> VkBackend<'g> {
         profile::count(Count::Written, again.len() as u64);
         let hole = self.hole(d, cb, false);
         let hole1 = self.hole(d, cb, true);
+        let hole3 = self.hole_of(d, cb, true, true);
         let default = self.draw.samplers.get(Spec::default_sampler());
         let mut images = Vec::new();
         let mut storages = Vec::new();
+        let mut wides = Vec::new();
         let mut samplers = Vec::new();
         for i in again {
             let view = self.view_of(i);
@@ -1417,6 +1508,11 @@ impl<'g> VkBackend<'g> {
             self.tex.bound1[i] = sview.unwrap_or_default();
             if let Some(v) = sview.or(hole1) {
                 storages.push((i, v));
+            }
+            let wview = self.atomic64_view_of(i);
+            self.tex.bound3[i] = wview.unwrap_or_default();
+            if let Some(v) = wview.or(hole3) {
+                wides.push((i, v));
             }
             if fresh.contains(&(i as u32)) {
                 let sampler = match &self.tex.entries[i] {
@@ -1448,11 +1544,20 @@ impl<'g> VkBackend<'g> {
                     .image_layout(vk::ImageLayout::GENERAL)
             })
             .collect();
+        let wide_infos: Vec<vk::DescriptorImageInfo> = wides
+            .iter()
+            .map(|&(_, v)| {
+                vk::DescriptorImageInfo::default()
+                    .image_view(v)
+                    .image_layout(vk::ImageLayout::GENERAL)
+            })
+            .collect();
         let sampler_infos: Vec<vk::DescriptorImageInfo> = samplers
             .iter()
             .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s))
             .collect();
-        let mut writes = Vec::with_capacity(images.len() + storages.len() + samplers.len());
+        let mut writes =
+            Vec::with_capacity(images.len() + storages.len() + wides.len() + samplers.len());
         for (k, &(i, _)) in images.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -1471,6 +1576,16 @@ impl<'g> VkBackend<'g> {
                     .dst_array_element(i as u32)
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(&storage_infos[k..=k]),
+            );
+        }
+        for (k, &(i, _)) in wides.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3)
+                    .dst_array_element(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&wide_infos[k..=k]),
             );
         }
         for (k, &(i, _)) in samplers.iter().enumerate() {

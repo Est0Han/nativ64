@@ -19,6 +19,8 @@ pub struct Gpu {
     mem_type: u32,
     /// The smallest and largest subgroup the device may run a shader with.
     pub subgroup_sizes: (u32, u32),
+    /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
+    pub image_int64: bool,
 }
 
 /// A module's pipeline with its two buffers.
@@ -88,9 +90,30 @@ impl Gpu {
         let mut mr = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default()
             .shader_maximal_reconvergence(true);
         let mut exts = Vec::new();
+        let have = unsafe { instance.enumerate_device_extension_properties(pd) }.map_err(e)?;
+        let mut ia = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        let mut q2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ia);
+        let r64 = unsafe {
+            instance.get_physical_device_features2(pd, &mut q2);
+            instance.get_physical_device_format_properties(pd, vk::Format::R64_UINT)
+        };
+        let image_int64 = ia.shader_image_int64_atomics != 0
+            && r64.optimal_tiling_features.contains(
+                vk::FormatFeatureFlags::STORAGE_IMAGE
+                    | vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC,
+            )
+            && have
+                .iter()
+                .any(|x| x.extension_name_as_c_str() == Ok(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME));
+        let mut ia = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(true);
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qi)
             .push_next(&mut f2);
+        if image_int64 {
+            exts.push(vk::EXT_SHADER_IMAGE_ATOMIC_INT64_NAME.as_ptr());
+            info = info.push_next(&mut ia);
+        }
         if sg.max_reconvergence {
             exts.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
             info = info.push_next(&mut mr);
@@ -123,6 +146,7 @@ impl Gpu {
             pool,
             mem_type,
             subgroup_sizes,
+            image_int64,
         })
     }
 
@@ -256,6 +280,9 @@ pub struct StageImage {
     pub three_d: bool,
     pub extent: [u32; 3],
     pub texels: Vec<f32>,
+    /// `R32G32_UINT` (two dwords a texel, `texels` holds their bits) and, for a storage image,
+    /// its `R64_UINT` view at the same index of binding 3.
+    pub wide: bool,
 }
 
 type HostBuffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
@@ -343,6 +370,7 @@ impl Gpu {
             let binds: Vec<_> = [
                 (0, vk::DescriptorType::SAMPLED_IMAGE),
                 (1, vk::DescriptorType::STORAGE_IMAGE),
+                (3, vk::DescriptorType::STORAGE_IMAGE),
             ]
             .into_iter()
             .map(|(b, ty)| {
@@ -353,7 +381,7 @@ impl Gpu {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 2];
+            let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; 3];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = d
@@ -397,7 +425,7 @@ impl Gpu {
                     .descriptor_count(8),
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::STORAGE_IMAGE)
-                    .descriptor_count(8),
+                    .descriptor_count(16),
             ];
             let pool = d
                 .create_descriptor_pool(
@@ -424,6 +452,7 @@ impl Gpu {
                 .level_count(1)
                 .layer_count(1);
             let mut made = Vec::new();
+            let mut views64 = Vec::new();
             let mut at = 0u64;
             for im in images {
                 let img = d
@@ -434,7 +463,16 @@ impl Gpu {
                             } else {
                                 vk::ImageType::TYPE_2D
                             })
-                            .format(vk::Format::R32G32B32A32_SFLOAT)
+                            .format(if im.wide {
+                                vk::Format::R32G32_UINT
+                            } else {
+                                vk::Format::R32G32B32A32_SFLOAT
+                            })
+                            .flags(if im.wide {
+                                vk::ImageCreateFlags::MUTABLE_FORMAT
+                            } else {
+                                vk::ImageCreateFlags::empty()
+                            })
                             .extent(vk::Extent3D {
                                 width: im.extent[0],
                                 height: im.extent[1],
@@ -476,11 +514,31 @@ impl Gpu {
                             } else {
                                 vk::ImageViewType::TYPE_2D
                             })
-                            .format(vk::Format::R32G32B32A32_SFLOAT)
+                            .format(if im.wide {
+                                vk::Format::R32G32_UINT
+                            } else {
+                                vk::Format::R32G32B32A32_SFLOAT
+                            })
                             .subresource_range(colour),
                         None,
                     )
                     .map_err(e)?;
+                if im.wide && im.storage {
+                    let mut usage =
+                        vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+                    let v64 = d
+                        .create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .image(img)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(vk::Format::R64_UINT)
+                                .subresource_range(colour)
+                                .push_next(&mut usage),
+                            None,
+                        )
+                        .map_err(e)?;
+                    views64.push((im.index, v64));
+                }
                 std::ptr::copy_nonoverlapping(
                     im.texels.as_ptr() as *const u8,
                     sp.add(at as usize),
@@ -513,6 +571,25 @@ impl Gpu {
                         .image_info(info)
                 })
                 .collect();
+            let mut writes = writes;
+            let infos64: Vec<[vk::DescriptorImageInfo; 1]> = views64
+                .iter()
+                .map(|&(_, v)| {
+                    [vk::DescriptorImageInfo::default()
+                        .image_view(v)
+                        .image_layout(vk::ImageLayout::GENERAL)]
+                })
+                .collect();
+            for (&(index, _), info) in views64.iter().zip(&infos64) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(3)
+                        .dst_array_element(index)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(info),
+                );
+            }
             if !writes.is_empty() {
                 d.update_descriptor_sets(&writes, &[]);
             }
