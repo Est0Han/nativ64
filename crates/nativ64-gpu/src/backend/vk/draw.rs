@@ -619,7 +619,8 @@ impl<'g> VkBackend<'g> {
         match (ptr != 0).then(|| unsafe { pipeline_data(ptr) }).flatten() {
             Some(pd) => {
                 // A checkpoint note (`NATIV64_VK_FAULT`) asks for every draw: hash the stages
-                // once per pipeline.
+                // once per pipeline. Only reached under that variable or `NATIV64_TRACE_DRAWS`
+                // (one string per pipeline the title builds, which it keeps too).
                 static SEEN: std::sync::Mutex<BTreeMap<u64, String>> =
                     std::sync::Mutex::new(BTreeMap::new());
                 let mut seen = SEEN.lock().unwrap();

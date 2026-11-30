@@ -6,9 +6,12 @@
 //! addresses. Off (and free) without the variable or the extensions.
 //!
 //! An MMU fault (Xid 13) does not always lose the device: the faulting warps die and the queue
-//! goes on. `SIGUSR2` (sent by whoever watches the kernel log) asks for the report then; it
-//! adds the pipelines of the last `RECENT` markers, since the faulting one is already behind
-//! the queue's position by the time the signal arrives.
+//! goes on. `SIGRTMIN+2` (`kill -s RTMIN+2`, sent by whoever watches the kernel log; `SIGUSR2`
+//! belongs to the loader's thread sampler) asks for the report then: the queue's checkpoints
+//! are only readable on a lost device, so it starts from the last marker set, and adds the
+//! pipelines of the last `RECENT` markers, since the faulting one is already behind the
+//! queue's position by the time the signal arrives. That report does not use up the one a lost
+//! device prints later.
 
 use ash::vk;
 use std::ffi::c_void;
@@ -76,22 +79,30 @@ extern "C" fn on_signal(_: i32) {
     SIGNALLED.store(true, Ordering::Relaxed);
 }
 
-/// `SIGUSR2` reports (see the module comment): the handler only sets a flag, a thread polls it.
+/// The signal that asks for a report (see the module comment).
+fn report_signal() -> i32 {
+    libc::SIGRTMIN() + 2
+}
+
+/// `report_signal` reports (see the module comment): the handler only sets a flag, a thread
+/// polls it.
 fn watch_signal() {
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_signal as extern "C" fn(i32) as usize;
+        sa.sa_flags = libc::SA_RESTART;
         libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
+        libc::sigaction(report_signal(), &sa, std::ptr::null_mut());
     }
     let _ = std::thread::Builder::new()
         .name("nativ64-fault".into())
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_millis(5));
             if SIGNALLED.swap(false, Ordering::Relaxed) {
-                eprintln!("nativ64-gpu: fault report asked by SIGUSR2");
-                report(vk::Result::ERROR_DEVICE_LOST);
+                eprintln!("nativ64-gpu: fault report asked by signal");
+                static ASKED: AtomicBool = AtomicBool::new(false);
+                report_once(&ASKED, None);
                 return;
             }
         });
@@ -135,22 +146,30 @@ pub(super) fn on_error(err: vk::Result) {
 /// After a failed fence wait or a lost device: the checkpoints the queue reached and the device
 /// fault, once.
 pub(super) fn report(err: vk::Result) {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    report_once(&DONE, Some(err));
+}
+
+/// The report, unless `done` says it was printed: with `lost` (the error that lost the device)
+/// the checkpoints and the device fault, which the API only gives on a lost device; without,
+/// from the last marker set.
+fn report_once(done: &AtomicBool, lost: Option<vk::Result>) {
     let Some(f) = FAULT.get() else { return };
-    if DONE.swap(true, Ordering::Relaxed) {
+    if done.swap(true, Ordering::Relaxed) {
         return;
     }
-    eprintln!("nativ64-gpu: fault report after {err:?}");
+    eprintln!("nativ64-gpu: fault report after {lost:?}");
     let queue = f.queue;
-    // SAFETY: a queue of the device the entry points were loaded for.
-    let marks: Vec<(vk::PipelineStageFlags, u64)> = unsafe {
+    // SAFETY: a queue of the device the entry points were loaded for, which is lost (no
+    // submission races the read).
+    let marks: Vec<(vk::PipelineStageFlags, u64)> = lost.map_or_else(Vec::new, |_| unsafe {
         let n = f.checkpoints.get_queue_checkpoint_data_len(queue);
         let mut out = vec![vk::CheckpointDataNV::default(); n];
         f.checkpoints.get_queue_checkpoint_data(queue, &mut out);
         out.iter()
             .map(|c| (c.stage, c.p_checkpoint_marker as u64))
             .collect()
-    };
+    });
     for &(stage, m) in &marks {
         eprintln!(
             "nativ64-gpu: fault checkpoint {stage:?}: marker {m}: {}",
@@ -172,7 +191,9 @@ pub(super) fn report(err: vk::Result) {
             "nativ64-gpu: fault recent pipeline {pipeline}: {count} markers, {first}..={last}"
         );
     }
-    let Some(df) = &f.fault else { return };
+    let Some(df) = f.fault.as_ref().filter(|_| lost.is_some()) else {
+        return;
+    };
     // SAFETY: the extension is enabled; the arrays are sized by the first call.
     unsafe {
         let get = df.fp().get_device_fault_info_ext;
