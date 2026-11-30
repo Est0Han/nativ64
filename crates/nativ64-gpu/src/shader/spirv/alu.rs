@@ -806,6 +806,76 @@ impl<K: Backend> X<'_, K> {
     fn fk(&mut self, x: f32) -> K::V {
         self.k(x.to_bits())
     }
+    /// The two-source packed 16-bit integer ops: each half of the result takes, per source, the
+    /// half op_sel (low result) or op_sel_hi (high result) names. neg_lo / neg_hi are refused.
+    fn pk_int(&mut self, name: &str) -> R<Res<K>> {
+        let m = self.mods;
+        if m.neg | m.abs != 0 {
+            return Err(self.un());
+        }
+        let op = name.strip_prefix("v_pk_").ok_or_else(|| self.un())?;
+        let op = &op[..op.len() - 4];
+        // the sign of the operands matters to the arithmetic shift and the signed min / max
+        let signed = matches!(op, "min" | "max") && name.ends_with("i16");
+        let (a, b) = (self.v(0)?, self.v(1)?);
+        let mut halves = [None, None];
+        for (h, sel) in [(0, m.opsel), (1, m.opsel_hi)] {
+            let part = |s: &mut Self, v: K::V, k: u8, sext: bool| {
+                let v = if sel >> k & 1 != 0 { s.shr_k(v, 16) } else { v };
+                if sext {
+                    let t = s.shl_k(v, 16);
+                    s.ibk(IBin::Sar, t, 16)
+                } else {
+                    s.and_k(v, 0xffff)
+                }
+            };
+            let x = part(self, a, 0, signed);
+            let y = part(self, b, 1, signed || op == "ashrrev");
+            let r = match op {
+                "add" => self.ib(IBin::Add, x, y),
+                "sub" => self.ib(IBin::Sub, x, y),
+                "mul_lo" => self.ib(IBin::Mul, x, y),
+                "min" if signed => self.ib(IBin::SMin, x, y),
+                "max" if signed => self.ib(IBin::SMax, x, y),
+                "min" => self.ib(IBin::UMin, x, y),
+                "max" => self.ib(IBin::UMax, x, y),
+                // the shifts take the amount from source 0's low 4 bits
+                _ => {
+                    let n = self.and_k(x, 15);
+                    let k = match op {
+                        "lshlrev" => IBin::Shl,
+                        "lshrrev" => IBin::Shr,
+                        "ashrrev" => IBin::Sar,
+                        _ => return Err(self.un()),
+                    };
+                    self.ib(k, y, n)
+                }
+            };
+            halves[h] = Some(self.and_k(r, 0xffff));
+        }
+        let (lo, hi) = (halves[0].unwrap(), halves[1].unwrap());
+        let hi = self.shl_k(hi, 16);
+        Ok(Res::v(self.ib(IBin::Or, lo, hi)))
+    }
+
+    /// `c` plus the four products of the bytes of `a` and `b`, sign or zero extended.
+    fn dot4(&mut self, signed: bool, a: K::V, b: K::V, c: K::V) -> K::V {
+        let mut acc = c;
+        for k in 0..4 {
+            let (x, y) = if signed {
+                let x = self.shl_k(a, 24 - 8 * k);
+                let y = self.shl_k(b, 24 - 8 * k);
+                (self.ibk(IBin::Sar, x, 24), self.ibk(IBin::Sar, y, 24))
+            } else {
+                let x = self.shr_k(a, 8 * k);
+                let y = self.shr_k(b, 8 * k);
+                (self.and_k(x, 0xff), self.and_k(y, 0xff))
+            };
+            let p = self.ib(IBin::Mul, x, y);
+            acc = self.ib(IBin::Add, acc, p);
+        }
+        acc
+    }
     fn and_k(&mut self, a: K::V, k: u32) -> K::V {
         self.ibk(IBin::And, a, k)
     }
@@ -2278,29 +2348,25 @@ impl<K: Backend> X<'_, K> {
                     Ok(Res::v(r))
                 }
             }
+            "v_pk_add_u16" | "v_pk_add_i16" | "v_pk_sub_u16" | "v_pk_sub_i16"
+            | "v_pk_mul_lo_u16" | "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16"
+            | "v_pk_min_u16" | "v_pk_max_u16" | "v_pk_min_i16" | "v_pk_max_i16" => {
+                self.pk_int(name)
+            }
             // D = S2 + sum of the four byte products (RDNA2 ISA, VOP3P). op_sel does not apply to
             // these opcodes; neg_lo / neg_hi have no integer meaning and are refused.
             "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
                 if self.mods.neg | self.mods.abs != 0 {
                     return Err(self.un());
                 }
-                let signed = name == "v_dot4_i32_i8";
                 let (a, b, c) = (self.v(0)?, self.v(1)?, self.v(2)?);
-                let mut acc = c;
-                for k in 0..4 {
-                    let (x, y) = if signed {
-                        let x = self.shl_k(a, 24 - 8 * k);
-                        let y = self.shl_k(b, 24 - 8 * k);
-                        (self.ibk(IBin::Sar, x, 24), self.ibk(IBin::Sar, y, 24))
-                    } else {
-                        let x = self.shr_k(a, 8 * k);
-                        let y = self.shr_k(b, 8 * k);
-                        (self.and_k(x, 0xff), self.and_k(y, 0xff))
-                    };
-                    let p = self.ib(IBin::Mul, x, y);
-                    acc = self.ib(IBin::Add, acc, p);
-                }
-                Ok(Res::v(acc))
+                Ok(Res::v(self.dot4(name == "v_dot4_i32_i8", a, b, c)))
+            }
+            // the VOP2 form accumulates into its destination
+            "v_dot4c_i32_i8" => {
+                let (a, b) = (self.v(0)?, self.v(1)?);
+                let d = self.old_dst()?;
+                Ok(Res::v(self.dot4(true, a, b, d)))
             }
             "v_add3_u32" => i3!(self, |a, b, c| {
                 let t = self.ib(IBin::Add, a, b);

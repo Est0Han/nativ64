@@ -1050,6 +1050,13 @@ fn float_arithmetic() {
         |a: f32, b: f32| -> Io { Box::leak(Box::new([(V0, f(a)), (V1, f(b)), (V3, f(1.0))])) };
     check(&["v_fmac_f32 v3, v0, v1"], &[(acc(2.0, 3.0), one(f(7.0)))]);
     check(&["v_mac_f32 v3, v0, v1"], &[(acc(2.0, 3.0), one(f(7.0)))]);
+    // bytes (1, -2, 3, -128) . (5, 6, -7, -1) = 5 - 12 - 21 + 128 = 100, plus v3 = 0x10
+    let dot: Io = Box::leak(Box::new([
+        (V0, 0x80_03_fe_01),
+        (V1, 0xff_f9_06_05),
+        (V3, 0x10),
+    ]));
+    check(&["v_dot4c_i32_i8 v3, v0, v1"], &[(dot, one(116))]);
     // literal forms: 0x40400000 = 3.0
     for t in [
         "v_madak_f32 v3, v0, v1, 0x40400000",
@@ -1458,6 +1465,41 @@ fn integer_vector_ops() {
     sweep("v_mad_i32_i24 v3, v0, v1, v2", move |a, b, c| {
         ((i24(a) * i24(b)) as u32).wrapping_add(c)
     });
+    // packed 16-bit halves: the low result from the low halves, the high one from the high halves
+    let pk = |a: u32, b: u32, f: fn(u16, u16) -> u16| {
+        u32::from(f(a as u16, b as u16)) | u32::from(f((a >> 16) as u16, (b >> 16) as u16)) << 16
+    };
+    sweep("v_pk_add_u16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, u16::wrapping_add)
+    });
+    sweep("v_pk_sub_i16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, u16::wrapping_sub)
+    });
+    sweep("v_pk_mul_lo_u16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, u16::wrapping_mul)
+    });
+    sweep("v_pk_lshlrev_b16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, |n, x| x << (n & 15))
+    });
+    sweep("v_pk_lshrrev_b16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, |n, x| x >> (n & 15))
+    });
+    sweep("v_pk_ashrrev_i16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, |n, x| ((x as i16) >> (n & 15)) as u16)
+    });
+    sweep("v_pk_min_i16 v3, v0, v1", move |a, b, _| {
+        pk(a, b, |x, y| (x as i16).min(y as i16) as u16)
+    });
+    sweep("v_pk_max_u16 v3, v0, v1", move |a, b, _| pk(a, b, u16::max));
+    // low result: high half of v0 + low half of v1; high result: low half of v0 + high half of v1
+    sweep(
+        "v_pk_add_u16 v3, v0, v1 op_sel:[1,0] op_sel_hi:[0,1]",
+        |a, b, _| {
+            let lo = ((a >> 16) as u16).wrapping_add(b as u16);
+            let hi = (a as u16).wrapping_add((b >> 16) as u16);
+            u32::from(lo) | u32::from(hi) << 16
+        },
+    );
     let bytes = |x: u32| x.to_le_bytes();
     sweep("v_dot4_i32_i8 v3, v0, v1, v2", move |a, b, c| {
         let p = bytes(a)

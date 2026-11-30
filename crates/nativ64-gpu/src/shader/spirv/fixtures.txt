@@ -10,6 +10,7 @@
 030040d500030a04	v_mad_legacy_f32 v3, v0, v1, v2
 00030656	v_fmac_f32 v3, v0, v1
 0003063e	v_mac_f32 v3, v0, v1
+0003061a	v_dot4c_i32_i8 v3, v0, v1
 0003064200004040	v_madak_f32 v3, v0, v1, 0x40400000
 0003064000004040	v_madmk_f32 v3, v0, 0x40400000, v1
 0003065a00004040	v_fmaak_f32 v3, v0, v1, 0x40400000
@@ -1011,3 +1012,12 @@ f202127e	v_mov_b32 v9, 1.0
 f202167e	v_mov_b32 v11, 1.0
 7e048abe	s_mov_b64 s[10:11], exec
 19f50487	s_and_b32 s4, s25, 0xc0000000
+03400acc0003021a	v_pk_add_u16 v3, v0, v1
+03480acc00030212	v_pk_add_u16 v3, v0, v1 op_sel:[1,0] op_sel_hi:[0,1]
+034003cc0003021a	v_pk_sub_i16 v3, v0, v1
+034001cc0003021a	v_pk_mul_lo_u16 v3, v0, v1
+034004cc0003021a	v_pk_lshlrev_b16 v3, v0, v1
+034005cc0003021a	v_pk_lshrrev_b16 v3, v0, v1
+034006cc0003021a	v_pk_ashrrev_i16 v3, v0, v1
+034008cc0003021a	v_pk_min_i16 v3, v0, v1
+03400ccc0003021a	v_pk_max_u16 v3, v0, v1
