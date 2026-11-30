@@ -41,7 +41,10 @@ executable without any compatibility layer, and runs its entry point.
    with every array bounds-checked (`LoadError::BadExports`; a failing DLL is `LoadError::Dll`).
    An import binds to the shipped DLL's export first, then `nativ64::lookup` /
    `nativ64_gpu::lookup`, then a trap stub. `LoadOptions::native_modules` (env
-   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. Each
+   `NATIV64_NATIVE_MODULES`, comma-separated names) forces nativ64 for those modules. A
+   package DLL also brings in every package DLL whose file name it contains (ASCII or UTF-16),
+   since it may `LoadLibrary` it (a middleware loader picking its provider); one that fails to
+   map is reported and left out. Each
    image with static TLS gets its own index (main image 0, DLLs 1, 2...; at most 64 images).
    `run_main` registers the DLLs with `nativ64::process::register_module` (so `GetModuleHandle*`
    returns the real base and `GetProcAddress` resolves their exports, by name or ordinal), then,
@@ -122,9 +125,9 @@ Other Zen-only instructions are reported as faults, not emulated, until a title 
   real title yet.
 - Delay-load imports. Ordinal imports resolve only against a package DLL (nativ64 has an
   ordinal table for `ws2_32` only).
-- `LoadLibrary*` of a package DLL that was not an import: only the DLLs mapped at start are
-  found (run-time loading would need `DllMain`, TLS slots on every live thread and a loader
-  hook).
+- `LoadLibrary*` only finds the DLLs mapped at start: the imported ones and those a package DLL
+  names. A DLL that only the exe names, or whose name is built at run time, is not found
+  (run-time loading would need `DllMain`, TLS slots on every live thread and a loader hook).
 - Package DLLs: `DLL_PROCESS_DETACH`, `FreeLibrary` reference
   counts, forwarder cycles between DLLs (the module still loading binds to nativ64), the
   `image+0xOFF` fault report for DLL addresses.

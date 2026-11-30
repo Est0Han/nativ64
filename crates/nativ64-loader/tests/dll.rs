@@ -447,3 +447,23 @@ fn loaded_dlls_are_visible_through_the_module_apis() {
     nativ64::process::clear_modules();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_dll_named_by_a_package_dll_is_mapped_too() {
+    let dir = temp_dir("named");
+    // A UTF-16 name, as a `LoadLibraryW` argument is stored, then an ASCII one.
+    let mut dll = build_dll(&DllSpec::default());
+    for c in "\0Provider.DLL\0".encode_utf16() {
+        dll.extend(c.to_le_bytes());
+    }
+    dll.extend(b"broken.dll\0absent.dll\0");
+    std::fs::write(dir.join("testdll.dll"), dll).unwrap();
+    std::fs::write(dir.join("provider.dll"), build_dll(&DllSpec::default())).unwrap();
+    std::fs::write(dir.join("broken.dll"), b"not an image").unwrap();
+    std::fs::write(dir.join("unnamed.dll"), build_dll(&DllSpec::default())).unwrap();
+    let exe = build_exe("testdll.dll", Imp::Name("answer"));
+    let img = Image::load(&exe, &opts(&dir)).unwrap();
+    // The importer's DLL and the one it names; not the broken, absent or unnamed ones.
+    assert_eq!(img.dlls().len(), 2);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

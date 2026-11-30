@@ -577,6 +577,30 @@ fn module_key(name: &str) -> String {
     }
 }
 
+/// The file names ending in `.dll` that `data` spells out, in ASCII or UTF-16LE, lowercased.
+fn named_dlls(data: &[u8]) -> Vec<String> {
+    let in_name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.');
+    let mut found = Vec::new();
+    // Step 1 reads ASCII; step 2 reads UTF-16LE, from an even or an odd offset.
+    for (start, step) in [(0, 1), (0, 2), (1, 2)] {
+        let mut run = String::new();
+        let units = data.get(start..).unwrap_or_default().chunks_exact(step);
+        for u in units.chain(std::iter::once(&[0u8; 2][..step])) {
+            if in_name(u[0]) && u[1..].iter().all(|&h| h == 0) {
+                run.push(u[0].to_ascii_lowercase() as char);
+                continue;
+            }
+            if run.len() > 4 && run.ends_with(".dll") {
+                found.push(run.clone());
+            }
+            run.clear();
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// State shared while mapping an image and the package DLLs it needs.
 struct Ctx<'a> {
     opts: &'a LoadOptions,
@@ -637,7 +661,15 @@ impl<'a> Ctx<'a> {
         let img = Image::load_one(&data, self, None, Some((key.clone(), path))).map_err(wrap)?;
         self.dlls.push(img);
         let idx = self.dlls.len() - 1;
-        self.state.insert(key, Some(idx));
+        self.state.insert(key.clone(), Some(idx));
+        // A DLL may load another one of the package at run time (`LoadLibrary`), which only
+        // finds modules mapped at start: map those it names too. One that cannot be mapped is
+        // left out, as if the call had failed.
+        for name in named_dlls(&data) {
+            if let Err(e) = self.ensure(&name) {
+                eprintln!("nativ64: {name}, named by {key}, is not loaded: {e}");
+            }
+        }
         Ok(Some(idx))
     }
 
