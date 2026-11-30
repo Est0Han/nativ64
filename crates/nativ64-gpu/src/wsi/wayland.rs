@@ -392,7 +392,8 @@ impl WindowBackend for WaylandBackend {
         let xdg = base.get_xdg_surface(&surface, &qh, hwnd);
         let top = xdg.get_toplevel(&qh, hwnd);
         top.set_title(title.to_string());
-        top.set_app_id("nativ64".into());
+        // `NATIV64_APP_ID` lets a compositor rule tell parallel runs apart (one workspace each)
+        top.set_app_id(std::env::var("NATIV64_APP_ID").unwrap_or_else(|_| "nativ64".into()));
         let deco = st.deco_mgr.as_ref().map(|m| {
             let d = m.get_toplevel_decoration(&top, &qh, ());
             d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);

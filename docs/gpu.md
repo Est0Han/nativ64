@@ -69,6 +69,7 @@ APIs only (libc as its only dependency).
   activated state to `WM_ACTIVATE`; no input yet. `nativ64::windowing` gains `RawSurface`,
   `WindowBackend::surface` / `client_size` and `window_surface` / `window_client_size`.
   `nativ64-run` installs it when `WAYLAND_DISPLAY` is set (`NATIV64_WINDOW=headless` opts out).
+  Its Wayland app_id is `nativ64`, or `NATIV64_APP_ID` (a rule per parallel run).
 - `backend/vk/swapchain.rs`: `Gpu::create_swapchain(RawSurface, size)` (instance gets
   `VK_KHR_surface` + `VK_KHR_wayland_surface`, device `VK_KHR_swapchain`, when offered; headless
   `Gpu::open` is unchanged). FIFO, two frames in flight, rebuilt on resize / out-of-date /
