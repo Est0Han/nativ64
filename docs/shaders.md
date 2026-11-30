@@ -645,7 +645,11 @@ fp16 declarations need no producer. Ambiguous signatures, inconsistent
 fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, a
 high-half read without the packed bit and standalone fp16 PS reads remain `Unsupported`.
 f16 interpolation without the fp16 input flag is refused because it reads raw parameter bits
-on the console.
+on the console: either half would need raw P0/P10/P20 words and, when flat, delta terms
+the hardware documentation does not pin down (**[unverified]**). A high-half read of an fp16
+input without 0x10 is refused separately, since its upper half may be invalid
+(**[unverified]**). Neither shape occurs in the shader corpus (every high read is on a 0x1a
+input) nor in game runs since unpaired packed inputs transport both halves.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
 f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers

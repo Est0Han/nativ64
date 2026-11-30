@@ -4137,7 +4137,28 @@ pub(crate) mod stage {
 
     #[test]
     fn half_inputs_refuse_unpacked_high_reads_and_overlapping_locations() {
-        for flags in [8, 0x0a] {
+        for (flags, why) in [
+            (
+                8,
+                "the high half of an fp16 pixel input without the packed bit",
+            ),
+            (
+                0x0a,
+                "the high half of an fp16 pixel input without the packed bit",
+            ),
+            (
+                0,
+                "f16 interpolation of a raw parameter half without the fp16 input flag",
+            ),
+            (
+                1,
+                "f16 interpolation of a raw parameter half without the fp16 input flag",
+            ),
+            (
+                2,
+                "f16 interpolation of a raw parameter half without the fp16 input flag",
+            ),
+        ] {
             let (vs, mut ps) = half_pair(false, false, true, false);
             let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
                 unreachable!();
@@ -4146,7 +4167,7 @@ pub(crate) mod stage {
             assert!(matches!(
                 io::translate_pair(&vs, &ps, &[], 64),
                 Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
-                if u.op == "the high half of an input without a packed fp16 pair"
+                if u.op == why
             ));
         }
         let (vs, ps) = half_pair(false, true, true, false);

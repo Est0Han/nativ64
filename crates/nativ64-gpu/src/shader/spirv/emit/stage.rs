@@ -831,8 +831,10 @@ impl<'a> Tr<'a> {
         if a.usage != 6 {
             return unsupported("a pixel input that is not a generic attribute");
         }
-        if high && (!a.fp16 || !a.pack2) {
-            return unsupported("the high half of an input without a packed fp16 pair");
+        // An fp16 input without the packed bit: the console may leave its high half
+        // invalid (unverified). f32 inputs are refused below for any f16 read.
+        if high && a.fp16 && !a.pack2 {
+            return unsupported("the high half of an fp16 pixel input without the packed bit");
         }
         if a.pack2 && !a.fp16 {
             return unsupported("a packed pixel input without the fp16 flag");
@@ -859,6 +861,8 @@ impl<'a> Tr<'a> {
             return unsupported(
                 "f16 interpolation of a raw parameter half without the fp16 input flag",
             );
+        } else if high {
+            return unsupported("the high half of an f32 pixel input");
         } else if a.half.is_some() {
             return unsupported("an f32 pixel input with a half-precision export link");
         }
