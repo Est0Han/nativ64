@@ -27,7 +27,7 @@
 
 use crate::api_ms_win_core_errorhandling::set_last_error;
 use crate::handles;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Duration;
 
 const ERROR_TIMEOUT: u32 = 1460;
@@ -69,14 +69,106 @@ pub(crate) fn futex_wait(addr: &AtomicU32, expected: u32, timeout: Option<Durati
     }
 }
 
-pub(crate) fn futex_wake(addr: &AtomicU32, count: i32) {
-    unsafe {
+/// Wakes at most `count` sleepers of `addr`; returns how many were woken.
+pub(crate) fn futex_wake(addr: &AtomicU32, count: i32) -> i32 {
+    futex_wake_as(addr, count, Stat::Other)
+}
+
+fn futex_wake_as(addr: &AtomicU32, count: i32, kind: Stat) -> i32 {
+    let r = unsafe {
         libc::syscall(
             libc::SYS_futex,
             addr.as_ptr(),
             libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
             count,
-        );
+        )
+    };
+    let woken = r.max(0) as u64;
+    if stats_on() {
+        let (calls, wk) = kind.slots();
+        STATS[calls].fetch_add(1, Relaxed);
+        STATS[wk].fetch_add(woken, Relaxed);
+        if woken == 0 {
+            STATS[kind.slots().0 + 1].fetch_add(1, Relaxed);
+        }
+    }
+    r.max(0) as i32
+}
+
+// Wake counters (`NATIV64_PROFILE`): per source, wake calls, the sleepers they woke and the
+// calls that woke nobody; plus `WaitOnAddress` returns that found the value unchanged (a wake
+// that did not concern that waiter: the price of the shared hash buckets). Printed to stderr
+// every 10 s as deltas.
+#[derive(Clone, Copy)]
+enum Stat {
+    Addr,
+    Cond,
+    Srw,
+    Other,
+}
+
+const STAT_NAMES: [&str; 4] = ["wake_addr", "wake_cond", "wake_srw", "wake_other"];
+// per source: calls, empty calls, woken
+const STAT_SPURIOUS: usize = 12;
+const STAT_WAITS: usize = 13;
+const STAT_OBJ_WAKES: usize = 14;
+const STAT_OBJ_USELESS: usize = 15;
+static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+impl Stat {
+    /// Index of the call counter; `+1` is the empty-call counter, `+2` the woken one.
+    fn slots(self) -> (usize, usize) {
+        let i = self as usize * 3;
+        (i, i + 2)
+    }
+}
+
+fn stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("NATIV64_PROFILE").is_some_and(|v| !v.is_empty());
+        if on {
+            let _ = std::thread::Builder::new()
+                .name("n64-wakestat".into())
+                .spawn(|| {
+                    let mut last = [0u64; 16];
+                    loop {
+                        std::thread::sleep(Duration::from_secs(10));
+                        let now: Vec<u64> = STATS.iter().map(|c| c.load(Relaxed)).collect();
+                        let d = |i: usize| now[i] - last[i];
+                        let mut line = String::from("nativ64: wakes/10s");
+                        for (k, n) in STAT_NAMES.iter().enumerate() {
+                            line += &format!(
+                                " {n}={}/empty{}/woken{}",
+                                d(k * 3),
+                                d(k * 3 + 1),
+                                d(k * 3 + 2)
+                            );
+                        }
+                        line += &format!(
+                            " addr_waits={} addr_spurious={} obj_wakes={} obj_useless={}",
+                            d(STAT_WAITS),
+                            d(STAT_SPURIOUS),
+                            d(STAT_OBJ_WAKES),
+                            d(STAT_OBJ_USELESS)
+                        );
+                        eprintln!("{line}");
+                        last.copy_from_slice(&now);
+                    }
+                });
+        }
+        on
+    })
+}
+
+/// A `WaitForSingleObject`/`WaitForMultipleObjects` sleeper came back from its futex: `useful`
+/// when it then took an object (else it goes back to sleep: the signal was not for it).
+pub(crate) fn count_object_wake(useful: bool) {
+    if stats_on() {
+        STATS[STAT_OBJ_WAKES].fetch_add(1, Relaxed);
+        if !useful {
+            STATS[STAT_OBJ_USELESS].fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -147,7 +239,7 @@ fn srw_unlock_exclusive(a: &AtomicUsize) {
     let old = a.fetch_and(!(W_HELD | W_WAIT | SLEEPERS), Release);
     debug_assert!(old & W_HELD != 0, "ReleaseSRWLockExclusive on a free lock");
     if old & SLEEPERS != 0 {
-        futex_wake(low32(a), i32::MAX);
+        futex_wake_as(low32(a), i32::MAX, Stat::Srw);
     }
 }
 
@@ -162,7 +254,7 @@ fn srw_unlock_shared(a: &AtomicUsize) {
         }
         if a.compare_exchange_weak(s, n, Release, Relaxed).is_ok() {
             if last && s & SLEEPERS != 0 {
-                futex_wake(low32(a), i32::MAX);
+                futex_wake_as(low32(a), i32::MAX, Stat::Srw);
             }
             return;
         }
@@ -397,12 +489,12 @@ win32! {
     Native fn WakeConditionVariable(c: *mut usize) {
         let c = cond(c);
         c.fetch_add(1, SeqCst);
-        futex_wake(c, 1);
+        futex_wake_as(c, 1, Stat::Cond);
     }
     Native fn WakeAllConditionVariable(c: *mut usize) {
         let c = cond(c);
         c.fetch_add(1, SeqCst);
-        futex_wake(c, i32::MAX);
+        futex_wake_as(c, i32::MAX, Stat::Cond);
     }
 
     Native fn InitOnceExecuteOnce(once: *mut usize, f: Option<InitOnceFn>, param: *mut (), context: *mut *mut ()) -> Bool {
@@ -458,7 +550,14 @@ win32! {
         if load_sized(address, size) != load_sized(compare, size) {
             return 1;
         }
-        match futex_wait(b, seq, timeout_of(ms)) {
+        let r = futex_wait(b, seq, timeout_of(ms));
+        if stats_on() {
+            STATS[STAT_WAITS].fetch_add(1, Relaxed);
+            if r == Wait::Woken && load_sized(address, size) == load_sized(compare, size) {
+                STATS[STAT_SPURIOUS].fetch_add(1, Relaxed);
+            }
+        }
+        match r {
             Wait::TimedOut => {
                 set_last_error(ERROR_TIMEOUT);
                 0
@@ -469,12 +568,12 @@ win32! {
     Native fn WakeByAddressSingle(address: *const u8) {
         let b = bucket(address as *const ());
         b.fetch_add(1, SeqCst);
-        futex_wake(b, i32::MAX);
+        futex_wake_as(b, i32::MAX, Stat::Addr);
     }
     Native fn WakeByAddressAll(address: *const u8) {
         let b = bucket(address as *const ());
         b.fetch_add(1, SeqCst);
-        futex_wake(b, i32::MAX);
+        futex_wake_as(b, i32::MAX, Stat::Addr);
     }
 
     Native fn CreateEventW(_attrs: *const (), manual: Bool, initial: Bool, name: *const u16) -> usize {

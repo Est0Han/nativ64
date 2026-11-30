@@ -21,7 +21,7 @@
 //!   non-alertable (no APCs yet). ANSI names are read as UTF-8 (lossy).
 
 use crate::api_ms_win_core_errorhandling::set_last_error;
-use crate::api_ms_win_core_synch::{futex_wait, futex_wake, timeout_of};
+use crate::api_ms_win_core_synch::{count_object_wake, futex_wait, futex_wake, timeout_of};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::*};
@@ -566,6 +566,7 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
     }
 
     let mut registered = false;
+    let mut slept = false;
     let result = loop {
         let seq = waiter.futex.load(SeqCst);
         let done = if wait_all {
@@ -577,6 +578,9 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
                 .position(|o| o.can_acquire(me))
                 .map(|i| take_one(&objs[i], me, i))
         };
+        if slept {
+            count_object_wake(done.is_some());
+        }
         if let Some(r) = done {
             break r;
         }
@@ -598,6 +602,7 @@ pub fn wait(handles: &[Handle], wait_all: bool, ms: u32) -> u32 {
         }
         drop(k);
         futex_wait(&waiter.futex, seq, remaining);
+        slept = true;
         k = kernel();
     };
     if registered {
