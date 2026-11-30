@@ -607,6 +607,13 @@ for that submission: compiling its misses one after the other can hold it for te
   A file whose header names another device or driver is removed. A thread saves it (beside,
   then renamed) after 64 new pipelines or 5 s with any, `exit` saves it too; `_exit` and
   crashes lose what came after the last save. Each load and save logs the size.
+- **Hang detector** (`nativ64/src/stall.rs`): even so, a cold cache holds the title up for 30 s
+  across a few submissions, and our title then stops itself on purpose (a write to address 0):
+  its watchdog thread counts 30 `Sleep(1000)` calls without a heartbeat, and restarts the count
+  when one of them took more than 2 s (the process was held up as a whole). Each `execute` is
+  marked busy; a `Sleep(1000)` overlapping one that lasts 500 ms or more returns after 2.1 s.
+  Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns the stretching off. Not
+  covered: executes each under 500 ms that add up to 30 s without a heartbeat (not seen).
 
 ### Validation
 

@@ -342,6 +342,9 @@ win32! {
     Native fn Sleep(milliseconds: u32) {
         if milliseconds == 0 {
             libc::sched_yield();
+        } else if milliseconds == 1000 {
+            // what hang detectors tick with (`stall`)
+            crate::stall::sleep(std::time::Duration::from_secs(1));
         } else {
             std::thread::sleep(std::time::Duration::from_millis(milliseconds as u64));
         }

@@ -465,6 +465,8 @@ impl<'g> VkBackend<'g> {
     /// Replay `lists` in order and wait for the GPU to be idle.
     pub fn execute(&mut self, lists: &[Vec<Command>]) {
         let gpu = self.gpu;
+        // pipeline compiles and memory imports can hold the title up for tens of seconds
+        let _busy = nativ64::stall::busy();
         let t0 = std::time::Instant::now();
         super::profile::exec_take();
         let _call = super::profile::call(false, super::profile::Step::Begin);
