@@ -18,6 +18,9 @@ host (`kernel32`, `ntdll`, the C runtime, threads, files, sockets...). nativ64 r
 those APIs natively on Linux, as a standalone library that any of these projects can
 load through a thin adapter.
 
+> **On Windows?** See [Xbox2Windows](https://github.com/R0Y00/Xbox2Windows), which
+> recompiles titles for Windows. nativ64 targets Linux only.
+
 The library is not tied to one game: the functions it implements are the same for every
 title. Priorities come from the import map, which reads a game's import tables and shows
 what is done and what is left. The first title measured is a large open-world game; more
