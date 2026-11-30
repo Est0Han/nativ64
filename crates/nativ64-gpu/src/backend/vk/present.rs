@@ -161,7 +161,10 @@ impl<'g> VkBackend<'g> {
                 src_subresource: layer,
                 src_offsets: [off(r[0], r[1], 0), off(r[2], r[3], 1)],
                 dst_subresource: layer,
-                dst_offsets: [off(0, 0, 0), off(extent.width as i32, extent.height as i32, 1)],
+                dst_offsets: [
+                    off(0, 0, 0),
+                    off(extent.width as i32, extent.height as i32, 1),
+                ],
             }];
             // SAFETY: `cb` is recording; the source is in GENERAL, the target in
             // TRANSFER_DST_OPTIMAL; the source image outlives the submission.
