@@ -181,6 +181,10 @@ const PROTECTED_SUBMISSIONS: u64 = 1;
 /// of view records to import them again (tens of ms per frame). `NATIV64_IMPORT_CAP_MB`
 /// overrides it for measurement.
 const IMPORT_CAP: usize = 2048 << 20;
+/// All imports, protected ones included, stay within this many times the cap: without presents
+/// (loading, transitions) the previous frame never ends, and everything imported since would
+/// stay protected, so pinned, for good.
+const HARD_CAP_FACTOR: usize = 2;
 
 fn import_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -250,7 +254,8 @@ impl<'g> GpuMemory<'g> {
 
     /// Drops the imports not used for `idle` submissions, then the least recently used while
     /// more than `cap` bytes are imported, not counting (and never dropping) the imports used in
-    /// the last `PROTECTED_SUBMISSIONS + 1` submissions or since the previous frame began.
+    /// the last `PROTECTED_SUBMISSIONS + 1` submissions or since the previous frame began; then
+    /// the least recently used of all while more than `HARD_CAP_FACTOR * cap` bytes are imported.
     /// True when any went.
     fn retire(&mut self, idle: u64, cap: usize) -> bool {
         let epoch = self.epoch;
@@ -285,6 +290,22 @@ impl<'g> GpuMemory<'g> {
                 }
                 if let Some(i) = self.imports.remove(&s) {
                     bytes -= i.buffer.len;
+                    self.dropped.push((s, i.end));
+                }
+            }
+        }
+        let hard = cap.saturating_mul(HARD_CAP_FACTOR);
+        let mut all = self.imported_bytes();
+        if all > hard {
+            let mut by_age: Vec<(u64, usize)> =
+                self.imports.iter().map(|(&s, i)| (i.used, s)).collect();
+            by_age.sort_unstable();
+            for (_, s) in by_age {
+                if all <= hard {
+                    break;
+                }
+                if let Some(i) = self.imports.remove(&s) {
+                    all -= i.buffer.len;
                     self.dropped.push((s, i.end));
                 }
             }
@@ -804,12 +825,12 @@ mod tests {
         let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
         touch(a, 4 * WINDOW);
         let at = |w: usize| (a + w * WINDOW + 8) as u64;
-        // each frame: four submissions, one window each; a cap of one window
+        // each frame: four submissions, one window each; a cap of two windows (hard cap: four)
         let frame = |m: &mut GpuMemory| {
             for w in 0..4 {
                 m.translate(at(w), 4).unwrap();
                 m.sync_keeping(|_| Vec::new());
-                m.retire(IDLE_SUBMISSIONS, WINDOW);
+                m.retire(IDLE_SUBMISSIONS, 2 * WINDOW);
             }
             m.end_frame();
         };
@@ -827,10 +848,39 @@ mod tests {
         for _ in 0..3 {
             m.translate(at(0), 4).unwrap();
             m.sync();
-            m.retire(IDLE_SUBMISSIONS, 0);
+            m.retire(IDLE_SUBMISSIONS, WINDOW / 2);
             m.end_frame();
         }
         assert_eq!(m.imports(), 1);
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn protected_imports_stay_within_the_hard_cap() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let a = table::alloc(0, 4 * WINDOW, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 4 * WINDOW);
+        let at = |w: usize| (a + w * WINDOW + 8) as u64;
+        // two frames ended, then none (a loading screen): every import made since stays
+        // protected from the soft cap
+        m.end_frame();
+        m.end_frame();
+        for w in 0..4 {
+            m.translate(at(w), 4).unwrap();
+            m.sync();
+            m.retire(IDLE_SUBMISSIONS, WINDOW);
+        }
+        assert!(
+            m.imported_bytes() <= HARD_CAP_FACTOR * WINDOW,
+            "{:#x}",
+            m.imported_bytes()
+        );
+        // the least recently used went: the last window is still imported
+        assert!(m.hit_quiet(at(3) as usize, at(3) as usize + 4));
+        assert!(!m.hit_quiet(at(0) as usize, at(0) as usize + 4));
         table::release(a).unwrap();
         m.sync();
     }
@@ -880,10 +930,10 @@ mod tests {
         touch(a, 4 * WINDOW);
         let at = |w: usize| (a + w * WINDOW + 8) as u64;
         let first: Vec<_> = (0..4).map(|w| m.translate(at(w), 4).unwrap()).collect();
-        // a cap of one window, a working set of four: every submission uses all of them
+        // a cap of two windows, a working set of four: every submission uses all of them
         for _ in 0..5 {
             m.sync();
-            assert!(!m.retire(IDLE_SUBMISSIONS, WINDOW));
+            assert!(!m.retire(IDLE_SUBMISSIONS, 2 * WINDOW));
             assert!(m.dropped().is_empty(), "{:x?}", m.dropped());
             for (w, f) in first.iter().enumerate() {
                 assert_eq!(m.translate(at(w), 4).unwrap(), *f);
