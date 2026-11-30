@@ -686,6 +686,18 @@ pub fn is_committed(addr: usize, size: usize) -> bool {
     committed_in(&table(), addr, end)
 }
 
+/// Whether the page at `addr` is no committed memory: outside every allocation, or reserved
+/// only (decommitted or released). A `PAGE_NOACCESS` page is still committed.
+pub fn is_decommitted(addr: usize) -> bool {
+    let t = table();
+    find(&t, addr & !(PAGE - 1)).is_none_or(|b| {
+        t.regions[&b]
+            .pages
+            .get((addr - b) / PAGE)
+            .is_none_or(|&p| p == 0)
+    })
+}
+
 fn committed_in(t: &Table, addr: usize, end: usize) -> bool {
     let Some(b) = find(t, addr & !(PAGE - 1)) else {
         return false;

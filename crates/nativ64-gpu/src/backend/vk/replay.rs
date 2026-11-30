@@ -167,7 +167,7 @@ fn host_memory_note() -> String {
     format!(
         "host: anon {after} MiB (trim freed {} MiB; malloc in use {} MiB, of it mmapped {} MiB, \
          free {} MiB), shmem {} MiB, xmem pages {} MiB, xmem file {} MiB, pipeline objects {} \
-         ({} MiB copied)",
+         ({} MiB copied); {}",
         before.saturating_sub(after),
         m.uordblks.saturating_add(m.hblkhd) >> 20,
         m.hblkhd >> 20,
@@ -176,7 +176,8 @@ fn host_memory_note() -> String {
         held >> 20,
         file >> 20,
         crate::d3d12::pipeline::live().0,
-        crate::d3d12::pipeline::live().1 >> 20
+        crate::d3d12::pipeline::live().1 >> 20,
+        crate::xmem::pool_breakdown()
     )
 }
 

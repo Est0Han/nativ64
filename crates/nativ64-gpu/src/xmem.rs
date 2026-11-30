@@ -127,7 +127,34 @@ struct PhysicalPool {
     /// The addresses viewing each slot now (entries only when not empty: one address per
     /// entry of `views`).
     mapped: std::collections::HashMap<usize, Vec<usize>>,
+    /// Held slots no address views any more: how the last view went, the `GPU_SYNCS` count
+    /// then, and whether `release_unviewed` has punched their zero pages since.
+    unviewed: std::collections::HashMap<usize, Unviewed>,
 }
+
+/// How a held slot lost its last view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unview {
+    /// `XMemMapPhysicalPages*` with no page (the title unmapped it).
+    Unmap = 0,
+    /// Another page mapped over its address.
+    Remap = 1,
+    /// A tile mapping (`UpdateTileMappings`) unmapped or re-aliased its address.
+    Tile = 2,
+    /// `VirtualFree` (decommit or release) of the address it was mapped at.
+    Freed = 3,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Unviewed {
+    why: Unview,
+    since: u64,
+    punched: bool,
+}
+
+/// Submissions the GPU backend synced (`note_gpu_sync`): each drops the imports over ranges
+/// changed before it, with the queue idle.
+static GPU_SYNCS: AtomicU64 = AtomicU64::new(0);
 
 fn pool() -> &'static Mutex<PhysicalPool> {
     static P: OnceLock<Mutex<PhysicalPool>> = OnceLock::new();
@@ -319,7 +346,7 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
     let api = nativ64::api_ms_win_core_memory::free;
     if pages.is_null() {
         let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
-        forget_views(&mut p, base, n);
+        forget_views(&mut p, base, n, Unview::Unmap);
         drop(p);
         return api(base, len, 0x4000).is_ok();
     }
@@ -339,7 +366,7 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
     if nativ64::api_ms_win_core_memory::mark_mapped(base, len, protect).is_err() {
         return false;
     }
-    forget_views(&mut p, base, n);
+    forget_views(&mut p, base, n, Unview::Remap);
     let runs = slot_runs(&slots) as u64;
     MAP_CALLS.fetch_add(1, Ordering::Relaxed);
     MAP_PAGES.fetch_add(n as u64, Ordering::Relaxed);
@@ -393,21 +420,32 @@ fn view_protect(base: usize) -> u32 {
 }
 
 /// Drops the reverse-table entries of `n` pages from `base`.
-fn forget_views(p: &mut PhysicalPool, base: usize, n: usize) {
+fn forget_views(p: &mut PhysicalPool, base: usize, n: usize, why: Unview) {
     for i in 0..n {
         let a = base + i * PHYSICAL_PAGE;
         if let Some(s) = p.views.remove(&a) {
-            drop_view(p, s, a);
+            drop_view(p, s, a, why);
         }
     }
 }
 
 /// Removes `address` from the views of `slot`.
-fn drop_view(p: &mut PhysicalPool, slot: usize, address: usize) {
+fn drop_view(p: &mut PhysicalPool, slot: usize, address: usize, why: Unview) {
     if let Some(v) = p.mapped.get_mut(&slot) {
         v.retain(|&x| x != address);
         if v.is_empty() {
             p.mapped.remove(&slot);
+            if p.live.contains(&slot) {
+                let since = GPU_SYNCS.load(Ordering::Acquire);
+                p.unviewed.insert(
+                    slot,
+                    Unviewed {
+                        why,
+                        since,
+                        punched: false,
+                    },
+                );
+            }
         }
     }
 }
@@ -416,8 +454,9 @@ fn drop_view(p: &mut PhysicalPool, slot: usize, address: usize) {
 fn add_view(p: &mut PhysicalPool, address: usize, slot: usize) {
     // a view replaced without `forget_views` first: drop the old slot's count
     if let Some(old) = p.views.insert(address, slot) {
-        drop_view(p, old, address);
+        drop_view(p, old, address, Unview::Remap);
     }
+    p.unviewed.remove(&slot);
     p.mapped.entry(slot).or_default().push(address);
 }
 
@@ -479,7 +518,7 @@ pub fn alias_pages(dst: usize, src: &[usize]) -> bool {
     if nativ64::api_ms_win_core_memory::mark_mapped(dst, len, protect).is_err() {
         return false;
     }
-    forget_views(&mut p, dst, n);
+    forget_views(&mut p, dst, n, Unview::Tile);
     for (i, &s) in slots.iter().enumerate() {
         // SAFETY: replaces pages of a reservation the table owns with a view of the pool file.
         let m = unsafe {
@@ -513,7 +552,7 @@ pub fn unmap_pages(dst: usize, pages: usize) -> bool {
         return false;
     }
     let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
-    forget_views(&mut p, dst, pages);
+    forget_views(&mut p, dst, pages, Unview::Tile);
     // SAFETY: replaces pages of a reservation the table owns with fresh anonymous memory.
     let m = unsafe {
         libc::mmap(
@@ -649,6 +688,209 @@ pub fn pool_usage() -> (u64, u64) {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
     (held, if ok { st.st_blocks as u64 * 512 } else { 0 })
+}
+
+/// The GPU backend synced a submission with the queue idle: the imports over the ranges
+/// changed before that sync are gone.
+pub fn note_gpu_sync() {
+    GPU_SYNCS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Most slots `release_unviewed` reads in one call (4 MiB).
+const RELEASE_BATCH: usize = 64;
+
+/// Bytes `release_unviewed` punched since the start, by `Unview`.
+static RELEASED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Bytes of data (`SEEK_DATA`, 4 KiB pages) the pool file holds in `from..to`.
+fn data_bytes(fd: libc::c_int, from: usize, to: usize) -> u64 {
+    let mut bytes = 0;
+    let mut at = from as libc::off_t;
+    let to = to as libc::off_t;
+    while at < to {
+        // SAFETY: plain lseeks on the pool's own descriptor.
+        let d = unsafe { libc::lseek(fd, at, libc::SEEK_DATA) };
+        if d < 0 || d >= to {
+            break;
+        }
+        let h = unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) }.min(to);
+        if h <= d {
+            break;
+        }
+        bytes += (h - d) as u64;
+        at = h;
+    }
+    bytes
+}
+
+/// Punches the 4 KiB pages of `slot` that hold only zeros out of the file; bytes of data
+/// that left it.
+fn punch_zero_pages(fd: libc::c_int, slot: usize, buf: &mut [u8]) -> u64 {
+    let (from, to) = (slot * PHYSICAL_PAGE, (slot + 1) * PHYSICAL_PAGE);
+    let before = data_bytes(fd, from, to);
+    if before == 0 {
+        return 0;
+    }
+    // SAFETY: reads the slot into a buffer of its size (a hole reads zeros, filling nothing).
+    let n = unsafe {
+        libc::pread(
+            fd,
+            buf.as_mut_ptr().cast(),
+            PHYSICAL_PAGE,
+            from as libc::off_t,
+        )
+    };
+    if n != PHYSICAL_PAGE as isize {
+        return 0;
+    }
+    let zero: Vec<bool> = buf
+        .chunks(PAGE_SIZE)
+        .map(|c| c.iter().all(|&b| b == 0))
+        .collect();
+    let mut i = 0;
+    while i < zero.len() {
+        if !zero[i] {
+            i += 1;
+            continue;
+        }
+        let j = i + zero[i..].iter().take_while(|&&z| z).count();
+        // SAFETY: frees file pages of a slot nothing can write now (caller holds the lock).
+        unsafe {
+            libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                (from + i * PAGE_SIZE) as libc::off_t,
+                ((j - i) * PAGE_SIZE) as libc::off_t,
+            );
+        }
+        i = j;
+    }
+    before.saturating_sub(data_bytes(fd, from, to))
+}
+
+/// Forgets the views at addresses `VirtualFree` decommitted or released (the memory table has
+/// no committed page there any more): their slots are no longer reachable through them.
+fn forget_freed_views(p: &mut PhysicalPool) {
+    let gone: Vec<usize> = p
+        .views
+        .keys()
+        .copied()
+        .filter(|&a| nativ64::api_ms_win_core_memory::is_decommitted(a))
+        .collect();
+    for a in gone {
+        forget_views(p, a, 1, Unview::Freed);
+    }
+}
+
+/// Gives back the pages of held slots no address views that hold only zeros, once two GPU
+/// syncs passed since their last view went: the first drops any import over that address
+/// (every unview records a change), so no device write can land in the slot, and nothing else
+/// reaches a slot without a view. Their other data stays: the console keeps a physical page's
+/// contents while it is unmapped and shows them when it is mapped again; a punched page reads
+/// zeros, the bytes it held. At most `RELEASE_BATCH` slots a call, each under the pool lock (a
+/// map waits). Returns the bytes given back.
+pub fn release_unviewed() -> u64 {
+    let now = GPU_SYNCS.load(Ordering::Acquire);
+    let due: Vec<usize> = {
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        if p.fd.is_none() || p.unviewed.is_empty() && p.views.is_empty() {
+            return 0;
+        }
+        if now.is_multiple_of(512) {
+            forget_freed_views(&mut p);
+        }
+        p.unviewed
+            .iter()
+            .filter(|(_, u)| !u.punched && now >= u.since + 2)
+            .map(|(&s, _)| s)
+            .take(RELEASE_BATCH)
+            .collect()
+    };
+    let mut buf = vec![0u8; PHYSICAL_PAGE];
+    let mut total = 0;
+    for slot in due {
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fd) = p.fd else { break };
+        // mapped again or freed since
+        let Some(u) = p.unviewed.get_mut(&slot) else {
+            continue;
+        };
+        u.punched = true;
+        let why = u.why;
+        let n = punch_zero_pages(fd, slot, &mut buf);
+        RELEASED[why as usize].fetch_add(n, Ordering::Relaxed);
+        total += n;
+    }
+    total
+}
+
+/// The pool file's data by what its slots are, for the memory line: viewed now; held with no
+/// view, by how the last one went (unmap, remap, tile, freed), with what `release_unviewed`
+/// punched out of them so far; held and never mapped; free (punched at free, so 0).
+pub fn pool_breakdown() -> String {
+    // 0 viewed, 1..=4 unviewed by `Unview`, 5 never mapped, 6 free
+    let (fd, kind, slots) = {
+        let mut p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fd) = p.fd else {
+            return String::from("pool empty");
+        };
+        forget_freed_views(&mut p);
+        let mut kind = vec![6u8; p.spanned];
+        let mut slots = [0usize; 7];
+        for &s in &p.live {
+            kind[s] = match p.unviewed.get(&s) {
+                Some(u) => 1 + u.why as u8,
+                None if p.mapped.contains_key(&s) => 0,
+                None => 5,
+            };
+        }
+        for &k in &kind {
+            slots[k as usize] += 1;
+        }
+        (fd, kind, slots)
+    };
+    let mut bytes = [0u64; 7];
+    let end = kind.len() * PHYSICAL_PAGE;
+    let mut at = 0usize;
+    while at < end {
+        // SAFETY: plain lseeks on the pool's descriptor (stats only: the pool may change).
+        let d = unsafe { libc::lseek(fd, at as libc::off_t, libc::SEEK_DATA) };
+        if d < 0 || d as usize >= end {
+            break;
+        }
+        let h = (unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) } as usize).min(end);
+        let mut x = d as usize;
+        while x < h {
+            let next = ((x / PHYSICAL_PAGE + 1) * PHYSICAL_PAGE).min(h);
+            bytes[kind[x / PHYSICAL_PAGE] as usize] += (next - x) as u64;
+            x = next;
+        }
+        at = h.max(d as usize + 1);
+    }
+    let mib = |b: u64| b >> 20;
+    let r: Vec<u64> = RELEASED.iter().map(|r| r.load(Ordering::Relaxed)).collect();
+    format!(
+        "pool data: viewed {} MiB ({} slots); unviewed unmap/remap/tile/freed {}/{}/{}/{} MiB \
+         ({}/{}/{}/{} slots), zero pages punched {}/{}/{}/{} MiB; never mapped {} MiB ({} \
+         slots); free {} MiB",
+        mib(bytes[0]),
+        slots[0],
+        mib(bytes[1]),
+        mib(bytes[2]),
+        mib(bytes[3]),
+        mib(bytes[4]),
+        slots[1],
+        slots[2],
+        slots[3],
+        slots[4],
+        mib(r[0]),
+        mib(r[1]),
+        mib(r[2]),
+        mib(r[3]),
+        mib(bytes[5]),
+        slots[5],
+        mib(bytes[6]),
+    )
 }
 
 /// Takes `n` page frame numbers from the pool (all or none); `None` when there is no room or the
@@ -866,6 +1108,7 @@ nativ64::win32! {
             p.live.remove(&slot);
             p.free.push(slot);
             p.in_use -= 1;
+            p.unviewed.remove(&slot);
             let views = p.mapped.remove(&slot).unwrap_or_default();
             for a in views {
                 p.views.remove(&a);
@@ -1174,6 +1417,82 @@ mod tests {
         // SAFETY: plain lseek on the pool's own descriptor.
         let data = unsafe { libc::lseek(p.fd.unwrap(), at, libc::SEEK_DATA) };
         data >= 0 && data < at + PHYSICAL_PAGE as libc::off_t
+    }
+
+    /// Bytes of data the pool file holds in the slot of page `number`.
+    fn slot_data(number: usize) -> u64 {
+        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = live_slot(&p, number).expect("live slot");
+        data_bytes(
+            p.fd.unwrap(),
+            slot * PHYSICAL_PAGE,
+            (slot + 1) * PHYSICAL_PAGE,
+        )
+    }
+
+    #[test]
+    fn an_unmapped_held_page_gives_back_its_zero_pages_and_keeps_its_data() {
+        unsafe {
+            let (base, pages) = region_with_pages(2, 2);
+            // both slots fully written: the first holds data in its first 4 KiB only
+            std::ptr::write_bytes(base as *mut u8, 0, 2 * PHYSICAL_PAGE);
+            std::ptr::write_bytes(base as *mut u8, 0xab, PAGE_SIZE);
+            assert_eq!(slot_data(pages[0]), PHYSICAL_PAGE as u64);
+            assert_eq!(
+                XMemMapPhysicalPages(base as *mut c_void, 1, std::ptr::null()),
+                base as *mut c_void
+            );
+            let slot = live_slot(&pool().lock().unwrap(), pages[0]).unwrap();
+            let entry = |s| pool().lock().unwrap().unviewed.get(&s).copied();
+            let u = entry(slot).expect("recorded as unviewed");
+            assert_eq!(u.why, Unview::Unmap);
+            assert!(!u.punched);
+            // the GPU syncs twice (the first drops the imports over the address); other
+            // tests' slots may fill a batch, so release until this one is done
+            note_gpu_sync();
+            note_gpu_sync();
+            for _ in 0..1000 {
+                if entry(slot).is_some_and(|u| u.punched) {
+                    break;
+                }
+                release_unviewed();
+            }
+            assert!(entry(slot).unwrap().punched);
+            assert_eq!(
+                slot_data(pages[0]),
+                PAGE_SIZE as u64,
+                "only the written page stays"
+            );
+            assert_eq!(
+                slot_data(pages[1]),
+                PHYSICAL_PAGE as u64,
+                "a viewed slot is never punched"
+            );
+            // mapped again: the data is back, the rest reads zero
+            assert_eq!(
+                XMemMapPhysicalPages(base as *mut c_void, 1, pages.as_ptr()),
+                base as *mut c_void
+            );
+            assert!(entry(slot).is_none());
+            assert_eq!((base as *const u8).add(PAGE_SIZE - 1).read(), 0xab);
+            assert_eq!((base as *const u8).add(PAGE_SIZE).read(), 0);
+            XMemFreePhysicalPages(2, pages.as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_decommitted_view_no_longer_views_its_slot() {
+        unsafe {
+            let (base, pages) = region_with_pages(2, 1);
+            assert!(is_pool_backed(base));
+            nativ64::api_ms_win_core_memory::free(base, PHYSICAL_PAGE, 0x4000).unwrap();
+            forget_freed_views(&mut pool().lock().unwrap());
+            assert!(!is_pool_backed(base));
+            let slot = live_slot(&pool().lock().unwrap(), pages[0]).unwrap();
+            let why = pool().lock().unwrap().unviewed.get(&slot).map(|u| u.why);
+            assert_eq!(why, Some(Unview::Freed));
+            XMemFreePhysicalPages(1, pages.as_ptr());
+        }
     }
 
     #[test]

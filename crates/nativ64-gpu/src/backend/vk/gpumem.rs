@@ -354,6 +354,10 @@ impl<'g> GpuMemory<'g> {
         }
         self.keep_held(IDLE_SUBMISSIONS, held);
         any |= self.retire(IDLE_SUBMISSIONS, import_cap());
+        // the imports over every range changed before this sync are gone: pool slots left
+        // with no view since the previous one can give their zero pages back
+        crate::xmem::note_gpu_sync();
+        crate::xmem::release_unviewed();
         any
     }
 
