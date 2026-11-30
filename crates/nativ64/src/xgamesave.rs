@@ -255,8 +255,14 @@ impl Container {
     }
 }
 impl Update {
-    fn new(container: Container, display: &str) -> Result<Self> {
+    fn new(container: Container, display: Option<&str>) -> Result<Self> {
         let _lock = container.provider.lock()?;
+        // No display name keeps the current one (empty for a new container).
+        let display = match display {
+            Some(d) => d.to_owned(),
+            None if container.exists()? => text_file(&container.path().join("display"))?,
+            None => String::new(),
+        };
         let dir = Directory::temporary(&container.provider.root, "update")?;
         let lease = Lock::acquire(&dir.0.join("lease"), false)?;
         for part in ["blobs", "names", "deletes"] {
@@ -279,15 +285,19 @@ impl Update {
             return Err(E_INVALIDARG);
         }
         let id = key(name.as_bytes());
-        if state.dir.0.join("names").join(&id).exists()
-            || state.dir.0.join("deletes").join(&id).exists()
-        {
-            return Err(E_INVALIDARG);
-        }
         let len = bytes.map_or(0, |b| b.len() as u64);
-        if state.bytes.saturating_add(len) > UPDATE_LIMIT {
+        // The last operation on a name wins: account for the one it replaces.
+        let earlier = fs::metadata(state.dir.0.join("blobs").join(&id)).map_or(0, |m| m.len());
+        if state.bytes.saturating_sub(earlier).saturating_add(len) > UPDATE_LIMIT {
             return Err(UPDATE_TOO_BIG);
         }
+        for part in ["blobs", "names", "deletes"] {
+            match fs::remove_file(state.dir.0.join(part).join(&id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_hr(e)),
+                _ => {}
+            }
+        }
+        state.bytes -= earlier.min(state.bytes);
         if let Some(bytes) = bytes {
             write_file(&state.dir.0.join("blobs").join(&id), bytes)?;
             write_file(&state.dir.0.join("names").join(&id), name.as_bytes())?;
@@ -377,7 +387,10 @@ impl Update {
             fs::rename(&pending.0, &old).map_err(io_hr)?;
         }
         state.submitted = true;
-        sync_dir(&p.root)?;
+        // The version is published; a failed directory sync must not report a failed commit.
+        if let Err(e) = sync_dir(&p.root) {
+            eprintln!("nativ64: XGameSave root sync failed after commit: {e:#x}");
+        }
         Ok(())
     }
 }
@@ -404,9 +417,13 @@ struct ContainerInfo {
 }
 type BlobCallback = unsafe extern "win64" fn(*const BlobInfo, *mut c_void) -> bool;
 type ContainerCallback = unsafe extern "win64" fn(*const ContainerInfo, *mut c_void) -> bool;
+// Snapshots up to this many blobs pin each version with an open descriptor; larger ones
+// reopen blob by blob, so the descriptor count stays bounded.
+const PIN_LIMIT: usize = 64;
 struct ReadEntry {
     name: CString,
-    file: File,
+    path: PathBuf,
+    file: Option<File>,
     len: u32,
 }
 struct ReadSet(Vec<ReadEntry>);
@@ -429,10 +446,13 @@ impl ReadSet {
             offset += bytes.len();
             let data = out.add(offset);
             use std::io::{Seek, SeekFrom};
-            entry.file.seek(SeekFrom::Start(0)).map_err(io_hr)?;
-            entry
-                .file
-                .read_exact(std::slice::from_raw_parts_mut(data, entry.len as usize))
+            let mut local = None;
+            let file = match entry.file.as_mut() {
+                Some(f) => f,
+                None => local.insert(File::open(&entry.path).map_err(io_hr)?),
+            };
+            file.seek(SeekFrom::Start(0)).map_err(io_hr)?;
+            file.read_exact(std::slice::from_raw_parts_mut(data, entry.len as usize))
                 .map_err(io_hr)?;
             out.add(index * std::mem::size_of::<Blob>())
                 .cast::<Blob>()
@@ -448,19 +468,39 @@ impl ReadSet {
         Ok(())
     }
 }
+fn snapshot_info(c: &Container) -> Result<Vec<ReadEntry>> {
+    let _lock = c.provider.lock()?;
+    if !c.exists()? {
+        return Err(MISSING_BLOB);
+    }
+    let dir = c.path();
+    let mut result = Vec::new();
+    for e in entries(&dir.join("names"))? {
+        let e = e.map_err(io_hr)?;
+        let id = e.file_name();
+        let path = dir.join("blobs").join(&id);
+        let len = fs::metadata(&path).map_err(io_hr)?.len();
+        if len > u32::MAX as u64 {
+            return Err(NO_ACCESS);
+        }
+        result.push(ReadEntry {
+            name: CString::new(text_file(&e.path())?).map_err(|_| NO_ACCESS)?,
+            path,
+            file: None,
+            len: len as u32,
+        });
+    }
+    Ok(result)
+}
 fn snapshot(c: &Container, names: Option<Vec<String>>) -> Result<ReadSet> {
     let _lock = c.provider.lock()?;
     if !c.exists()? {
-        return if names.as_ref().is_some_and(|n| !n.is_empty()) {
-            Err(MISSING_BLOB)
-        } else {
-            Ok(ReadSet(Vec::new()))
-        };
+        return Err(MISSING_BLOB);
     }
     let dir = c.path();
     let names = match names {
-        Some(n) => n,
-        None => entries(&dir.join("names"))?
+        Some(n) if !n.is_empty() => n,
+        _ => entries(&dir.join("names"))?
             .map(|e| text_file(&e.map_err(io_hr)?.path()))
             .collect::<Result<Vec<_>>>()?,
     };
@@ -474,17 +514,23 @@ fn snapshot(c: &Container, names: Option<Vec<String>>) -> Result<ReadSet> {
         if text_file(&dir.join("names").join(&id))? != name {
             return Err(NO_ACCESS);
         }
-        let file = File::open(dir.join("blobs").join(&id)).map_err(io_hr)?;
-        let len = file.metadata().map_err(io_hr)?.len();
+        let path = dir.join("blobs").join(&id);
+        let len = fs::metadata(&path).map_err(io_hr)?.len();
         total = total.saturating_add(len);
         if total > QUOTA || len > u32::MAX as u64 {
             return Err(NO_ACCESS);
         }
         result.push(ReadEntry {
             name: CString::new(name).map_err(|_| NO_ACCESS)?,
-            file,
+            path,
+            file: None,
             len: len as u32,
         });
+    }
+    if result.len() <= PIN_LIMIT {
+        for entry in &mut result {
+            entry.file = Some(File::open(&entry.path).map_err(io_hr)?);
+        }
     }
     Ok(ReadSet(result))
 }
@@ -644,10 +690,9 @@ unsafe fn open_provider(
     if user.is_null() {
         return Err(E_INVALIDARG);
     }
-    let config = text(config)?;
-    if config.is_empty() {
-        return Err(E_INVALIDARG);
-    }
+    // NULL and "" both name the default configuration.
+    let config = if config.is_null() { "" } else { text(config)? };
+    let config = if config.is_empty() { "default" } else { config };
     Provider::open(location(config)?)
 }
 
@@ -799,26 +844,32 @@ fn report_containers(
                 continue;
             }
             let dir = e.path();
-            let name = text_file(&dir.join("name"))?;
-            if !filter(&name) {
-                continue;
+            // A damaged container directory is skipped rather than failing the listing.
+            let record = (|| -> Result<Option<_>> {
+                let name = text_file(&dir.join("name"))?;
+                if !filter(&name) {
+                    return Ok(None);
+                }
+                let display = text_file(&dir.join("display"))?;
+                let count = entries(&dir.join("names"))?.count() as u32;
+                let size = container_size(&dir)?;
+                let modified = fs::metadata(dir.join("display"))
+                    .and_then(|m| m.modified())
+                    .map_err(io_hr)?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                Ok(Some((
+                    CString::new(name).map_err(|_| NO_ACCESS)?,
+                    CString::new(display).map_err(|_| NO_ACCESS)?,
+                    count,
+                    size,
+                    modified,
+                )))
+            })();
+            if let Ok(Some(record)) = record {
+                records.push(record);
             }
-            let display = text_file(&dir.join("display"))?;
-            let count = entries(&dir.join("names"))?.count() as u32;
-            let size = container_size(&dir)?;
-            let modified = fs::metadata(dir.join("display"))
-                .and_then(|m| m.modified())
-                .map_err(io_hr)?
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            records.push((
-                CString::new(name).map_err(|_| NO_ACCESS)?,
-                CString::new(display).map_err(|_| NO_ACCESS)?,
-                count,
-                size,
-                modified,
-            ));
         }
         records
     };
@@ -883,9 +934,12 @@ fn report_blobs(
     callback: Option<BlobCallback>,
 ) -> Result<()> {
     let callback = callback.ok_or(E_INVALIDARG)?;
-    let read = snapshot(c, None)?;
+    // Metadata only: no blob is opened, whatever the count.
+    let read = match snapshot_info(c) {
+        Err(MISSING_BLOB) => Vec::new(),
+        other => other?,
+    };
     for entry in read
-        .0
         .iter()
         .filter(|e| e.name.to_bytes().starts_with(prefix.as_bytes()))
     {
@@ -997,7 +1051,14 @@ unsafe extern "win64" fn create_update(
 ) -> i32 {
     trace("CreateUpdate");
     hr(output(out, || {
-        Update::new(handle(c)?.clone(), text(display)?)
+        Update::new(
+            handle(c)?.clone(),
+            if display.is_null() {
+                None
+            } else {
+                Some(text(display)?)
+            },
+        )
     }))
 }
 unsafe extern "win64" fn close_update(_: This, u: *mut Update) {
@@ -1109,7 +1170,7 @@ mod tests {
         }
     }
     fn commit(c: &Container, changes: &[(&str, Option<&[u8]>)]) {
-        let u = Update::new(c.clone(), "test display").unwrap();
+        let u = Update::new(c.clone(), Some("test display")).unwrap();
         for (name, bytes) in changes {
             u.change(name, *bytes).unwrap();
         }
@@ -1223,7 +1284,7 @@ mod tests {
                 write(obj, u, c"../beta".as_ptr(), b"12345".as_ptr(), 5),
                 S_OK
             );
-            assert!(snapshot(&*c, None).unwrap().0.is_empty());
+            assert_eq!(snapshot(&*c, None).err(), Some(MISSING_BLOB));
             assert_eq!(submit(obj, u), S_OK);
             assert_eq!(submit(obj, u), E_INVALIDARG);
             close_u(obj, u);
@@ -1349,7 +1410,7 @@ mod tests {
                 available as u64,
                 (QUOTA - 13).min(free_space(&root.0).unwrap())
             );
-            let u = Update::new(c.clone(), "changed").unwrap();
+            let u = Update::new(c.clone(), Some("changed")).unwrap();
             assert_eq!(delete_blob(null_mut(), &u, c"one".as_ptr()), S_OK);
             assert_eq!(submit_async(null_mut(), &u, &mut b), S_OK);
             assert_eq!(submit_result(null_mut(), &mut b), S_OK);
@@ -1366,7 +1427,7 @@ mod tests {
         let p = provider(&root.0);
         let c = container(&p, "recover");
         commit(&c, &[("state", Some(b"committed"))]);
-        let live = Update::new(c.clone(), "live").unwrap();
+        let live = Update::new(c.clone(), Some("live")).unwrap();
         live.change("state", Some(b"pending")).unwrap();
         let live_path = live.state.lock().unwrap().dir.0.clone();
         let abandoned = root.0.join(".update-abandoned");
@@ -1410,7 +1471,7 @@ mod tests {
         let p = provider(&root.0);
         let c = container(&p, "quota");
         commit(&c, &[("original", Some(b"old"))]);
-        let u = Update::new(c.clone(), "next").unwrap();
+        let u = Update::new(c.clone(), Some("next")).unwrap();
         u.change("new", Some(b"new")).unwrap();
         // A sparse existing file exercises quota enforcement without allocating 256 MiB.
         let file = File::options()
@@ -1462,7 +1523,7 @@ mod tests {
         let root = sandbox();
         let p = provider(&root.0);
         let c = container(&p, "bounded");
-        let update = Update::new(c.clone(), "limit").unwrap();
+        let update = Update::new(c.clone(), Some("limit")).unwrap();
         let chunk = vec![0x5a; 1 << 20];
         for i in 0..16 {
             update.change(&format!("blob{i}"), Some(&chunk)).unwrap();
@@ -1636,6 +1697,8 @@ mod tests {
             let mut out = null_mut();
             assert_eq!(initialize_result(null_mut(), &mut b, &mut out), S_OK);
             let c = container(&*out, "empty");
+            commit(&c, &[("gone", Some(b"x"))]);
+            commit(&c, &[("gone", None)]);
             assert_eq!(read_async(null_mut(), &c, null(), 0, &mut b), S_OK);
             let mut count = 99;
             assert_eq!(
@@ -1655,5 +1718,91 @@ mod tests {
                 MISSING_BLOB
             );
         }
+    }
+
+    #[test]
+    fn default_config_display_and_repeated_changes_follow_the_reference() {
+        let root = sandbox();
+        let user = std::ptr::dangling::<c_void>();
+        unsafe {
+            for config in [null(), c"".as_ptr()] {
+                assert!(open_provider(user, config, |c| {
+                    assert_eq!(c, "default");
+                    Ok(root.0.clone())
+                })
+                .is_ok());
+            }
+        }
+        let p = provider(&root.0);
+        let c = container(&p, "test");
+        // A NULL display name keeps the current one.
+        commit(&c, &[("a", Some(b"1"))]);
+        let u = Update::new(c.clone(), None).unwrap();
+        u.change("a", Some(b"2")).unwrap();
+        u.submit().unwrap();
+        assert_eq!(
+            text_file(&c.path().join("display")).unwrap(),
+            "test display"
+        );
+        // The last operation on a blob wins; the replaced bytes leave the budget.
+        let u = Update::new(c.clone(), None).unwrap();
+        u.change("a", Some(&[7u8; 1000])).unwrap();
+        u.change("a", Some(b"final")).unwrap();
+        u.change("b", Some(b"x")).unwrap();
+        u.change("b", None).unwrap();
+        u.change("a", Some(&vec![1u8; UPDATE_LIMIT as usize]))
+            .unwrap();
+        u.change("a", Some(b"last")).unwrap();
+        u.submit().unwrap();
+        let read = snapshot(&c, None).unwrap();
+        assert_eq!(read.0.len(), 1);
+        assert_eq!(fs::read(&read.0[0].path).unwrap(), b"last");
+    }
+
+    #[test]
+    fn missing_container_reads_fail_and_damaged_ones_are_skipped() {
+        let root = sandbox();
+        let p = provider(&root.0);
+        let missing = container(&p, "missing");
+        assert_eq!(snapshot(&missing, None).err(), Some(MISSING_BLOB));
+        assert_eq!(
+            snapshot(&missing, Some(Vec::new())).err(),
+            Some(MISSING_BLOB)
+        );
+        assert!(snapshot_info(&missing).is_err());
+        let good = container(&p, "good");
+        commit(&good, &[("a", Some(b"1"))]);
+        fs::create_dir(p.root.join("c-damaged")).unwrap();
+        unsafe extern "win64" fn count(_: *const ContainerInfo, ctx: *mut c_void) -> bool {
+            *ctx.cast::<u32>() += 1;
+            true
+        }
+        let mut seen = 0u32;
+        assert_eq!(
+            report_containers(&p, |_| true, (&mut seen as *mut u32).cast(), Some(count)),
+            Ok(())
+        );
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn many_blobs_enumerate_and_read_without_holding_descriptors() {
+        let root = sandbox();
+        let p = provider(&root.0);
+        let c = container(&p, "many");
+        let names: Vec<String> = (0..PIN_LIMIT + 8).map(|i| format!("b{i}")).collect();
+        let changes: Vec<(&str, Option<&[u8]>)> = names
+            .iter()
+            .map(|n| (n.as_str(), Some(&b"x"[..])))
+            .collect();
+        commit(&c, &changes);
+        let info = snapshot_info(&c).unwrap();
+        assert_eq!(info.len(), names.len());
+        assert!(info.iter().all(|e| e.file.is_none()));
+        let mut read = snapshot(&c, None).unwrap();
+        assert!(read.0.iter().all(|e| e.file.is_none()));
+        let mut out = vec![0u8; read.size()];
+        unsafe { read.write(out.as_mut_ptr()).unwrap() };
+        assert_eq!(unsafe { contents(&out, names.len()) }.len(), names.len());
     }
 }
