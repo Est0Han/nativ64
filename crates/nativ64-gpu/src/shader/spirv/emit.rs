@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+mod code_data;
 mod mesh;
 mod resource;
 mod stage;
@@ -624,6 +625,8 @@ struct Tr<'a> {
     /// The invocations of a wave probe (`translate_wave`); `None` for one lane or a stage.
     wave_lanes: Option<u32>,
     extra_iface: Vec<u32>,
+    /// Read-only native constant arrays, shared by loads of the same byte range.
+    code_arrays: HashMap<(u32, u32), u32>,
 }
 
 /// What the host running the module offers, as far as the translator must know: a capability it
@@ -799,6 +802,7 @@ fn build<'a>(
         local_id: None,
         wave_lanes: lanes,
         extra_iface: Vec::new(),
+        code_arrays: HashMap::new(),
     };
     let entry = t.g.m.id();
     t.g.label(entry);
@@ -955,7 +959,8 @@ impl Tr<'_> {
             Src::CodeLo(_) | Src::CodeHi => {
                 return Err(SpirvError::Unsupported(Unsupported {
                     chunk: 9,
-                    op: "the program's own address".to_string(),
+                    op: "the program's own address outside a proven PC-relative constant load"
+                        .to_string(),
                 }))
             }
         })
@@ -996,6 +1001,22 @@ impl Tr<'_> {
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
+            if let Some(values) = self.code_load(i)? {
+                for ((reg, val), value) in i.dsts.iter().zip(values) {
+                    self.write(*reg, *val, Opd::V(value))?;
+                }
+                continue;
+            }
+            if i.srcs
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi))
+            {
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 9,
+                    op: format!("the program's own address outside a proven PC-relative constant load: {} at +{:#x}", i.instr.name(), i.instr.at),
+                }));
+            }
             let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
             match lane_use {
                 // a spill slot is one scalar variable per lane used; EXEC does not gate it

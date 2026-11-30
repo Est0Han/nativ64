@@ -551,6 +551,156 @@ fn module_of(f: &Func) -> Result<Vec<u32>, SpirvError> {
     Ok(p.words)
 }
 
+/// Synthetic appended constants at byte 0x104, addressed from s_getpc at byte 0.
+fn pc_func(offset: &[&str], loads: &[&str], count: usize) -> Func {
+    let mut lines = vec![
+        "[w64] s_getpc_b64 s[0:1]",
+        "[w64] s_add_u32 s0, s0, 0x100",
+        "[w64] s_addc_u32 s1, s1, 0",
+    ];
+    lines.extend_from_slice(offset);
+    lines.extend_from_slice(loads);
+    let mut c = code(&lines);
+    assert!(c.len() <= 0x104);
+    c.resize(0x104, 0);
+    for k in 0..count {
+        c.extend((0x80000000 | k as u32).to_le_bytes());
+    }
+    build(&c, 0, false, &EntryRegs::new().with_sgprs(8..12)).unwrap()
+}
+
+#[test]
+fn pc_relative_loads_use_bounded_constant_arrays() {
+    let bounded = ["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"];
+    for (load, n, first) in [
+        ("[w64] s_load_dword s4, s[0:1], s6", 1, 4),
+        ("[w64] s_load_dwordx2 s[4:5], s[0:1], s6", 2, 4),
+        ("[w64] s_load_dwordx4 s[16:19], s[0:1], s6", 4, 16),
+        ("[w64] s_load_dwordx8 s[16:23], s[0:1], s6", 8, 16),
+        ("[w64] s_load_dwordx16 s[16:31], s[0:1], s6", 16, 16),
+    ] {
+        let f = pc_func(&bounded, &[load, load], 31 + n);
+        let st = structure(&f).unwrap();
+        let p = translate(&f, &st).unwrap();
+        validate(&p.words);
+        // The two loads share one initializer, containing exactly the reachable native
+        // constants. Code, padding and spare constant words are not materialized.
+        let mut at = 5;
+        let mut arrays = 0;
+        let mut constants = HashMap::new();
+        while at < p.words.len() {
+            let len = (p.words[at] >> 16) as usize;
+            if p.words[at] & 0xffff == spirv::Op::Constant as u32 && len == 4 {
+                constants.insert(p.words[at + 2], p.words[at + 3]);
+            }
+            if p.words[at] & 0xffff == spirv::Op::ConstantComposite as u32 {
+                arrays += 1;
+                assert_eq!(len - 3, 31 + n);
+                let values: Vec<_> = p.words[at + 3..at + len]
+                    .iter()
+                    .map(|id| constants[id])
+                    .collect();
+                assert_eq!(
+                    values,
+                    (0..31 + n)
+                        .map(|k| 0x80000000 | k as u32)
+                        .collect::<Vec<_>>()
+                );
+            }
+            at += len;
+        }
+        assert_eq!(arrays, 1);
+        let run = runner(&p);
+        for input in [0, 1, 31, 63, u32::MAX] {
+            let want = (0..n)
+                .map(|j| {
+                    (
+                        (Reg::S((first + j) as u16), false),
+                        0x80000000 | ((input & 31) + j as u32),
+                    )
+                })
+                .collect();
+            on_gpu(&run, &p, &[load], &[(Reg::S(8), input)], &want);
+        }
+        // A real stage must also avoid the backend's arbitrary-memory-address refusal.
+        let io = crate::shader::io::StageIo::Compute(crate::shader::io::CsIo {
+            user: 8..12,
+            tables: Default::default(),
+            group: [64, 1, 1],
+            group_ids: Vec::new(),
+            thread_ids: 0,
+            used: Vec::new(),
+            lds_bytes: 0,
+        });
+        let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
+        validate(&t.words);
+        assert!(!t.memory_addresses);
+    }
+    // An unaligned SGPR offset loses its low bits independently of the immediate.
+    let f = pc_func(
+        &["[w64] s_and_b32 s6, s8, 31"],
+        &["[w64] s_load_dword s4, s[0:1], s6 offset:0x4"],
+        9,
+    );
+    let p = translate(&f, &structure(&f).unwrap()).unwrap();
+    validate(&p.words);
+    let run = runner(&p);
+    for input in [0, 3, 7, 31] {
+        let want = [((Reg::S(4), false), 0x80000000 | ((input & 31) / 4 + 1))].into();
+        on_gpu(&run, &p, &[], &[(Reg::S(8), input)], &want);
+    }
+}
+
+#[test]
+fn pc_relative_loads_refuse_unproved_or_external_addresses() {
+    let load = "[w64] s_load_dword s4, s[0:1], s6";
+    for (offset, loads, size, reason) in [
+        (
+            vec!["[w64] s_mov_b32 s6, s8"],
+            vec![load],
+            32,
+            "complete load range",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 12"],
+            vec![load],
+            31 * 1024 + 1,
+            "exceeds 16384 dwords",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_lshl_b32 s6, s6, 2"],
+            vec![load],
+            31,
+            "complete load range",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 3", "[w64] s_lshl_b32 s6, s6, 31"],
+            vec![load],
+            32,
+            "no proven unsigned bounds",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31"],
+            vec!["[w64] s_load_dword s4, s[0:1], s6 offset:-0x4"],
+            32,
+            "may be negative",
+        ),
+        (
+            vec!["[w64] s_and_b32 s6, s8, 31", "[w64] s_add_u32 s0, s0, s8"],
+            vec![load],
+            32,
+            "outside a proven PC-relative",
+        ),
+    ] {
+        let f = pc_func(&offset, &loads, size);
+        let err = module_of(&f).unwrap_err();
+        assert!(
+            matches!(err, SpirvError::Unsupported(ref u) if u.op.contains(reason)),
+            "{err}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Optional: the same vectors on a Vulkan device (`NATIV64_SPIRV_RUN=1`), compared with the
 // evaluator register by register

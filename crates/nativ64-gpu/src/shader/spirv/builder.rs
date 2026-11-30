@@ -159,6 +159,15 @@ impl Module {
         id
     }
 
+    /// An array type with an independent layout. A logical Private array must not share
+    /// the ArrayStride decoration of an otherwise identical buffer-layout array.
+    pub fn array_type(&mut self, element: u32, length: u32) -> u32 {
+        let id = self.id();
+        self.globals
+            .push(inst(Op::TypeArray, &[id, element, length]));
+        id
+    }
+
     /// A global `OpVariable` (never deduplicated).
     pub fn global_var(&mut self, ptr_ty: u32, class: StorageClass, init: Option<u32>) -> u32 {
         let id = self.id();

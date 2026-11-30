@@ -103,7 +103,12 @@ fn reads_memory_addresses(
             let name = i.instr.name();
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
-                    if table_loads.contains_key(&(b, k)) {
+                    if table_loads.contains_key(&(b, k))
+                        || matches!(
+                            i.srcs.first().map(Vec::as_slice),
+                            Some([Src::CodeLo(_), Src::CodeHi])
+                        )
+                    {
                         None
                     } else {
                         i.srcs.first().map(Vec::as_slice)

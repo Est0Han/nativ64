@@ -155,6 +155,10 @@ fn getpc_offset_and_constant_data_fold() {
     w.resize(12, 0);
     w.extend([0x11111111, 0x3f800000, 0x33333333, 0x44444444]);
     let f = ir(&w);
+    assert!(
+        f.code_data.is_none(),
+        "folded loads need no retained native data"
+    );
     check(
         &f,
         "wave64
@@ -164,6 +168,33 @@ fn getpc_offset_and_constant_data_fold() {
          b0: ; +0x0 preds []
            %3:v0 = v_mov_b32 #0x3f800000 ; exec_lo=%1, exec_hi=%2, v0=%0
            s_endpgm",
+    );
+}
+
+#[test]
+fn code_load_alignment_applies_to_each_address_component() {
+    // getpc ends at 4; add 29 -> code+33. Base 33, immediate 3 and soffset 3
+    // each lose their low two bits: the load reads byte 32, not byte 36.
+    let mut w = vec![
+        0xbe801f00, 0x80009d00, 0x82018001, // getpc; add 29; addc 0
+        0xbe860383, // s_mov_b32 s6, 3
+        0xf4000100, 0x0c000003, // s_load_dword s4, s[0:1], s6 offset:3
+        0x7e000204, 0xbf810000, // v_mov_b32 v0, s4; endpgm
+    ];
+    w.extend([0x12345678, 0x87654321]);
+    let f = ir(&w);
+    assert!(f.to_string().contains("v_mov_b32 #0x12345678"), "{f}");
+    assert!(f.code_data.is_none());
+    // A negative combined offset stays symbolic even when its absolute address would
+    // lie inside the binary: the ISA does not define such a read.
+    let mut w = vec![
+        0xbe801f00, 0x8000a400, 0x82018001, 0xf4000100, 0xfa1ffffc, 0xbf810000,
+    ];
+    w.resize(12, 0);
+    let f = ir(&w);
+    assert!(
+        f.to_string().contains("s_load_dword {code+0x28, code.hi}"),
+        "{f}"
     );
 }
 
@@ -875,6 +906,7 @@ fn dead_phi_chains_and_cycles_go_in_one_round() {
     }));
     let mut f = Func {
         wave32: false,
+        code_data: None,
         blocks: vec![
             Block {
                 at: 0,

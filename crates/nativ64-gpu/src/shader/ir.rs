@@ -188,6 +188,16 @@ pub struct Func {
     pub idom: Vec<Option<BlockId>>,
     /// Reverse post-order from the entry.
     pub rpo: Vec<BlockId>,
+    /// The dwords after the last reachable instruction, retained only when a symbolic
+    /// code-address operand survives folding. Translation consumes this temporary copy.
+    pub code_data: Option<CodeData>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodeData {
+    /// Byte offset relative to the start of the native program.
+    pub at: u32,
+    pub words: Vec<u32>,
 }
 
 impl Func {
@@ -1292,11 +1302,17 @@ fn fold_load(i: &Instr, srcs: &[Vec<Src>], code: &[u8]) -> Option<Folded> {
     if base.get(1) != Some(&Src::CodeHi) {
         return None;
     }
-    let mut off = i64::from(o) + i64::from(i.mem.offset);
+    // RDNA2 7.2.1: each address component ignores its two low bits independently.
+    let mut offset = i64::from(i.mem.offset & !3);
     if let Some(s) = srcs.get(1) {
         let Src::Const(k) = s[0] else { return None };
-        off += i64::from(k);
+        offset += i64::from(k & !3);
     }
+    // A negative combined immediate/SGPR offset is undefined (RDNA2 7.2.1).
+    if offset < 0 {
+        return None;
+    }
+    let off = i64::from(o & !3) + offset;
     let n = match i.name() {
         "s_load_dword" => 1,
         "s_load_dwordx2" => 2,
@@ -1548,7 +1564,32 @@ pub fn build(code: &[u8], entry: usize, wave32: bool, regs: &EntryRegs) -> Resul
             args: BTreeMap::new(),
         };
         match b.run(raw, entry)? {
-            Step::Done(f) => return Ok(f),
+            Step::Done(mut f) => {
+                let symbolic = f
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .flat_map(|i| i.srcs.iter().flatten())
+                    .any(|s| matches!(s, Src::CodeLo(_) | Src::CodeHi));
+                if symbolic {
+                    let end = prog
+                        .instrs
+                        .iter()
+                        .map(|i| i.at + i.len)
+                        .max()
+                        .unwrap_or(code.len());
+                    f.code_data = Some(CodeData {
+                        at: end as u32,
+                        words: code[end..]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| u32::from_le_bytes(*b))
+                            .collect(),
+                    });
+                }
+                return Ok(f);
+            }
             Step::Jump { at, target } => {
                 resolved.insert(at, Resolved::Jump(target));
             }
@@ -1886,6 +1927,7 @@ impl Builder<'_> {
         }
         let mut f = Func {
             wave32: self.wave32,
+            code_data: None,
             blocks,
             entry: entry_id,
             vals: std::mem::take(&mut self.vals),

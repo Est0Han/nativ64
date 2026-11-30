@@ -887,6 +887,28 @@ one computed value) to a `Source`:
 | `Built { addr, words }` | code ORs a root descriptor's address into a V# (`s_or_b32 s1, s9, 0x10000`, `s2 = -1`, `s3` constant) **[seen]** | raw buffer at that address, size from `num_records` (−1 = unbounded), stride from dword 1 |
 | `Static(slot)` | root type 4 | sampler created at pipeline build from `RootSignature`'s static sampler |
 | `Code(offset)` | `s_getpc` + offset | constant data, folded at translation |
+
+**PC-relative constants.** Literal-offset `s_load_dword*` already fold in the IR.
+For a surviving `{CodeLo, CodeHi}` base, the emitter also supports scalar offsets whose
+inclusive unsigned bounds it proves from constants, copies, agreeing ranges of phis,
+constant masks, non-overflowing left shifts/adds and logical right shifts. Per AMD RDNA2
+sections 7.2.1 and 12.6, each address component ignores its two low bits independently;
+the combined immediate/SGPR offset must stay nonnegative. Every possible byte of the load
+must lie after the last reachable instruction and within the record's code slice. An
+unbounded offset, a wrapping expression, a read beyond that slice or dynamic arithmetic
+on the PC itself is refused with the instruction and missing proof; no title address is
+invented. This is synthetic coverage, not evidence that every reported PC refusal has
+this shape.
+
+Only programs retaining symbolic code operands keep a temporary copy of the trailing
+dwords in the IR. Each distinct proven read range becomes a read-only Private array with
+a constant initializer, capped at 16384 dwords and shared by identical ranges. It has its
+own undecorated array type, distinct from buffer arrays with explicit strides. No new
+descriptor, buffer upload or persistent CPU cache is needed; the temporary IR data is
+dropped after translation. Driver memory usage and execution have not been measured.
+Tests validate all five scalar load widths, numeric bit preservation, stage address
+classification, reuse, alignment and refusals; optional device vectors use the existing
+`NATIV64_SPIRV_RUN` harness.
 | `Memory` | address loaded from memory or root constants | raw BDA at the computed address |
 
 The layout and used tables say which root slot each user SGPR range is and how many dwords a
