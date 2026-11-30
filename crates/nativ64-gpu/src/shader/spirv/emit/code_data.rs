@@ -139,7 +139,7 @@ impl Tr<'_> {
                 .map(|&v| self.g.k(v))
                 .collect();
             let size = self.g.k(count);
-            let array = self.g.m.array_type(tu, size);
+            let array = self.g.m.fresh_array(tu, size);
             let init = self.g.m.global(Op::ConstantComposite, Some(array), &values);
             let ptr = self.g.t_ptr(StorageClass::Private, array);
             let var = self.g.m.global_var(ptr, StorageClass::Private, Some(init));
