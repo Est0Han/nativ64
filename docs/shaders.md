@@ -803,6 +803,9 @@ by [published RDNA2 measurements](https://github.com/Marvisak/VIctory/pull/606#i
 (facts only, no reference implementation copied).
 
 New non-quad swizzles require subgroups of at least 32 and converged per-lane flow.
+Quad-local swizzles retain their support under per-lane flow, including at a branch's
+join: the divergent-phi region alone does not invalidate a quad source. They keep the
+disabled/absent-source handling of the new translation.
 Graphics use subgroup shuffles; disabled or absent sources yield zero and EXEC-disabled
 destinations keep their previous value. Compute/mesh use local-index addressing and
 a workgroup exchange in a block every invocation runs once, including at equal widths.

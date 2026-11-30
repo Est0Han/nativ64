@@ -896,14 +896,16 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
             if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+                // Keep quad-local operations supported under lane-wise flow. These
+                // region sets include the join to reject divergent phis; membership
+                // alone does not make a quad source unavailable.
                 if matches!(
                     u,
                     LaneUse::RowShift { .. }
                         | LaneUse::MaskFirst
                         | LaneUse::MaskWord { .. }
                         | LaneUse::Swizzle { .. }
-                ) || (inst.instr.name() == "ds_swizzle_b32" && matches!(u, LaneUse::Quad { .. }))
-                {
+                ) {
                     let (divergent, looping) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
                     if divergent.contains(&b) || looping.contains(&b) {

@@ -8649,6 +8649,57 @@ fn ds_quad_swizzle_zeros_disabled_sources() {
 }
 
 #[test]
+fn ds_quad_swizzles_remain_supported_in_lane_regions_and_their_join() {
+    for (swizzle, xor) in [
+        ("ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,0,3,2)", 1),
+        (
+            "ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM,\"pppip\")",
+            2,
+        ),
+    ] {
+        for at_join in [false, true] {
+            let lines = if at_join {
+                vec![
+                    "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+                    "s_and_saveexec_b32 s4, vcc_lo",
+                    "s_cbranch_execz 1",
+                    "v_mov_b32 v2, 0",
+                    "s_mov_b32 exec_lo, s4",
+                    swizzle,
+                ]
+            } else {
+                vec![
+                    "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+                    "s_and_saveexec_b32 s4, vcc_lo",
+                    "s_cbranch_execz 2",
+                    swizzle,
+                ]
+            };
+            let (fun, st) = wave_ok(&lines);
+            assert!(st
+                .branches
+                .iter()
+                .any(|b| matches!(b, Some(BranchKind::Lane(_)))));
+            assert!(st
+                .masks
+                .lanes
+                .values()
+                .any(|u| matches!(u, LaneUse::Quad { .. })));
+            module_of(&fun).unwrap();
+            // Every lane enters, but the analysis must still accept the lane-wise branch.
+            for host in [8, 32, 64] {
+                for (l, out) in lock(&fun, &st, 64, host, |l| vec![(V0, 100 + l)])
+                    .iter()
+                    .enumerate()
+                {
+                    assert_eq!(get(out, V1), 100 + (l as u32 ^ xor));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ds_swizzles_refuse_unproved_per_lane_flow() {
     let lines = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
