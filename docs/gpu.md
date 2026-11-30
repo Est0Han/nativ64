@@ -632,6 +632,10 @@ for that submission: compiling its misses one after the other can hold it for te
   It reads every image back, so a run is slow (use `--timeout` of 60 or more); pipeline serials
   are not stable from one run to the next (threads), read them within one run.
 - `NATIV64_DUMP_EVERY=<n>` also keeps every `n`th frame (dense dumps around a moment of interest).
+- `NATIV64_DUMP_EVERY_S=<s>` (seconds, fractions allowed) replaces the 1, 2, 4, ... and every 60th
+  schedule by one presented frame every `s` seconds of wall time (the first present included), so
+  unattended runs on a hidden workspace, where a screen capture fails, still leave pictures. It
+  combines with `NATIV64_DUMP_FROM` and `NATIV64_DUMP_EVERY`; files keep the `frame_NNNNN.png` names.
 - `NATIV64_DUMP_FROM=<n>` skips the kept frames before `n` (to reach a late frame with
   `NATIV64_DUMP_TARGETS` in reasonable time); `NATIV64_DRAW_ONLY=<a>-<b>` records only draws `a`
   to `b` of each described frame (bisect which draw produces or breaks a pixel).

@@ -77,10 +77,49 @@ fn note_present_time(frame: u64) {
     *last = Some(now);
 }
 
+/// The presented frame `NATIV64_DUMP_EVERY_S` picked for a dump (0 until the first).
+static TIMED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `NATIV64_DUMP_EVERY_S=<s>` (seconds, may be fractional): the seconds between two timed dumps.
+fn timed_period() -> Option<std::time::Duration> {
+    static EVERY: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("NATIV64_DUMP_EVERY_S")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(std::time::Duration::from_secs_f64)
+    })
+}
+
+/// Whether a timed dump is due at `now`, the last one having been at `last` (None: none yet,
+/// so the first present gets one).
+fn timed_due(
+    now: std::time::Instant,
+    last: Option<std::time::Instant>,
+    period: std::time::Duration,
+) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= period)
+}
+
+/// Picks the frame `frame` for a timed dump when the period has passed since the last one.
+fn note_timed_dump(frame: u64) {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(period) = timed_period() else { return };
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if timed_due(now, *last, period) {
+        *last = Some(now);
+        TIMED_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Which presented frames are dumped: 1, 2, 4, 8, ... and every 60th, so a long run does not
 /// fill the disk with 4K PNGs. `NATIV64_DUMP_FROM=<n>` skips the frames before `n` (a late frame
 /// is then reached without paying for the dumps of the early ones). `NATIV64_DUMP_EVERY=<n>`
-/// also keeps every `n`th frame (dense dumps around a moment of interest).
+/// also keeps every `n`th frame (dense dumps around a moment of interest). With
+/// `NATIV64_DUMP_EVERY_S=<s>` the 1, 2, 4, ... and every 60th frame schedule gives way to one
+/// frame every `s` seconds of wall time (runs on a hidden workspace still get pictures).
 pub fn dump_wanted(frame: u64) -> bool {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
@@ -103,6 +142,11 @@ pub fn dump_wanted(frame: u64) -> bool {
             && (super::inspect::is_draws_frame(frame)
                 || (SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
                     && std::env::var_os("NATIV64_DUMP_DRAWS").is_none()));
+    }
+    if timed_period().is_some() {
+        return frame >= from
+            && (frame == TIMED_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+                || (every > 0 && frame.is_multiple_of(every)));
     }
     frame >= from
         && ((SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -154,6 +198,7 @@ impl<'g> VkBackend<'g> {
         self.frames += 1;
         self.draw.mem.end_frame();
         note_present_time(self.frames);
+        note_timed_dump(self.frames);
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
@@ -290,6 +335,16 @@ mod tests {
         assert_eq!(first_drawn(&planes, |x| x == 2), (2, Some(r)));
         assert_eq!(first_drawn(&planes, |_| true), (1, None));
         assert_eq!(first_drawn(&planes, |_| false), (1, None));
+    }
+
+    #[test]
+    fn timed_dumps_follow_the_period() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let p = Duration::from_secs(60);
+        assert!(timed_due(t, None, p));
+        assert!(!timed_due(t + Duration::from_secs(59), Some(t), p));
+        assert!(timed_due(t + Duration::from_secs(60), Some(t), p));
     }
 
     #[test]
