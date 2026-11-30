@@ -1495,11 +1495,14 @@ impl<'a> Tr<'a> {
             "image_gather4_lz" => (true, true),
             // explicit gradients, no level
             "image_sample_d" => (true, false),
+            // the level an implicit sample would take
+            "image_get_lod" => (false, false),
             _ => return Ok(None),
         };
         let grad = name == "image_sample_d";
         let gather = name == "image_gather4_lz";
         let cmp = name == "image_sample_c_lz";
+        let query = name == "image_get_lod";
         let m = i.img;
         if m.tfe || m.lwe || m.unorm {
             return refuse(&format!("{name} with tfe, lwe or unorm"));
@@ -1592,6 +1595,10 @@ impl<'a> Tr<'a> {
         for k in 0..ncoord {
             cs.push(self.address_f32(addr, m.a16, at_coord, k));
         }
+        // the level of an array's image takes no layer
+        if query && m.dim == 5 {
+            cs.pop();
+        }
         let coord = if m.dim == 3 {
             self.cube_direction(cs[0], cs[1], cs[2])
         } else if cs.len() == 1 {
@@ -1604,7 +1611,17 @@ impl<'a> Tr<'a> {
             self.g.op(Op::CompositeConstruct, tv, &cs)
         };
         let v4 = self.vec4(Class::Float);
-        let res = if gather {
+        let res = if query {
+            // x the level the sampler's clamps give, y the unclamped one (as D3D's
+            // CalculateLevelOfDetail and ...Unclamped); z and w read 0
+            self.g.m.capability(Capability::ImageQuery);
+            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+            let q = self.g.op(Op::ImageQueryLod, v2, &[si, coord]);
+            let x = self.g.op(Op::CompositeExtract, tf, &[q, 0]);
+            let y = self.g.op(Op::CompositeExtract, tf, &[q, 1]);
+            let zero = self.g.fconst(0.0);
+            self.g.op(Op::CompositeConstruct, v4, &[x, y, zero, zero])
+        } else if gather {
             let comp = self.g.k(chans[0]);
             self.g.op(Op::ImageGather, v4, &[si, coord, comp])
         } else if cmp {

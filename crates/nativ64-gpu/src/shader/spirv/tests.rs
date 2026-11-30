@@ -3910,6 +3910,44 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_get_lod_queries_the_level_of_the_sampled_image() {
+        const OP_IMAGE_QUERY_LOD: u32 = 105;
+        for sample in [
+            "image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            "image_get_lod v[4:5], v[1:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_get_lod v4, v[2:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+        ] {
+            let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            let q = insts(&t.words);
+            let q: Vec<_> = q
+                .iter()
+                .filter(|(op, _)| *op == OP_IMAGE_QUERY_LOD)
+                .collect();
+            assert_eq!(q.len(), 1, "{sample}");
+            // the coordinate is a 2-vector: an array's layer is not part of it
+            let coord = q[0].1[3];
+            let ty = insts(&t.words)
+                .into_iter()
+                .find(|(op, o)| *op != 54 && o.get(1) == Some(&coord))
+                .map(|(_, o)| o[0])
+                .unwrap();
+            let vec = insts(&t.words)
+                .into_iter()
+                .find(|(op, o)| *op == 23 && o[0] == ty)
+                .map(|(_, o)| o[2]);
+            assert_eq!(vec, Some(2), "{sample}");
+        }
+        // implicit derivatives: not in a vertex stage
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend(VREGS);
+        lines.push("image_get_lod v[4:5], v[2:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D");
+        lines.extend(VS_EXPORT);
+        let (chunk, op) = refused(&vs_with(&lines, one_table));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("vertex stage"), "{op}");
+    }
+
+    #[test]
     fn image_sample_with_a_loaded_texture_and_a_constant_sampler() {
         let t = translate_full(
             &ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[SAMPLE_2D])),

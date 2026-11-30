@@ -1775,7 +1775,12 @@ it says otherwise.
      SPIR-V op), float, d16/tfe/lwe. **[unverified]**: an `R32_SINT` view under `R32ui` ops
      (add/sub/bitwise), an atomic on the hole of an unbound slot (RGBA8). The device enables
      `fragmentStoresAndAtomics` when offered. `image_gather4_lz`:
-     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_sample_d`:
+     `OpImageGather` on 2D, 2D array and cube, one dmask bit (the component). `image_get_lod`
+     (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
+     {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and
+     `...Unclamped`; an array's layer and the cube face are not part of the coordinate (a cube
+     takes its direction). **[unverified]**: Vulkan's level is relative to the view's base
+     level, the console's may not be. `image_sample_d`:
      explicit gradients on 1D, 2D, 2D array and 3D (cube refused). NSA addresses as given. DS (`ds_read*`, `ds_write*`, `ds_write2*`,
      `ds_read2*` b32/b64) → a `Workgroup` u32 array of the record's LDS size (address in bytes
      + offset, / 4; out of range: write dropped, read 0); `s_barrier` →
