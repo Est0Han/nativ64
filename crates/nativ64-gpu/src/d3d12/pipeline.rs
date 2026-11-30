@@ -156,8 +156,29 @@ pub struct PipelineData {
 }
 const _: () = assert!(std::mem::offset_of!(PipelineData, packet) == 8);
 
-static TABLE: SlotTable<8> =
-    with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>());
+/// Longer than the eight methods we answer, so that a call to any other one is reported instead
+/// of reading past the table.
+static TABLE: SlotTable<16> =
+    with_child_methods(SlotTable::new(Iface::PipelineState).with_iunknown::<PipelineData>())
+        .with(11, get_blob_x as *const ());
+
+/// A console method (slot 11, `+0x58`) the upscaler DLL calls after creating a compute
+/// pipeline: two zero arguments and a blob out, whose first word it reads as a memory need in
+/// KiB. We have no such blob; the DLL carries on when the call fails. Clears `*out`.
+///
+/// # Safety
+/// `out` is NULL or writable.
+unsafe extern "win64" fn get_blob_x(
+    _this: *mut c_void,
+    _first: u64,
+    _second: u64,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    E_NOTIMPL
+}
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
@@ -629,6 +650,17 @@ mod tests {
         };
         assert_eq!(hr, S_OK);
         (r, blob)
+    }
+
+    #[test]
+    fn console_blob_slot_fails_with_a_null_blob() {
+        let mut out = 0x1234 as *mut c_void;
+        type Method = unsafe extern "win64" fn(*mut c_void, u64, u64, *mut *mut c_void) -> HRESULT;
+        // SAFETY: slot 11 holds a method of this signature.
+        let method = unsafe { std::mem::transmute::<*const (), Method>(TABLE.slot(11)) };
+        assert_eq!(unsafe { method(N, 0, 0, &mut out) }, E_NOTIMPL);
+        assert!(out.is_null());
+        assert_eq!(unsafe { method(N, 0, 0, std::ptr::null_mut()) }, E_NOTIMPL);
     }
 
     #[test]
