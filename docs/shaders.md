@@ -714,15 +714,13 @@ outside the exceptions below, has:
 | reductions and scans | a min / max / and / or reduction or inclusive scan of a wave-uniform value |
 | the wave-wide branch of a speculated region (7a), unless its mask is wave-uniform | such a vote on a mask every lane of the wave agrees on (constants, all-ones EXEC) |
 
-**Vertex on 32** (`io::host_composes_waves`). The existing partial-wave model treats each
-subgroup as a console wave whose lanes 32..63 were not launched. **[unverified]** that no
-program assumes more than 32 launched lanes. This is separate from the compute/mesh exchange.
-
-**Pixel on 32** (`io::refuse_stage_wave`). A wave64 pixel program with a wave-dependent result
-stays refused, with its operation and offset: there is no proof that a partial wave preserves
-that result, and fragment invocations cannot synchronize through workgroup memory. Uniform
-copies, waterfalls and the size-independent operations above still translate. The shader
-report uses the same stage check as pipeline translation.
+**Vertex and pixel on 32** (`io::host_composes_waves`, `io::refuse_stage_wave`). The existing
+partial-wave model treats each subgroup as a console wave whose lanes 32..63 were not launched.
+**[unverified]** that no program assumes more than 32 launched lanes. Wave-dependent operations,
+including speculated branch votes and first-lane reads, keep this existing translation policy.
+The compute/mesh exchange does not apply to these host-composed waves; fragment invocations
+cannot synchronize through workgroup memory. The shader report uses the same stage check as
+pipeline translation.
 
 **Compute and mesh on 32: first-lane and branch-vote exchange**
 (`structure::wave_exchanges`, `Tr::wave_first_lane`). A wave64 compute or mesh program runs
@@ -758,9 +756,10 @@ exchange safe for a multi-wave workgroup. Other wave dependencies remain refused
 Synthetic instruction-list tests compare these reads and votes against a 64-wide reference
 in the wave evaluator with host widths 32 and 64: empty masks, either half, lane boundaries,
 repeated exchanges, uniform conditional flow, multiple console waves and partial final waves.
-Negative cases cover varying branches, loop counts and join phis, and pixel stages. The
+Negative cases cover varying branches, loop counts and join phis. Pixel regression cases
+translate branch votes, first-lane reads and mask counts on 32 and 64 without exchanges. The
 compute/mesh entry points and probe modules pass `spirv-val`. The device test also includes
-repeated first-lane and vote exchanges; GPU execution and corpus counts remain unverified here.
+repeated first-lane and vote exchanges; GPU execution and full-corpus counts remain unverified here.
 
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
@@ -776,7 +775,7 @@ exchange path separate. Tests validate 3D ids over two waves per group, 32-bit m
 restore and counts; the optional device test checks a 2x2x2 dispatch of 4x4x4 groups.
 No GPU or corpus run is implied by those translation tests.
 
-**Historical corpus snapshot, before the exchange extension and pixel refusal**
+**Historical corpus snapshot, before the exchange extension**
 (`nativ64-shader --spirv --stats --subgroup <n>`, release, same 19101 blobs; not rerun here):
 
 | | structured | of them depending on the wave on 32 | SPIR-V valid on 64 | valid on 32 | refused |
@@ -791,8 +790,8 @@ First dependence of the 1318 (block order): the wave-wide branch in 1297 (ps 969
 cs 90, vs 22), a lane count in 10 (cs 6, ps 4), the first lane of a mask in 6 (ps), a
 reduction in 5 (cs). The 63 refused in that snapshot are a floor: the others of the 1318 stop
 at another gap first and will be refused once it closes. The first-lane and branch-vote exchange above
-changes compute/mesh coverage, and the pixel proof requirement changes pixel refusals; current
-counts need a new corpus run.
+changes compute/mesh coverage while preserving pixel acceptance; current counts need a new
+corpus run.
 
 **What the rule does not cover**
 
@@ -821,8 +820,8 @@ counts need a new corpus run.
    `v_readlane k` picks half `k / 32`. Exact, but a second emission mode with its own tests,
    about twice the vector code and registers in each invocation (more VRAM for spills), and
    `Proved` guards lost. Only wave-dependent programs would use it.
-3. **Pixel and vertex** cannot use workgroup exchanges. The vertex partial-wave model remains;
-   wave-dependent pixel results on 32 need a separate proof and stay refused.
+3. **Pixel and vertex** cannot use workgroup exchanges. Their partial-wave model remains;
+   proving that no program assumes more than 32 launched lanes is separate work.
 
 ## Inputs and outputs
 

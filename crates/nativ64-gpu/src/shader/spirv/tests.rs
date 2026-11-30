@@ -4269,22 +4269,44 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn wave64_pixel_exchanges_stay_refused_on_32_lanes() {
-        for lines in [
-            vec!["[w64] v_readfirstlane_b32 s5, v0"],
-            super::voted("s_cbranch_execz 1"),
+    fn wave64_pixel_programs_keep_the_host_composed_partial_wave_model() {
+        for (lines, what) in [
+            (super::voted("s_cbranch_execz 1"), "a wave-wide branch"),
+            (super::voted("s_cbranch_execnz 1"), "a wave-wide branch"),
+            (
+                vec!["[w64] v_readfirstlane_b32 s5, v0"],
+                "the first active lane",
+            ),
+            (
+                vec![
+                    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+                    "[w64] s_bcnt1_i32_b64 s4, vcc",
+                ],
+                "a lane count of a mask",
+            ),
         ] {
-            let p = ps_blob(0x100, &lines);
-            let why = io::translate_stage(&p, &[], None, 32)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                why.contains("wave64 pixel")
-                    && why.contains("at +0x")
-                    && why.contains("requires compute or mesh"),
-                "{why}"
+            // These depend on the wave, but graphics stages already model a host
+            // subgroup as a partial console wave. They need no workgroup exchange.
+            let (fun, s) = super::wave_ok(&lines);
+            assert_eq!(
+                crate::shader::structure::wave_dependence(&fun, &s)
+                    .unwrap()
+                    .what,
+                what
             );
-            validate(&io::translate_stage(&p, &[], None, 64).unwrap().words);
+            let p = ps_blob(0x100, &lines);
+            assert!(io::host_composes_waves(p.record().unwrap()));
+            let w32 = io::translate_stage(&p, &[], None, 32).unwrap().words;
+            let w64 = io::translate_stage(&p, &[], None, 64).unwrap().words;
+            validate(&w32);
+            validate(&w64);
+            assert_eq!(w32, w64);
+            // No ControlBarrier: fragment invocations cannot use workgroup exchanges.
+            assert!(!insts(&w32).iter().any(|(op, _)| *op == 224));
+            // The corpus report uses the same stage policy as pipeline translation.
+            assert!(io::refuse_stage_wave(&fun, &s, 32, p.record().unwrap())
+                .unwrap()
+                .is_empty());
         }
         // A read proved to be a uniform copy needs no wave64 exchange.
         let p = ps_blob(
