@@ -81,8 +81,6 @@ fn main() -> ExitCode {
             trace_imports,
             search_dirs,
             native_modules,
-            map_named_dlls: std::env::var_os("NATIV64_NAMED_DLLS")
-                .is_some_and(|v| v != "0" && !v.is_empty()),
             ..LoadOptions::default()
         },
     ) {
