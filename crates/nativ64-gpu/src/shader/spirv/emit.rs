@@ -1453,7 +1453,16 @@ impl Tr<'_> {
             };
             if matches!(k, BranchKind::Wave(_)) {
                 // the wave goes in when any lane does
-                bit = self.g.any(bit);
+                bit = if self.s.exchange.contains(&self.f.blocks[b].at) {
+                    // Select the first set bit's 1, or lane zero's 0 for an empty mask.
+                    // Unlike a subgroup Any this includes both halves of the console wave.
+                    let (one, zero) = (self.g.k(1), self.g.k(0));
+                    let x = self.g.select(bit, one, zero);
+                    let vote = self.wave_first_lane(x, Some(bit))?;
+                    self.g.op(Op::INotEqual, tb, &[vote, zero])
+                } else {
+                    self.g.any(bit)
+                };
             }
             return Ok(if t.taken_when_set {
                 bit

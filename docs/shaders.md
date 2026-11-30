@@ -555,8 +555,9 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   program per subgroup feature is compared lane by lane with `interp_wave` on the backend's
   device (in CI, lavapipe). Passes with subgroups of 8 (lavapipe), 32 (NVIDIA) and 16 or
   narrower (Intel, which reports 32; the backend refuses it for another feature).
-- Wave64 on a narrower host is not the console's result: such programs are refused where they
-  depend on the other lanes (Wave64 on narrower subgroups, below).
+- Wave64 on a narrower host needs explicit exchanges for console-wide first-lane reads and
+  speculated branch votes in compute and mesh. Other wave dependencies and exchanges without
+  proved workgroup-uniform control flow stay refused (Wave64 on narrower subgroups, below).
 - **Not done**: the lock-step run still requires every lane to take the same path and reads the
   `Wave` vote as `Lane`; scalar bits as masks still read bit 0; no product reductions;
   sections that span blocks.
@@ -696,14 +697,14 @@ A subgroup operation covers the invocations of one host subgroup. On 32 lanes a 
 gives each half its own sum, a prefix restarts at lane 32, `s_bcnt1` counts half the mask, and
 the scalars of the two halves can differ. A wider subgroup can mix independent console waves
 in a ballot or broadcast. Correctness
-comes first: wave-dependent programs require equal wave and subgroup widths.
+comes first: wave-dependent programs require equal widths or a proved exchange below.
 
-**Rule** (`structure/dependence.rs`, `io::refuse_wave`). Translation takes the host's
+**Rule** (`structure/dependence.rs`, `io::refuse_wave`, `io::refuse_stage_wave`). Translation takes the host's
 `subgroupSize` (`translate_stage`, `translate_pair`; part of the pipeline cache key). A program
 whose wave (32 or 64) differs from the subgroup width is `Unsupported` (the same path as
 every other gap, so the
 pipeline is not replayed and the log names the reason and the offset) when a stage of it,
-outside the two cases below, has:
+outside the exceptions below, has:
 
 | Depends on the wave: refused | Accepted on any size |
 |---|---|
@@ -713,30 +714,53 @@ outside the two cases below, has:
 | reductions and scans | a min / max / and / or reduction or inclusive scan of a wave-uniform value |
 | the wave-wide branch of a speculated region (7a), unless its mask is wave-uniform | such a vote on a mask every lane of the wave agrees on (constants, all-ones EXEC) |
 
-**Vertex and pixel on 32** (`io::host_composes_waves`). A wave64 vertex or pixel program runs
-on subgroups of exactly 32: each subgroup stands for a console wave whose lanes 32..63 were not
-launched, as in the last, partial wave of a draw. The host composes these waves as the console's
-hardware does, so ballots, first lanes, votes and reductions over the subgroup are that wave's
-results (XCL runs these stages the same way, `../xcl-mirror/docs/wave64-on-wave32.md`, "Vertex
-and pixel shaders"). What a half-filled wave would get wrong there, reads and writes of absent
-lanes, does not arise here: spill slots are variables, whole-wave sections become one subgroup
-operation, and a `v_readlane` at a computed lane, other `v_writelane`s and `ds_bpermute` are
-refused. **[unverified]** that no program assumes a wave with more than 32 launched lanes; masks
-are tracked for the invocations present only, as in any partial subgroup of a 64-wide host.
+**Vertex on 32** (`io::host_composes_waves`). The existing partial-wave model treats each
+subgroup as a console wave whose lanes 32..63 were not launched. **[unverified]** that no
+program assumes more than 32 launched lanes. This is separate from the compute/mesh exchange.
 
-**Compute and mesh on 32: first-lane exchange** (`structure::wave_exchanges`,
-`Tr::wave_first_lane`). A wave64 compute or mesh program runs on subgroups of 32 when every
-operation of the left column it has is a first active lane (`v_readfirstlane` of a per-lane
-value) in a block the whole workgroup runs exactly once: every path from the entry passes it
-and no path returns to it. Such a read goes through workgroup memory, one key and one value
-dword per console wave: lane 0 (`LocalInvocationIndex % 64`) stores its key, the others take
-the minimum with an atomic (the key is the lane number when EXEC lets it run; lane 0 offers 64
-otherwise, so it wins an empty EXEC), the winner stores its value and all load it, with a
+**Pixel on 32** (`io::refuse_stage_wave`). A wave64 pixel program with a wave-dependent result
+stays refused, with its operation and offset: there is no proof that a partial wave preserves
+that result, and fragment invocations cannot synchronize through workgroup memory. Uniform
+copies, waterfalls and the size-independent operations above still translate. The shader
+report uses the same stage check as pipeline translation.
+
+**Compute and mesh on 32: first-lane and branch-vote exchange**
+(`structure::wave_exchanges`, `Tr::wave_first_lane`). A wave64 compute or mesh program runs
+on subgroups of 32 when every wave-dependent operation is a first active lane
+(`v_readfirstlane` of a per-lane value) or a speculated branch vote (7a), and every exchange is
+in proved **workgroup-uniform control flow**. The two halves agreeing on a path is insufficient:
+other console waves in the workgroup must also meet the same dynamic barrier instances.
+
+The control-flow proof starts with constant-derived scalar ALU, including scalar loop
+counters initialized before the loop. It propagates varying inputs through values, branch
+regions and join phis to a fixpoint. Entry SGPRs/VGPRs, scalar loads, first-lane results and
+subgroup votes are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
+remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
+with a backedge to the program entry has no induction preheader and stays refused. An
+unproved exchange names the operation, offset and missing workgroup-uniform control flow.
+
+The exchange reuses one key and one value dword per console wave, `8 * ceil(group lanes / 64)`
+bytes of workgroup memory shared by all exchange sites, with no new CPU cache or buffers.
+Console lane 0 (`LocalInvocationIndex % 64`) stores its key; the others take the minimum with
+an atomic. The key is the console lane number when EXEC lets it run; lane 0 offers 64
+otherwise, so it wins an empty EXEC. The winner stores its value and all load it, with a
 workgroup `ControlBarrier` between the three phases. The console wave is
-`LocalInvocationIndex / 64`, so no full subgroups or lane order of the host is needed (Vulkan
-promises no mapping from the index to subgroup invocations, even with full subgroups). One
-other dependence, one such read under a branch or in a loop, or another width, and the program
-stays refused.
+`LocalInvocationIndex / 64`; partial final waves are supported, without assuming a mapping
+between local indices and host subgroup lanes.
+
+For a branch vote, every lane offers its mask bit as 0 or 1 and only set bits participate in
+the selection. The result is 1 when any of the console wave's 64 lanes sets its bit, otherwise
+lane 0 supplies 0. Only then is an `execz`/`vccz`/SCC0 test inverted. Both halves therefore run
+the same scalar region even when only the upper half enters. A vote may itself be exchanged
+at a uniform loop header, but its wave-uniform result does not prove a later conditional
+exchange safe for a multi-wave workgroup. Other wave dependencies remain refused.
+
+Synthetic instruction-list tests compare these reads and votes against a 64-wide reference
+in the wave evaluator with host widths 32 and 64: empty masks, either half, lane boundaries,
+repeated exchanges, uniform conditional flow, multiple console waves and partial final waves.
+Negative cases cover varying branches, loop counts and join phis, and pixel stages. The
+compute/mesh entry points and probe modules pass `spirv-val`. The device test also includes
+repeated first-lane and vote exchanges; GPU execution and corpus counts remain unverified here.
 
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
@@ -752,7 +776,8 @@ exchange path separate. Tests validate 3D ids over two waves per group, 32-bit m
 restore and counts; the optional device test checks a 2x2x2 dispatch of 4x4x4 groups.
 No GPU or corpus run is implied by those translation tests.
 
-**Corpus** (`nativ64-shader --spirv --stats --subgroup <n>`, release, same 19101 blobs):
+**Historical corpus snapshot, before the exchange extension and pixel refusal**
+(`nativ64-shader --spirv --stats --subgroup <n>`, release, same 19101 blobs; not rerun here):
 
 | | structured | of them depending on the wave on 32 | SPIR-V valid on 64 | valid on 32 | refused |
 |---|---|---|---|---|---|
@@ -764,9 +789,10 @@ No GPU or corpus run is implied by those translation tests.
 
 First dependence of the 1318 (block order): the wave-wide branch in 1297 (ps 969, mesh 216,
 cs 90, vs 22), a lane count in 10 (cs 6, ps 4), the first lane of a mask in 6 (ps), a
-reduction in 5 (cs). The 63 refused today are a floor: the others of the 1318 stop at another
-gap first and will be refused once it closes. A finer proof for the speculated branch (the
-scalars it changes read only by the lanes that entered) might accept some; not measured.
+reduction in 5 (cs). The 63 refused in that snapshot are a floor: the others of the 1318 stop
+at another gap first and will be refused once it closes. The first-lane and branch-vote exchange above
+changes compute/mesh coverage, and the pixel proof requirement changes pixel refusals; current
+counts need a new corpus run.
 
 **What the rule does not cover**
 
@@ -774,7 +800,7 @@ scalars it changes read only by the lanes that entered) might accept some; not m
   may run a stage at 32 (AMD compiles some stages wave32) and no pipeline asks for a size or
   full subgroups yet: step 1 below closes it.
 - Compute lanes are assumed to follow `LocalInvocationIndex` inside a subgroup (they did in
-  the device test); the first-lane exchange does not depend on it.
+  the device test); the first-lane and branch-vote exchanges do not depend on it.
 - Width-independent approximations stay as they were: scalar bits used as lane masks read
   bit 0 (7a).
 
@@ -786,7 +812,7 @@ scalars it changes read only by the lanes that entered) might accept some; not m
    translated, for every stage. Only some hosts (AMD); a compute group whose X size is not a
    multiple of 64 must be relinearised (`LocalSize` of the whole group, ids derived from the
    index).
-2. **Split form** for compute and mesh the first-lane exchange (above, built) does not
+2. **Split form** for compute and mesh the exchanges (above, built) do not
    cover: one invocation carries console lanes `i`
    and `i + 32`, on 32 full host lanes. Registers and masks become pairs; every vector and
    memory instruction is emitted twice, each half under its own `active`; a per-lane branch is
@@ -795,8 +821,8 @@ scalars it changes read only by the lanes that entered) might accept some; not m
    `v_readlane k` picks half `k / 32`. Exact, but a second emission mode with its own tests,
    about twice the vector code and registers in each invocation (more VRAM for spills), and
    `Proved` guards lost. Only wave-dependent programs would use it.
-3. **Pixel and vertex** cannot be split (the host composes their waves): on 32 they run as
-   half-filled waves (above, built). Other widths stay refused.
+3. **Pixel and vertex** cannot use workgroup exchanges. The vertex partial-wave model remains;
+   wave-dependent pixel results on 32 need a separate proof and stay refused.
 
 ## Inputs and outputs
 

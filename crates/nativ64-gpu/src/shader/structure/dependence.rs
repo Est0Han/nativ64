@@ -1,14 +1,16 @@
 //! Wave-size dependence (`docs/shaders.md`, Wave64 on narrower subgroups): a subgroup
 //! operation covers the invocations of one host subgroup, so on a host whose subgroups are
 //! narrower than the program's wave, an operation misses some console lanes. A wider
-//! subgroup mixes independent console waves. Wave-dependent operations require equal widths.
+//! subgroup mixes independent console waves. Wave-dependent operations require equal widths
+//! or a proved workgroup-memory exchange between the two halves of a wave64.
 
 use std::collections::HashSet;
 
 use super::uniform::{Dom, LaneUse};
 use super::wave::Scan;
-use super::{BranchKind, Masks, Structured};
-use crate::shader::ir::{BlockId, Func, Inst, Src, Term, Val, ValDef};
+use super::{post_idoms, BranchKind, Masks, Structured};
+use crate::shader::gfx10::Enc;
+use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 
 /// The first operation whose result requires one host subgroup per console wave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,45 +103,135 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
     }
 }
 
-/// Every invocation of the workgroup runs block `b` exactly once: no path from the entry ends
-/// without passing it, and no path leads from it back to it.
-fn runs_once(f: &Func, b: BlockId) -> bool {
-    // true when a walk from `from` that does not pass `b` meets a block `stop` accepts
-    let reaches = |from: Vec<BlockId>, stop: &dyn Fn(BlockId) -> bool| {
-        let mut seen = vec![false; f.blocks.len()];
-        let mut todo = from;
-        while let Some(x) = todo.pop() {
-            if stop(x) {
-                return true;
+/// Blocks reached in workgroup-uniform control flow, including loop iterations. Wave-uniform
+/// SGPRs and subgroup votes are insufficient: different console waves can skip a barrier or
+/// run it a different number of times. Only constant-derived scalar ALU is proved here.
+///
+/// Start optimistically so constant-initialized scalar loop counters can be proved by
+/// induction. Remove varying values and the regions their branches control to a fixpoint.
+fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
+    let pdom = post_idoms(f);
+    let mut values = vec![true; f.vals.len()];
+    let mut blocks = vec![true; f.blocks.len()];
+    // An entry backedge has no distinct preheader from which to prove induction.
+    blocks[f.entry] = f.blocks[f.entry].preds.is_empty();
+    let mut phis = blocks.clone();
+    let mut divergent = vec![false; f.blocks.len()];
+    loop {
+        let mut changed = false;
+        let uniform = |src: &Src, values: &[bool]| match src {
+            Src::Const(_) => true,
+            Src::Val(v) => values[v.0 as usize],
+            _ => false,
+        };
+        for (n, info) in f.vals.iter().enumerate() {
+            if !values[n] {
+                continue;
             }
-            if x != b && !std::mem::replace(&mut seen[x], true) {
-                todo.extend(successors(&f.blocks[x].term));
+            let same = match info.def {
+                // Entry EXEC is set for every invocation present. No entry SGPR or VGPR
+                // is assumed workgroup-uniform without stage-specific provenance.
+                ValDef::Arg => matches!(info.reg, Reg::ExecLo | Reg::ExecHi),
+                ValDef::Phi { block, index } => {
+                    phis[block]
+                        && f.blocks[block].phis[index].args.iter().all(|(_, a)| {
+                            uniform(a, &values)
+                                && (!s.masks.is_mask(Val(n as u32))
+                                    || !matches!(a, Src::Const(c) if *c != 0 && *c != u32::MAX))
+                        })
+                }
+                ValDef::Inst { block, index } => {
+                    let i = &f.blocks[block].insts[index];
+                    let scalar_alu =
+                        matches!(i.instr.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk)
+                            && [
+                                "s_mov",
+                                "s_add",
+                                "s_sub",
+                                "s_mul",
+                                "s_cmp",
+                                "s_cselect",
+                                "s_and",
+                                "s_or",
+                                "s_xor",
+                                "s_not",
+                                "s_lshl",
+                                "s_lshr",
+                                "s_ashr",
+                                "s_min",
+                                "s_max",
+                            ]
+                            .iter()
+                            .any(|p| i.instr.name().starts_with(p));
+                    let mask = i.dsts.iter().any(|(_, v)| s.masks.is_mask(*v));
+                    blocks[block]
+                        && scalar_alu
+                        && !s.masks.lanes.contains_key(&i.instr.at)
+                        && i.srcs
+                            .iter()
+                            .flatten()
+                            .chain(i.imps.iter().map(|(_, a)| a))
+                            .all(|a| {
+                                uniform(a, &values)
+                                    // A constant mask's bits can differ across its lanes.
+                                    && (!mask || !matches!(a, Src::Const(c) if *c != 0 && *c != u32::MAX))
+                            })
+                }
+            };
+            if !same {
+                values[n] = false;
+                changed = true;
             }
         }
-        false
-    };
-    let ends_elsewhere = reaches(vec![f.entry], &|x| {
-        x != b && successors(&f.blocks[x].term).is_empty()
-    });
-    let cycles = reaches(successors(&f.blocks[b].term), &|x| x == b);
-    !ends_elsewhere && !cycles
-}
-
-fn successors(t: &Term) -> Vec<BlockId> {
-    match *t {
-        Term::Jump(a) => vec![a],
-        Term::Branch { taken, fall, .. } => vec![taken, fall],
-        Term::End => Vec::new(),
+        for (b, blk) in f.blocks.iter().enumerate() {
+            let Term::Branch {
+                cond, taken, fall, ..
+            } = &blk.term
+            else {
+                continue;
+            };
+            if taken == fall {
+                continue;
+            }
+            let same = match &s.branches[b] {
+                Some(BranchKind::Lane(t) | BranchKind::Wave(t)) => {
+                    t.vals.iter().all(|v| values[v.0 as usize])
+                }
+                _ => cond.iter().all(|(_, a)| uniform(a, &values)),
+            };
+            // Uniformity only decreases; each varying branch's region needs one walk.
+            if same || std::mem::replace(&mut divergent[b], true) {
+                continue;
+            }
+            // The join reconverges execution, but its phis can select different inputs.
+            if let Some(j) = pdom[b].filter(|&j| j < f.blocks.len()) {
+                changed |= std::mem::replace(&mut phis[j], false);
+            }
+            let mut seen = vec![false; f.blocks.len()];
+            let mut todo = blk.succs();
+            while let Some(x) = todo.pop() {
+                if Some(x) == pdom[b] || std::mem::replace(&mut seen[x], true) {
+                    continue;
+                }
+                changed |= std::mem::replace(&mut blocks[x], false);
+                changed |= std::mem::replace(&mut phis[x], false);
+                todo.extend(f.blocks[x].succs());
+            }
+        }
+        if !changed {
+            return blocks;
+        }
     }
 }
 
 /// The operations of `f` that need the whole wave in one subgroup, in block order, each with
 /// whether the two 32-lane halves of a wave64 can exchange it through workgroup memory: a
-/// first active lane in a block the whole workgroup runs exactly once, so that every invocation
-/// meets the exchange's barriers.
+/// first active lane or a branch vote in workgroup-uniform control flow, so every invocation
+/// meets the same dynamic instances of the exchange's barriers.
 fn dependences<'a>(
     f: &'a Func,
     s: &'a Structured,
+    flow: Option<&'a [bool]>,
 ) -> impl Iterator<Item = (WaveDependence, bool)> + 'a {
     let m = &s.masks;
     f.blocks.iter().enumerate().flat_map(move |(b, blk)| {
@@ -150,7 +242,7 @@ fn dependences<'a>(
                 continue;
             };
             if let Some(what) = needs_the_wave(f, m, inst, u) {
-                let exchange = u == LaneUse::FirstLane && runs_once(f, b);
+                let exchange = u == LaneUse::FirstLane && flow.is_some_and(|flow| flow[b]);
                 found.push((WaveDependence { at, what }, exchange));
             }
         }
@@ -160,7 +252,10 @@ fn dependences<'a>(
         {
             if !t.vals.iter().all(|&v| mask_wave_uniform(f, m, v)) {
                 let what = "a wave-wide branch";
-                found.push((WaveDependence { at: blk.at, what }, false));
+                found.push((
+                    WaveDependence { at: blk.at, what },
+                    flow.is_some_and(|flow| flow[b]),
+                ));
             }
         }
         found
@@ -169,13 +264,32 @@ fn dependences<'a>(
 
 /// The first operation of `f` that needs the whole wave in one subgroup, in block order.
 pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
-    dependences(f, s).next().map(|(d, _)| d)
+    dependences(f, s, None).next().map(|(d, _)| d)
 }
 
 /// The byte offsets of the wave-dependent operations of `f` when the two halves of its waves
 /// can exchange all of them; otherwise the first one they cannot.
 pub fn wave_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
-    dependences(f, s)
-        .map(|(d, exchange)| if exchange { Ok(d.at) } else { Err(d) })
+    if wave_dependence(f, s).is_none() {
+        return Ok(HashSet::new());
+    }
+    let flow = workgroup_flow(f, s);
+    dependences(f, s, Some(&flow))
+        .map(|(mut d, exchange)| {
+            if exchange {
+                Ok(d.at)
+            } else {
+                d.what = match d.what {
+                    "the first active lane" => {
+                        "the first active lane without workgroup-uniform exchange control flow"
+                    }
+                    "a wave-wide branch" => {
+                        "a wave-wide branch without workgroup-uniform exchange control flow"
+                    }
+                    what => what,
+                };
+                Err(d)
+            }
+        })
         .collect()
 }

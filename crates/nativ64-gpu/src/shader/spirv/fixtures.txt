@@ -918,3 +918,17 @@ a2020e7e	v_mov_b32 v7, 0x22
 020086bf	s_cbranch_vccz 2
 088006bf	s_cmp_eq_u32 s8, 0
 020084bf	s_cbranch_scc0 2
+800380be	s_mov_b32 s0, 0
+810380be	s_mov_b32 s0, 1
+8a0384be	s_mov_b32 s4, 10
+890385be	s_mov_b32 s5, 9
+04810480	s_add_u32 s4, s4, 1
+010089bf	s_cbranch_execnz 1
+fbff85bf	s_cbranch_scc1 -5
+8100004a	v_add_nc_u32_e32 v0, 1, v0
+0402027e	v_mov_b32_e32 v1, s4
+f8ff85bf	s_cbranch_scc1 -8
+018006bf	s_cmp_eq_u32 s1, 0
+f9ff85bf	s_cbranch_scc1 -7
+040085bf	s_cbranch_scc1 4
+0502087e	v_mov_b32_e32 v4, s5

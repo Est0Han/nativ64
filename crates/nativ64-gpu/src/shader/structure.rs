@@ -1313,8 +1313,9 @@ pub struct Structured {
     pub guards: Vec<Vec<Guard>>,
     pub demotes: Vec<Demote>,
     pub tree: Vec<Node>,
-    /// Byte offsets of the first-active-lane reads that go through workgroup memory, the host
-    /// subgroup being half the wave (`io::refuse_wave` fills it).
+    /// Byte offsets of first-active-lane reads and block offsets of wave-wide branches that
+    /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
+    /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
 }
 

@@ -491,6 +491,18 @@ fn interp_wave(
                     };
                     gos.push(go);
                 }
+                if let Some(BranchKind::Wave(t)) = &s.branches[cb] {
+                    let width = if s.exchange.contains(&blk.at) {
+                        64
+                    } else {
+                        host
+                    };
+                    for group in gos.chunks_mut(width) {
+                        // Vote on the mask before applying execz/vccz/SCC0's inversion.
+                        let any = group.contains(&t.taken_when_set);
+                        group.fill(any == t.taken_when_set);
+                    }
+                }
                 assert!(
                     gos.iter().all(|g| *g == gos[0]) || sts.len() == 1,
                     "the lanes of a lock-step wave take different paths"
@@ -4257,6 +4269,32 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn wave64_pixel_exchanges_stay_refused_on_32_lanes() {
+        for lines in [
+            vec!["[w64] v_readfirstlane_b32 s5, v0"],
+            super::voted("s_cbranch_execz 1"),
+        ] {
+            let p = ps_blob(0x100, &lines);
+            let why = io::translate_stage(&p, &[], None, 32)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                why.contains("wave64 pixel")
+                    && why.contains("at +0x")
+                    && why.contains("requires compute or mesh"),
+                "{why}"
+            );
+            validate(&io::translate_stage(&p, &[], None, 64).unwrap().words);
+        }
+        // A read proved to be a uniform copy needs no wave64 exchange.
+        let p = ps_blob(
+            0x100,
+            &["v_mov_b32 v0, 0", "[w64] v_readfirstlane_b32 s5, v0"],
+        );
+        validate(&io::translate_stage(&p, &[], None, 32).unwrap().words);
+    }
+
+    #[test]
     fn pixel_readfirstlane_under_wqm_keeps_helpers() {
         let p = ps_blob(
             0x100,
@@ -6555,6 +6593,39 @@ pub(crate) mod stage {
     const PRIMITIVE_PER_TRIANGLE: u32 = 5296;
 
     #[test]
+    fn wave64_exchanges_translate_in_compute_and_mesh_entry_points() {
+        let mut lines = vec![
+            "v_mbcnt_lo_u32_b32 v0, -1, 0",
+            "v_mbcnt_hi_u32_b32 v0, -1, v0",
+        ];
+        lines.extend_from_slice(&super::LOOP_FIRST);
+        lines.extend(super::voted("s_cbranch_execz 1"));
+        let cs = cs_blob(&lines, &CsSpec::new(0, [128, 1, 1]));
+        lines.extend([
+            "s_mov_b32 m0, 0x1003",
+            "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+        ]);
+        for p in [cs, mesh_blob(&lines, false, |_, _| {})] {
+            let mesh = usize::from(matches!(
+                p.record().unwrap().data,
+                crate::shader::native::StageData::Mesh(_)
+            ));
+            for host in [32, 64] {
+                let t = io::translate_stage(&p, &[], None, host).unwrap();
+                validate(&t.words);
+                let barriers = insts(&t.words).iter().filter(|(op, _)| *op == 224).count();
+                assert_eq!(barriers, mesh + if host == 32 { 6 } else { 0 });
+                // Two dwords per console wave; no new buffers or per-pipeline CPU cache.
+                let scratch = insts(&t.words)
+                    .iter()
+                    .filter(|(op, o)| *op == 59 && o[2] == 4)
+                    .count();
+                assert_eq!(scratch, mesh + if host == 32 { 2 } else { 0 });
+            }
+        }
+    }
+
+    #[test]
     fn mesh_entry_allocates_once_and_writes_its_vertex_and_primitive() {
         let p = mesh_blob(&mesh_lines(&[]), false, |_, _| {});
         let t = translate_full(&p, None);
@@ -7653,7 +7724,7 @@ fn a_wave_dependent_program_needs_subgroups_as_wide_as_its_wave() {
 }
 
 #[test]
-fn a_wave64_vertex_or_pixel_program_runs_each_subgroup_of_32_as_a_partial_wave() {
+fn the_host_composed_model_treats_32_lanes_as_a_partial_wave() {
     let lines = [
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
         "[w64] s_bcnt1_i32_b64 s4, vcc",
@@ -7723,7 +7794,7 @@ fn a_wave64_compute_or_mesh_program_exchanges_first_lanes_between_its_halves() {
             assert_eq!(get(&out[63], Reg::S(5)), ins(base));
         }
     }
-    // beside another dependence, under a branch or in a loop, the program stays refused
+    // Another dependence, an unproved branch or an unproved loop keeps the program refused.
     let beside = [
         "[w64] v_readfirstlane_b32 s5, v0",
         "[w64] v_cmp_lt_u32 vcc, 3, v0",
@@ -7748,6 +7819,216 @@ fn a_wave64_compute_or_mesh_program_exchanges_first_lanes_between_its_halves() {
         let why = narrow(&func(lines), 32).unwrap_or_else(|| panic!("{lines:?} accepted"));
         assert!(why.contains(what), "{why}");
     }
+}
+
+const LOOP_FIRST: [&str; 9] = [
+    "s_mov_b32 s0, 0",
+    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    "[w64] v_readfirstlane_b32 s5, v0",
+    "v_add_nc_u32_e32 v0, 1, v0",
+    "s_add_u32 s0, s0, 1",
+    "s_cmp_lt_u32 s0, 4",
+    "s_cbranch_scc1 -5",
+    "[w64] s_mov_b64 exec, s[2:3]",
+];
+
+#[test]
+fn first_lanes_exchange_in_workgroup_uniform_branches_and_loops() {
+    for init in ["s_mov_b32 s0, 0", "s_mov_b32 s0, 1"] {
+        let lines = [
+            init,
+            "s_mov_b32 s5, 9",
+            "s_cmp_eq_u32 s0, 0",
+            "s_cbranch_scc1 1",
+            "[w64] v_readfirstlane_b32 s5, v0",
+            "v_mov_b32_e32 v4, s5",
+        ];
+        let (fun, mut s) = wave_ok(&lines);
+        s.exchange = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+        assert_eq!(s.exchange.len(), usize::from(init == "s_mov_b32 s0, 1"));
+        validate(&translate_wave(&fun, &s, 128).unwrap().words);
+        let exact = structure(&fun).unwrap();
+        for host in [32, 64] {
+            let out = lock(&fun, &s, 64, host, |l| vec![(V0, 100 + l)]);
+            let console = lock(&fun, &exact, 64, 64, |l| vec![(V0, 100 + l)]);
+            assert_eq!(out, console);
+            let want = if init == "s_mov_b32 s0, 0" { 9 } else { 100 };
+            assert!(out.iter().all(|o| get(o, Reg::V(4)) == want));
+        }
+    }
+    let mut conditional = LOOP_FIRST.to_vec();
+    conditional.splice(3..3, ["s_cmp_eq_u32 s0, 0", "s_cbranch_scc1 1"]);
+    conditional[9] = "s_cbranch_scc1 -7";
+    for lines in [&LOOP_FIRST[..], &conditional] {
+        let (fun, mut s) = wave_ok(lines);
+        s.exchange = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+        assert_eq!(s.exchange.len(), 1);
+        validate(&translate_wave(&fun, &s, 128).unwrap().words);
+        let exact = structure(&fun).unwrap();
+        // High half only, both halves, and empty EXEC. The winning value changes
+        // each iteration; an empty EXEC reads lane zero's original value.
+        for first in [0, 17, 32, 63, 64] {
+            let input = |l| vec![(V0, if l >= first { 100 + l } else { l % 4 })];
+            let console = lock(&fun, &exact, 64, 64, input);
+            for host in [32, 64] {
+                let out = lock(&fun, &s, 64, host, input);
+                assert_eq!(out, console, "host {host}, first {first}");
+                let want = if first == 64 { 0 } else { 103 + first };
+                assert!(out.iter().all(|o| get(o, Reg::S(5)) == want));
+            }
+        }
+        // Distinct masks in two waves, and a partial final console wave, share no result slot.
+        for lanes in [96, 128] {
+            let input = |l| vec![(V0, if !(32..96).contains(&l) { 100 + l } else { 0 })];
+            for host in [32, 64] {
+                let out = lock(&fun, &s, lanes, host, input);
+                let console = lock(&fun, &exact, lanes, 64, input);
+                assert_eq!(out, console, "{lanes} lanes, host {host}");
+            }
+            validate(&translate_wave(&fun, &s, lanes).unwrap().words);
+        }
+    }
+}
+
+fn voted(branch: &'static str) -> Vec<&'static str> {
+    vec![
+        "s_mov_b32 s4, 10",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        branch,
+        "s_add_u32 s4, s4, 1",
+        "[w64] s_mov_b64 exec, s[2:3]",
+        "v_mov_b32_e32 v1, s4",
+    ]
+}
+
+#[test]
+fn wave64_branch_votes_exchange_before_inverting_the_test() {
+    for branch in ["s_cbranch_execz 1", "s_cbranch_execnz 1"] {
+        let lines = voted(branch);
+        let (fun, mut s) = wave_ok(&lines);
+        assert!(s
+            .branches
+            .iter()
+            .any(|b| matches!(b, Some(BranchKind::Wave(_)))));
+        s.exchange = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+        assert_eq!(s.exchange.len(), 1);
+        validate(&translate_wave(&fun, &s, 128).unwrap().words);
+        let exact = structure(&fun).unwrap();
+        // No lane, one lane in either half, or all lanes vote to enter. Every invocation,
+        // including an inactive half, must receive the scalar the console wave computes.
+        for selected in [None, Some(0), Some(31), Some(32), Some(63), Some(64)] {
+            let input = |l| {
+                vec![(
+                    V0,
+                    u32::from(selected == Some(l) || selected == Some(64)) * 7,
+                )]
+            };
+            let console = lock(&fun, &exact, 64, 64, input);
+            let entered = selected.is_some() == (branch == "s_cbranch_execz 1");
+            for host in [32, 64] {
+                let out = lock(&fun, &s, 64, host, input);
+                assert_eq!(out, console, "{branch}, {selected:?}, host {host}");
+                assert!(out
+                    .iter()
+                    .all(|o| get(o, Reg::V(1)) == 10 + u32::from(entered)));
+            }
+        }
+    }
+}
+
+fn voted_loop() -> Vec<&'static str> {
+    let mut lines = vec!["s_mov_b32 s0, 0"];
+    let vote = voted("s_cbranch_execz 1");
+    lines.extend_from_slice(&vote[..6]);
+    lines.extend([
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -8",
+    ]);
+    lines.push(vote[6]);
+    lines
+}
+
+#[test]
+fn wave64_branch_votes_exchange_in_a_workgroup_uniform_loop() {
+    let mut lines = voted_loop();
+    let (fun, mut s) = wave_ok(&lines);
+    s.exchange = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+    assert_eq!(s.exchange.len(), 1);
+    validate(&translate_wave(&fun, &s, 128).unwrap().words);
+    let exact = structure(&fun).unwrap();
+    for selected in [0, 32, 63, 64] {
+        let input = |l| vec![(V0, if l == selected { 7 } else { 0 })];
+        let console = lock(&fun, &exact, 64, 64, input);
+        for host in [32, 64] {
+            let out = lock(&fun, &s, 64, host, input);
+            assert_eq!(out, console);
+            assert!(out
+                .iter()
+                .all(|o| get(o, Reg::V(1)) == if selected == 64 { 10 } else { 14 }));
+        }
+    }
+    lines[0] = "s_mov_b32 s0, s8";
+    assert!(narrow(&func(&lines), 32)
+        .unwrap()
+        .contains("workgroup-uniform"));
+}
+
+#[test]
+fn wave64_exchanges_refuse_control_that_can_differ_between_console_waves() {
+    // Even a wave-wide vote cannot synchronize different console waves in a workgroup.
+    // Both an inner vote and a first-lane read behind an unknown scalar branch stay refused.
+    for inner in [
+        vec!["[w64] v_readfirstlane_b32 s5, v0"],
+        voted("s_cbranch_execz 1"),
+    ] {
+        let skip = if inner.len() == 1 {
+            "s_cbranch_scc1 1"
+        } else {
+            "s_cbranch_scc1 4"
+        };
+        let mut lines = vec!["s_cmp_eq_u32 s0, 0", skip];
+        if inner.len() > 1 {
+            // Skip the vote's header to its join (the restore), making its barrier conditional.
+            lines.extend_from_slice(&inner[1..]);
+        } else {
+            lines.extend(inner);
+        }
+        let why = narrow(&func(&lines), 32).unwrap();
+        assert!(
+            why.contains("workgroup-uniform exchange control flow"),
+            "{why}"
+        );
+    }
+    // A varying branch chooses the initial loop count through a phi. Constant-valued arms
+    // do not prove that every console wave executes the same number of iterations.
+    let lines = [
+        "s_mov_b32 s0, 0",
+        "s_cmp_eq_u32 s1, 0",
+        "s_cbranch_scc1 1",
+        "s_add_u32 s0, s0, 1",
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -4",
+    ];
+    assert!(narrow(&func(&lines), 32)
+        .unwrap()
+        .contains("workgroup-uniform"));
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "s_cbranch_execz 2",
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "s_add_u32 s4, s4, 1",
+        "[w64] s_mov_b64 exec, s[2:3]",
+        "v_mov_b32_e32 v1, s4",
+    ];
+    assert!(narrow(&func(&lines), 32)
+        .unwrap()
+        .contains("first active lane without workgroup-uniform"));
 }
 
 #[test]
@@ -7812,7 +8093,7 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
     println!("{want}: subgroups of {min} to {max}");
     let mut sum = SUM_SECTION.to_vec();
     sum.extend(["v_mov_b32_e32 v3, v1", "v_mov_b32_e32 v4, s6"]);
-    let programs: [(&str, u32, Vec<&str>); 7] = [
+    let programs: [(&str, u32, Vec<&str>); 9] = [
         (
             "quad swizzle: broadcast, swap, select",
             32,
@@ -7862,6 +8143,16 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
         ),
         ("whole-wave sum and prefix sum", 32, sum),
         ("first lanes exchanged, wave64", 128, EXCHANGED.to_vec()),
+        (
+            "first lanes exchanged in a loop, wave64",
+            128,
+            LOOP_FIRST.to_vec(),
+        ),
+        (
+            "branch votes exchanged in a loop, wave64",
+            128,
+            voted_loop(),
+        ),
     ];
     for (what, lanes, lines) in programs {
         let (fun, mut s) = wave_ok(&lines);

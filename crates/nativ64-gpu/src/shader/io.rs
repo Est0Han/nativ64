@@ -743,7 +743,8 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
 }
 
 /// The stage's waves are whatever invocations the host groups: no program can rely on which
-/// vertices or pixels share one, nor on every lane being launched.
+/// vertices or pixels share one, nor on every lane being launched. This describes the launch
+/// topology; `refuse_stage_wave` also checks whether the pixel partial-wave result is proved.
 pub fn host_composes_waves(rec: &Record) -> bool {
     matches!(rec.data, StageData::Vertex(_) | StageData::Pixel(_))
 }
@@ -753,7 +754,7 @@ pub fn host_composes_waves(rec: &Record) -> bool {
 /// subgroup being a console wave whose lanes 32..63 were not launched, or (compute and mesh)
 /// every such operation can be exchanged between the halves; the result is then the offsets to
 /// exchange (`Structured::exchange`), empty otherwise. Else a narrower subgroup misses lanes;
-/// a wider one mixes independent console waves.
+/// a wider one mixes independent console waves. Stage entry points use `refuse_stage_wave`.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
@@ -797,6 +798,30 @@ pub fn refuse_wave(
             d.what, d.at
         ),
     }))
+}
+
+/// Like `refuse_wave`, with the stage's launch and synchronization constraints. The pixel
+/// partial-wave model has no proof that wave-dependent results survive splitting a wave64;
+/// fragment invocations cannot meet a workgroup exchange barrier.
+pub fn refuse_stage_wave(
+    func: &ir::Func,
+    st: &structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> Result<HashSet<usize>, SpirvError> {
+    if !func.wave32 && subgroup_size == 32 && matches!(rec.data, StageData::Pixel(_)) {
+        if let Some(d) = structure::wave_dependence(func, st) {
+            return Err(SpirvError::Unsupported(spirv::Unsupported {
+                chunk: 7,
+                op: format!(
+                    "a wave64 pixel program with {} (at +{:#x}) on subgroups of 32: \
+                     no proof of a partial-wave result; workgroup exchange requires compute or mesh",
+                    d.what, d.at
+                ),
+            }));
+        }
+    }
+    refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
 }
 
 /// Translates one vertex, pixel, compute or mesh program to its entry point (`Vertex`,
@@ -851,8 +876,7 @@ fn translate_stage_blend_on(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
-        .map_err(StageError::Spirv)?;
+    st.exchange = refuse_stage_wave(&func, &st, subgroup_size, rec).map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 
