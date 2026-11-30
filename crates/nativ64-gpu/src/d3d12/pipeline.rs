@@ -14,7 +14,9 @@
 //! (PC 24 and 25). The extensions of the X variant (console shader settings) are ignored. A
 //! stream subobject of a type we do not size is `E_INVALIDARG`, logged, so a new one shows up.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::d3d12::device::E_INVALIDARG;
 use crate::d3d12::object::{guid, hand_out, with_child_methods, PAGEABLE_IIDS};
@@ -54,11 +56,57 @@ const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geomet
 /// Most input elements D3D12 allows.
 const MAX_INPUT_ELEMENTS: usize = 32;
 
-/// One stage's bytecode, copied.
+/// One stage's bytecode, copied once per distinct bytecode (see `intern`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stage {
     pub name: &'static str,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
+}
+
+/// The bytecodes alive, by hash: titles make tens of thousands of pipelines out of far fewer
+/// shaders (84 000 pipeline objects alive held 646 MiB of copies in the first title).
+static INTERNED: Mutex<Interned> = Mutex::new(Interned {
+    by_hash: None,
+    prune_at: 1024,
+});
+
+struct Interned {
+    by_hash: Option<HashMap<u64, Vec<Weak<[u8]>>>>,
+    /// Entries past which the dead ones are dropped (twice the live ones after a pass).
+    prune_at: usize,
+}
+
+/// `b` shared with a stage alive that holds the same bytes, else copied.
+fn intern(b: &[u8]) -> Arc<[u8]> {
+    let mut g = INTERNED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = &mut *g;
+    let map = i.by_hash.get_or_insert_with(HashMap::new);
+    let list = map.entry(crate::shader::fnv1a64(b)).or_default();
+    if let Some(a) = list.iter().filter_map(Weak::upgrade).find(|a| **a == *b) {
+        return a;
+    }
+    let a: Arc<[u8]> = b.into();
+    list.retain(|w| w.strong_count() > 0);
+    list.push(Arc::downgrade(&a));
+    if map.len() > i.prune_at {
+        map.retain(|_, l| {
+            l.retain(|w| w.strong_count() > 0);
+            !l.is_empty()
+        });
+        i.prune_at = (2 * map.len()).max(1024);
+    }
+    a
+}
+
+/// Distinct bytecodes the interning map tracks (live or not yet pruned).
+#[cfg(test)]
+fn interned_len() -> usize {
+    INTERNED
+        .lock()
+        .unwrap()
+        .by_hash
+        .as_ref()
+        .map_or(0, |m| m.len())
 }
 
 /// `D3D12_INPUT_ELEMENT_DESC`, its name copied.
@@ -146,7 +194,7 @@ unsafe fn stage(name: &'static str, b: &[u8], at: usize) -> Option<Stage> {
     }
     Some(Stage {
         name,
-        bytes: std::slice::from_raw_parts(ptr, size).to_vec(),
+        bytes: intern(std::slice::from_raw_parts(ptr, size)),
     })
 }
 
@@ -242,7 +290,7 @@ fn data(
     stages: Vec<Stage>,
     graphics: Option<GraphicsState>,
 ) -> PipelineData {
-    PipelineData {
+    let d = PipelineData {
         bits: 0,
         console_refs: 0,
         packet: [0; 8],
@@ -250,10 +298,50 @@ fn data(
         stages,
         graphics,
         serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-    }
+    };
+    LIVE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LIVE[1].fetch_add(d.copied_bytes(), std::sync::atomic::Ordering::Relaxed);
+    d
 }
 
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Pipeline objects alive and the bytes of the descriptions they copied, for the memory line
+/// (`NATIV64_MEM_REPORT`).
+static LIVE: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+impl PipelineData {
+    fn copied_bytes(&self) -> u64 {
+        self.graphics.as_ref().map_or(0, |g| g.raw.len()) as u64
+    }
+}
+
+impl Drop for PipelineData {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        LIVE[0].fetch_sub(1, Relaxed);
+        LIVE[1].fetch_sub(self.copied_bytes(), Relaxed);
+    }
+}
+
+/// `(objects, bytes)` of the pipeline objects alive: their descriptions (see `LIVE`) and the
+/// distinct bytecodes they share.
+pub fn live() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let shared: usize = INTERNED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_hash
+        .iter()
+        .flat_map(|m| m.values().flatten())
+        .filter_map(Weak::upgrade)
+        .map(|a| a.len())
+        .sum();
+    (LIVE[0].load(Relaxed), LIVE[1].load(Relaxed) + shared as u64)
+}
 
 /// An error result with `*out` cleared.
 unsafe fn fail(out: *mut *mut c_void) -> HRESULT {
@@ -499,6 +587,23 @@ mod tests {
         b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     }
 
+    #[test]
+    fn equal_bytecodes_share_one_copy_and_dead_ones_are_pruned() {
+        let a = intern(b"interned bytecode one");
+        let b = intern(b"interned bytecode one");
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = intern(b"interned bytecode two");
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert_eq!(&*c, b"interned bytecode two");
+        // thousands of shaders made and released: the map does not keep them all
+        for n in 0..5000u32 {
+            drop(intern(&n.to_le_bytes().repeat(3)));
+        }
+        assert!(interned_len() < 2100, "{}", interned_len());
+        // the live ones survived the pruning
+        assert!(Arc::ptr_eq(&a, &intern(b"interned bytecode one")));
+    }
+
     unsafe fn pipe<'a>(p: *mut c_void) -> &'a PipelineData {
         XObject::<PipelineData>::data(p)
     }
@@ -563,7 +668,7 @@ mod tests {
                 d.stages,
                 [Stage {
                     name: "compute",
-                    bytes: code.to_vec()
+                    bytes: code.as_slice().into()
                 }]
             );
             assert_eq!(d.root.as_ref().unwrap().flags, 5);
@@ -586,7 +691,7 @@ mod tests {
                 ),
                 S_OK
             );
-            assert_eq!(pipe(q).stages[0].bytes, code);
+            assert_eq!(*pipe(q).stages[0].bytes, code);
             // Without a root signature: None.
             put(&mut desc, 0, 0);
             let mut z = N;
@@ -802,7 +907,7 @@ mod tests {
                 d.stages,
                 [Stage {
                     name: "compute",
-                    bytes: cs.to_vec()
+                    bytes: cs.as_slice().into()
                 }]
             );
             assert!(d.graphics.is_none());
