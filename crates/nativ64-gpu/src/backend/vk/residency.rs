@@ -26,9 +26,9 @@ use crate::d3d12::command::Command;
 use crate::d3d12::descriptor::{registry_index_at, DescriptorHeapData};
 use crate::d3d12::rootobj::RootSignatureData;
 use crate::d3d12::rootsig::{Binding, Range, RootSignature};
+use crate::fx::{HashMap, HashSet};
 use crate::xobj::XObject;
 use nativ64::api_ms_win_core_memory as table;
-use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
 /// Size of a view slot (`GetDescriptorHandleIncrementSize` of the view heaps).
@@ -140,7 +140,7 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
 
 /// The registry indices the slots of `heaps` hold, in slot order, once each.
 pub(super) fn heap_indices(heaps: &[Heap]) -> Vec<u32> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut out = Vec::new();
     for h in heaps {
         for at in (h.start..h.end).step_by(VIEW_SLOT as usize) {

@@ -3,7 +3,8 @@
 //! call as `Input` variables, `v_interp` raised to `Input` variables, exports written to
 //! `Output` variables, and the pixel discard as a demote.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::fx::HashMap;
+use std::collections::BTreeMap;
 
 use spirv::{
     BuiltIn, Capability, Decoration, ExecutionMode, ExecutionModel, GlslStd450Op as GL, Op,
@@ -49,9 +50,9 @@ impl<'a> Stage<'a> {
         Self {
             io,
             vars: Vec::new(),
-            builtins: HashMap::new(),
-            attrs: HashMap::new(),
-            outputs: HashMap::new(),
+            builtins: HashMap::default(),
+            attrs: HashMap::default(),
+            outputs: HashMap::default(),
             position: None,
             clip: None,
             depth: None,
@@ -301,7 +302,7 @@ impl<'a> Tr<'a> {
         let id = self.subgroup_id();
         let three = self.g.k(3);
         let q = self.g.op(Op::BitwiseAnd, tu, &[id, three]);
-        let mut cache: HashMap<u8, u32> = HashMap::new();
+        let mut cache: HashMap<u8, u32> = HashMap::default();
         let mut pick = |t: &mut Self, j: u8| -> u32 {
             *cache
                 .entry(j)

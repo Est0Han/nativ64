@@ -43,13 +43,13 @@ use super::sampler::SamplerCache;
 use super::{log_once, parallel, profile, Gpu};
 use crate::d3d12::pipeline::{GraphicsState, PipelineData};
 use crate::d3d12::pipeline_state::{fixed_state, Blend, FixedState, StencilFace};
+use crate::fx::{HashMap, HashSet};
 use crate::shader::io::{self, StageIo};
 use crate::shader::native::RootLayout;
 use crate::shader::resource::SamplerDesc;
 use crate::shader::spirv::rect::rectangle_gs;
 use crate::shader::{parse, ParsedShader};
 use ash::vk;
-use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -98,7 +98,7 @@ impl<'g> Pipelines<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         Pipelines {
             gpu,
-            map: HashMap::new(),
+            map: HashMap::default(),
         }
     }
 
@@ -145,7 +145,7 @@ impl<'g> Pipelines<'g> {
     ) {
         let gpu = self.gpu;
         let key = |pd: &PipelineData, rect| (pd.serial, rect, Vec::new(), gpu.subgroups.size);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let jobs: Vec<Job> = wanted
             .iter()
             .filter(|&&(pd, rect)| {
@@ -608,7 +608,7 @@ fn vertex_input(g: &GraphicsState, io: &StageIo) -> Result<Input, String> {
         return Err("the vertex stage has no vertex I/O".into());
     };
     // append offsets (D3D12_APPEND_ALIGNED_ELEMENT) follow the previous element of the slot
-    let mut next: HashMap<u32, u32> = HashMap::new();
+    let mut next: HashMap<u32, u32> = HashMap::default();
     let mut offsets = Vec::new();
     for e in &g.input_layout {
         let size = format::vertex(e.format).map_or(0, |f| f.1);

@@ -39,8 +39,8 @@ mod swapchain;
 mod textures;
 mod watch;
 
+use crate::fx::HashSet;
 use ash::vk;
-use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, OnceLock};
 

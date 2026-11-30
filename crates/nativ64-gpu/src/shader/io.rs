@@ -4,7 +4,8 @@
 //! VS+PS pair by semantic. The emitter (`spirv/emit/stage.rs`) turns a `StageIo` into the
 //! entry point.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::fx::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -789,7 +790,7 @@ pub fn refuse_wave(
         }));
     }
     let console = if host_composed {
-        HashSet::new()
+        HashSet::default()
     } else {
         structure::console_exchanges(func, st).map_err(|d| {
             SpirvError::Unsupported(spirv::Unsupported {

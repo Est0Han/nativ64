@@ -4,7 +4,7 @@
 //! subgroup mixes independent console waves. Wave-dependent operations require equal widths
 //! or a proved workgroup-memory exchange between the two halves of a wave64.
 
-use std::collections::HashSet;
+use crate::fx::HashSet;
 
 use super::uniform::{Dom, LaneUse};
 use super::wave::Scan;
@@ -282,7 +282,7 @@ pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
 /// Compute and mesh therefore exchange these values in converged workgroup flow.
 pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
     let flow = workgroup_flow(f, s);
-    let mut at = HashSet::new();
+    let mut at = HashSet::default();
     for (b, blk) in f.blocks.iter().enumerate() {
         for i in &blk.insts {
             if matches!(
@@ -306,7 +306,7 @@ pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, Wav
 /// can exchange all of them; otherwise the first one they cannot.
 pub fn wave_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
     if wave_dependence(f, s).is_none() {
-        return Ok(HashSet::new());
+        return Ok(HashSet::default());
     }
     let flow = workgroup_flow(f, s);
     dependences(f, s, Some(&flow))

@@ -18,7 +18,8 @@
 //!    `Br` out of several `Block` / `Loop` levels is data (`depth`, and `forwards` on each
 //!    construct it leaves): the emitter sets the `target` variable and each merge re-tests it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::fx::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 mod dependence;
@@ -284,7 +285,7 @@ impl Masks {
 pub fn type_masks(f: &Func) -> Masks {
     // what a mask slot gives back is a mask: typing it can type the operations on it, which
     // can type more spills, so the typing runs again with the new seeds until nothing moves
-    let mut seeds = HashSet::new();
+    let mut seeds = HashSet::default();
     for _ in 0..4 {
         let m = type_masks_with(f, &seeds);
         let more = m.slot_masks.clone();
@@ -293,7 +294,7 @@ pub fn type_masks(f: &Func) -> Masks {
         }
         seeds = more;
     }
-    type_masks_with(f, &HashSet::new())
+    type_masks_with(f, &HashSet::default())
 }
 
 fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
@@ -410,7 +411,7 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
         }
     }
     // scalar copies of an EXEC value: restoring one gives back the same lanes
-    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::new();
+    let mut copy_of: HashMap<Val, (Reg, Val)> = HashMap::default();
     for &b in &f.rpo {
         for inst in &f.blocks[b].insts {
             let execs: Vec<Src> = inst
@@ -699,7 +700,7 @@ fn divergent_scalar(
 /// True when the scalar instructions between the branch of block `d` and its join `j` can run
 /// in invocations that did not enter the region: no scalar store, atomic or message.
 fn region_is_speculable(f: &Func, d: BlockId, j: BlockId) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut stack = f.blocks[d].succs();
     while let Some(b) = stack.pop() {
         if b == j || b == d || !seen.insert(b) {
@@ -844,7 +845,7 @@ fn edge_facts(
 
 fn guards(f: &Func, m: &Masks, branches: &[Option<BranchKind>]) -> Vec<Vec<Guard>> {
     let n = f.blocks.len();
-    let mut start = Facts::new();
+    let mut start = Facts::default();
     for &(r, v) in &f.args {
         if is_exec(r) {
             start.insert(v, true);
@@ -1296,7 +1297,7 @@ fn build_tree(f: &Func) -> Result<Vec<Node>, StructError> {
         header,
         ctx: Vec::new(),
         next_id: 0,
-        forwards: HashMap::new(),
+        forwards: HashMap::default(),
     };
     t.do_tree(f.entry)
 }
@@ -1352,7 +1353,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         guards,
         demotes,
         tree,
-        exchange: HashSet::new(),
+        exchange: HashSet::default(),
     })
 }
 

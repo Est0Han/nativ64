@@ -15,7 +15,8 @@
 //!   offset (`Src::CodeLo` / `Src::CodeHi`: the program's own address) and `s_load_*` from
 //!   constant data inside the code slice. A folded instruction leaves no `Inst`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fx::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 
@@ -1406,7 +1407,7 @@ fn resolve_jumps(
     wave32: bool,
     resolved: &mut BTreeMap<usize, Resolved>,
 ) {
-    let mut ins: HashMap<usize, Known> = HashMap::new();
+    let mut ins: HashMap<usize, Known> = HashMap::default();
     ins.insert(entry, Known::new());
     let mut work = vec![entry];
     let mut jumps: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1800,7 +1801,7 @@ impl Builder<'_> {
         let (rpo, idom) = dominators(n, entry_id, &succs, &preds);
 
         // registers read somewhere, and the blocks defining each
-        let mut used: HashSet<Reg> = HashSet::new();
+        let mut used: HashSet<Reg> = HashSet::default();
         let mut defs: BTreeMap<Reg, BTreeSet<BlockId>> = BTreeMap::new();
         for (b, rb) in raw.iter().enumerate() {
             for (_, l) in &rb.insts {
@@ -1826,7 +1827,7 @@ impl Builder<'_> {
             if !used.contains(reg) || *reg == Reg::Null {
                 continue;
             }
-            let mut has = HashSet::new();
+            let mut has = HashSet::default();
             let mut work: Vec<BlockId> = blocks.iter().copied().collect();
             let mut queued: HashSet<BlockId> = work.iter().copied().collect();
             while let Some(b) = work.pop() {
@@ -1852,11 +1853,11 @@ impl Builder<'_> {
                 preds: preds[k].clone(),
             })
             .collect();
-        let mut out: Vec<State> = vec![State::new(); n];
+        let mut out: Vec<State> = vec![State::default(); n];
         for &b in &rpo {
             let mut st = match idom[b] {
                 Some(d) if b != entry_id => out[d].clone(),
-                _ => State::new(),
+                _ => State::default(),
             };
             for &reg in &phi_regs[b] {
                 let index = blocks[b].phis.len();
@@ -2133,7 +2134,7 @@ fn dominance_frontier(
 /// Removes phis whose inputs are all one value (or themselves), and phis nothing reads.
 fn simplify_phis(f: &mut Func) {
     loop {
-        let mut repl: HashMap<Val, Src> = HashMap::new();
+        let mut repl: HashMap<Val, Src> = HashMap::default();
         for b in &f.blocks {
             for p in &b.phis {
                 let mut same: Option<Src> = None;
@@ -2196,7 +2197,7 @@ fn simplify_phis(f: &mut Func) {
         // Dead phis, in one pass: a phi is live when an instruction, an import or a branch
         // reads it, or a live phi does (cycles of phis nothing else reads go together). Peeling
         // one layer per round took thousands of rounds on a shader of 14k blocks.
-        let mut live: HashSet<Val> = HashSet::new();
+        let mut live: HashSet<Val> = HashSet::default();
         let mut work: Vec<Val> = Vec::new();
         let mut mark = |s: &Src, work: &mut Vec<Val>| {
             if let Src::Val(v) = s {
@@ -2311,7 +2312,7 @@ fn prune(f: &mut Func) {
         .map(|b| if b == f.entry { None } else { idom[b] })
         .collect();
     f.rpo = rpo;
-    let mut used: HashSet<Val> = HashSet::new();
+    let mut used: HashSet<Val> = HashSet::default();
     let mut note = |s: &Src| {
         if let Src::Val(v) = s {
             used.insert(*v);
@@ -2398,7 +2399,7 @@ fn remove_unreachable(f: &mut Func) {
 
 /// Numbers the values in print order: arguments, then each block's phis and instructions.
 fn renumber(f: &mut Func) {
-    let mut map: HashMap<Val, Val> = HashMap::new();
+    let mut map: HashMap<Val, Val> = HashMap::default();
     let mut vals: Vec<ValInfo> = Vec::new();
     let mut take = |old: Val, info: ValInfo, vals: &mut Vec<ValInfo>| {
         vals.push(info);

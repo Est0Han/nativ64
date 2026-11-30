@@ -55,10 +55,10 @@ use super::sampler::Spec;
 use super::{log_once, Gpu};
 use crate::d3d12::descriptor::{view_at, Consumer, View};
 use crate::d3d12::resource::{info_of_checked, take_released, ResourceDesc};
+use crate::fx::{HashMap, HashSet};
 use crate::texture::detile;
 use ash::{vk, Device};
 use nativ64::api_ms_win_core_memory as table;
-use std::collections::{HashMap, HashSet};
 
 const TEXTURE1D: u32 = 2;
 const TEXTURE2D: u32 = 3;
@@ -1291,8 +1291,8 @@ impl<'g> VkBackend<'g> {
     ) -> bool {
         let start = self.tex.staged;
         let mut uploaded = false;
-        let mut done = HashSet::new();
-        let mut done_placed = HashSet::new();
+        let mut done = HashSet::default();
+        let mut done_placed = HashSet::default();
         self.extra = true;
         self.extra_full = false;
         for &i in indices {
@@ -2765,13 +2765,13 @@ mod tests {
         };
         // one SRV at slot 1: neither its neighbours nor a sampler range
         let w = wanted(vec![range(0, 1, 1), range(3, 1, 2)]);
-        assert_eq!(w, HashSet::from([index(0x20)]));
+        assert_eq!(w, HashSet::from_iter([index(0x20)]));
         // two appended SRVs from the start
         let w = wanted(vec![range(0, 2, u32::MAX)]);
-        assert_eq!(w, HashSet::from([index(0), index(0x20)]));
+        assert_eq!(w, HashSet::from_iter([index(0), index(0x20)]));
         // an unbounded range runs to the end of the pages
         assert!(
-            wanted(vec![range(0, u32::MAX, 0)]).is_superset(&HashSet::from([
+            wanted(vec![range(0, u32::MAX, 0)]).is_superset(&HashSet::from_iter([
                 index(0),
                 index(0x20),
                 index(0x40)

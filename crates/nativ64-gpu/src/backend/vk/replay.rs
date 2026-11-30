@@ -21,9 +21,9 @@ use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
 use crate::d3d12::descriptor::{depth_stencil_view, render_target_view, view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
+use crate::fx::{HashMap, HashSet};
 use crate::texture::Layout;
 use ash::{vk, Device};
-use std::collections::{HashMap, HashSet};
 use std::mem::Discriminant;
 
 /// Whether `size` bytes at `at` are committed pages of the title's memory.
@@ -479,17 +479,17 @@ impl<'g> VkBackend<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,
-            images: HashMap::new(),
-            placed: HashMap::new(),
+            images: HashMap::default(),
+            placed: HashMap::default(),
             tex: TexState::default(),
             draw: super::draw::DrawState::new(gpu),
             stats: ReplayStats::default(),
-            logged: HashSet::new(),
-            swapchains: HashMap::new(),
+            logged: HashSet::default(),
+            swapchains: HashMap::default(),
             dump: None,
             frames: 0,
             dd: Default::default(),
-            evicted_at: HashSet::new(),
+            evicted_at: HashSet::default(),
             mem_report: None,
             image_live: 0,
             alloc_budget: u64::MAX,
@@ -933,7 +933,7 @@ impl<'g> VkBackend<'g> {
                 frame: if self.extra { NEVER } else { self.frames },
                 size: req.size,
                 watched: Default::default(),
-                views: HashMap::new(),
+                views: HashMap::default(),
                 storage,
                 reborn: self.evicted_at.remove(&address),
             })

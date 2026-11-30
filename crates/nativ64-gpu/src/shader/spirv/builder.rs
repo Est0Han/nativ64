@@ -1,7 +1,7 @@
 //! Our own SPIR-V module builder over the `spirv` crate's enums: the logical sections in
 //! order, types and constants deduplicated by key, ids, and `finish()` to words.
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use spirv::{AddressingModel, Capability, MemoryModel, Op, StorageClass};
 
@@ -68,7 +68,7 @@ impl Module {
             annotations: Vec::new(),
             globals: Vec::new(),
             functions: Vec::new(),
-            keys: HashMap::new(),
+            keys: HashMap::default(),
         }
     }
 

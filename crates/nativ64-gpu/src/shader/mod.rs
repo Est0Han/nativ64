@@ -15,7 +15,7 @@ pub mod resource;
 pub mod spirv;
 pub mod structure;
 
-use std::collections::HashSet;
+use crate::fx::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::sync::Mutex;
@@ -309,7 +309,7 @@ static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 fn first_time(hash: u64) -> bool {
     SEEN.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashSet::new)
+        .get_or_insert_with(HashSet::default)
         .insert(hash)
 }
 
@@ -362,7 +362,7 @@ struct PipelineEntry {
 #[derive(Default)]
 struct PipelineLog {
     entries: Vec<PipelineEntry>,
-    by_object: std::collections::HashMap<usize, usize>,
+    by_object: crate::fx::HashMap<usize, usize>,
     dirty: bool,
 }
 

@@ -11,9 +11,9 @@
 //! **[unverified]**.
 
 use super::{log_once, Gpu};
+use crate::fx::HashMap;
 use crate::shader::resource::SamplerDesc;
 use ash::vk;
-use std::collections::HashMap;
 
 /// Everything a `VkSamplerCreateInfo` takes, in a form that is `Eq` and `Hash`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -239,7 +239,7 @@ impl<'g> SamplerCache<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         SamplerCache {
             gpu,
-            map: HashMap::new(),
+            map: HashMap::default(),
         }
     }
 

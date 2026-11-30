@@ -10,7 +10,7 @@
 //! value is skipped. Any step the simulation does not model refuses the section: its
 //! instructions stay cross-lane uses, refused by name.
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use super::uniform::LaneUse;
 use crate::shader::gfx10::{Dpp, DppKind, Enc};
@@ -301,7 +301,7 @@ fn writes_every_lane(f: &Func, i: &Inst) -> bool {
 /// lane is not one (the temporaries of a section are reused that way), nor is the input of a
 /// phi nothing reads.
 fn reads_of(f: &Func) -> Reads {
-    let mut out = Reads::new();
+    let mut out = Reads::default();
     let mut note = |s: &Src, at: (BlockId, usize)| {
         if let Src::Val(v) = s {
             out.entry(*v).or_default().push(at);
@@ -358,8 +358,8 @@ fn section(
     let mut sim = Sim {
         f,
         n,
-        st: HashMap::new(),
-        exec: HashMap::new(),
+        st: HashMap::default(),
+        exec: HashMap::default(),
     };
     let insts = &f.blocks[b].insts;
     for (r, v) in &insts[a].dsts {
@@ -552,7 +552,7 @@ fn section(
     }
     // what the rest of the program reads of the section
     let inside = |&(bi, k): &(BlockId, usize)| bi == b && k > a && k < end;
-    let mut uses: HashMap<usize, LaneUse> = HashMap::new();
+    let mut uses: HashMap<usize, LaneUse> = HashMap::default();
     for &idx in &skipped {
         let i = &insts[idx];
         let v = i.dsts.first()?.1;
@@ -576,7 +576,7 @@ fn section(
 /// The sections of `f` the simulation understands, as the `LaneUse` of each instruction in them
 /// that crosses lanes.
 pub(super) fn sections(f: &Func) -> HashMap<usize, LaneUse> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut reads = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for (a, i) in blk.insts.iter().enumerate() {

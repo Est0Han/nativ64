@@ -10,7 +10,8 @@
 //! descriptor used as numbers require a bit-demand proof and separate view metadata,
 //! so nothing can observe the stand-in as native descriptor bytes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fx::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use spirv::GlslStd450Op as GL;
 use spirv::{Capability, Decoration, Op, StorageClass};
@@ -296,7 +297,7 @@ fn descriptor_roles(
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
 ) -> HashMap<Val, u32> {
-    let mut roles = HashMap::<Val, u32>::new();
+    let mut roles = HashMap::<Val, u32>::default();
     let mut stack = Vec::new();
     for i in f.blocks.iter().flat_map(|b| &b.insts) {
         for (j, srcs) in i.srcs.iter().enumerate() {
@@ -472,7 +473,7 @@ fn numeric_demand(
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
 ) -> HashMap<Val, u32> {
-    let mut demand: HashMap<Val, u32> = HashMap::new();
+    let mut demand: HashMap<Val, u32> = HashMap::default();
     loop {
         let mut changed = false;
         let mut next = Vec::new();
@@ -573,10 +574,10 @@ pub(in crate::shader::spirv) fn analyze(
     lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
     let mut a = Analysis {
-        table_loads: HashMap::new(),
-        origin: HashMap::new(),
-        loaded: HashSet::new(),
-        numeric_loads: HashSet::new(),
+        table_loads: HashMap::default(),
+        origin: HashMap::default(),
+        loaded: HashSet::default(),
+        numeric_loads: HashSet::default(),
         memory_addresses: false,
         image_writes: f.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| {
@@ -623,7 +624,7 @@ pub(in crate::shader::spirv) fn analyze(
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
     // every write of which is a loaded descriptor dword passes it on like a copy.
-    let mut slot_writes: HashMap<(u16, u8), Vec<Src>> = HashMap::new();
+    let mut slot_writes: HashMap<(u16, u8), Vec<Src>> = HashMap::default();
     let mut slot_reads: Vec<(Val, (u16, u8))> = Vec::new();
     for i in f.blocks.iter().flat_map(|blk| &blk.insts) {
         match lanes.get(&i.instr.at) {

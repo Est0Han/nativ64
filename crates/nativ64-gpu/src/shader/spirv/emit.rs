@@ -7,7 +7,8 @@
 //! on entry are read from a storage buffer (`inputs`, one dword each, EXEC set instead), and
 //! every variable is written to a second buffer (`outputs`) at each `s_endpgm`.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::fx::HashMap;
+use std::collections::BTreeMap;
 
 mod code_data;
 mod mesh;
@@ -788,7 +789,7 @@ fn build<'a>(
         )),
         None => None,
     };
-    let mut slots: HashMap<(u16, u8), u32> = HashMap::new();
+    let mut slots: HashMap<(u16, u8), u32> = HashMap::default();
     for u in s.masks.lanes.values() {
         if let LaneUse::SlotWrite { vgpr, lane } | LaneUse::SlotRead { vgpr, lane } = *u {
             slots.entry((vgpr, lane)).or_insert_with(|| {
@@ -799,7 +800,7 @@ fn build<'a>(
             });
         }
     }
-    let mut leaves: HashMap<Val, u32> = HashMap::new();
+    let mut leaves: HashMap<Val, u32> = HashMap::default();
     for u in s.masks.lanes.values() {
         if let LaneUse::WaveOut { leaf, .. } = *u {
             leaves.entry(leaf).or_insert_with(|| {
@@ -818,7 +819,7 @@ fn build<'a>(
         target_var,
         in_buf,
         out_buf,
-        conds: HashMap::new(),
+        conds: HashMap::default(),
         frames: Vec::new(),
         host,
         stage,
@@ -832,7 +833,7 @@ fn build<'a>(
         local_id: None,
         wave_lanes: lanes,
         extra_iface: Vec::new(),
-        code_arrays: HashMap::new(),
+        code_arrays: HashMap::default(),
     };
     let entry = t.g.m.id();
     t.g.label(entry);
