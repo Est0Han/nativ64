@@ -636,11 +636,16 @@ struct Tr<'a> {
 pub struct Host {
     /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
     pub image_int64: bool,
+    /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
+    pub shared_int64: bool,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Self { image_int64: true }
+        Self {
+            image_int64: true,
+            shared_int64: true,
+        }
     }
 }
 

@@ -2060,6 +2060,32 @@ lane. `glc` returns the old dword; without it only memory changes. Scope is Devi
 with relaxed memory semantics, as for image atomics. Synthetic fixtures cover the
 address forms and returned data; their modules run through `spirv-val`.
 
+
+The integer `ds_*_u64/i64` atomics and their bitwise `b64` forms use native
+`Int64Atomics` on Workgroup memory: add/sub, signed and unsigned min/max, and/or/xor,
+exchange and compare/store, with both returning and non-returning forms. Reverse
+subtract, bounded increment/decrement and masked OR use a 64-bit compare/exchange
+retry loop. DS compare/store takes comparison then replacement, the reverse of
+buffer/image compare/exchange. These semantics follow AMD's RDNA2 ISA, section
+12.13. GDS, source2 and conditional-exchange forms remain refused; so do addresses
+whose eight-byte alignment cannot be proved from their definitions and offset.
+`shaderSharedInt64Atomics` is queried, enabled only when supported, and passed to
+the translator; a missing feature refuses the instruction.
+
+Programs using these atomics back their LDS with one u64 array. Ordinary dword
+reads use atomic loads and dword writes use masked compare/exchange, preserving
+concurrent changes to the other half of the same qword. There is no separate
+atomic scratch copy. Static allocation inspection in the tests checks 516 bytes
+becoming 65 qwords (520 bytes); allocation grows by at most four bytes relative to
+the existing dword-rounded LDS. Programs without these atomics keep the u32
+storage. Bounds still use the original size; partial final qwords cannot take an
+atomic. Out-of-range atomics return zero and do not write; inactive lanes retain
+their old destination. Scope is Workgroup, relaxed; `s_barrier` retains its
+AcquireRelease ordering. Synthetic modules are validated with `spirv-val`, with
+optional device tests for carries, signed ordering, bounded counters, both qword
+halves and DS compare/store operand order. Device execution and corpus coverage
+must be checked on the GPU machine.
+
 ## Open questions
 
 - Unverified ALU semantics (no hardware data, the table follows the ISA text / LLVM): sign of

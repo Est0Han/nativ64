@@ -5581,7 +5581,10 @@ pub(crate) mod stage {
         let p = cs_image_copy(&[
             "image_atomic_umax v[8:9], [v0, v1], s[16:23] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
         ]);
-        let host = crate::shader::spirv::Host { image_int64: false };
+        let host = crate::shader::spirv::Host {
+            image_int64: false,
+            ..Default::default()
+        };
         let op = match io::translate_stage_on(&p, &[], None, 64, host) {
             Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => u.op,
             r => panic!("{:?}", r.map(|t| t.words.len())),
@@ -5668,6 +5671,137 @@ pub(crate) mod stage {
             assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[4], 0]));
             assert!(count_op(&t.words, 250) > 0); // guarded by bounds and EXEC
         }
+    }
+
+    // (operation, suffix, native SPIR-V opcode; CAS loop when zero)
+    const DS64_OPS: [(&str, &str, u32); 15] = [
+        ("add", "u64", 234),
+        ("sub", "u64", 235),
+        ("rsub", "u64", 0),
+        ("inc", "u64", 0),
+        ("dec", "u64", 0),
+        ("min", "i64", 236),
+        ("max", "i64", 238),
+        ("min", "u64", 237),
+        ("max", "u64", 239),
+        ("and", "b64", 240),
+        ("or", "b64", 241),
+        ("xor", "b64", 242),
+        ("mskor", "b64", 0),
+        ("cmpst", "b64", 230),
+        ("wrxchg", "b64", 229),
+    ];
+
+    fn ds64_line(op: &str, suffix: &str, ret: bool, addr: &str, offset: u32) -> String {
+        let ret = if ret { "_rtn" } else { "" };
+        let dst = if ret.is_empty() { "" } else { "v[6:7], " };
+        let extra = if matches!(op, "mskor" | "cmpst") {
+            ", v[4:5]"
+        } else {
+            ""
+        };
+        format!("ds_{op}{ret}_{suffix} {dst}{addr}, v[2:3]{extra} offset:{offset}")
+    }
+
+    #[test]
+    fn lds_64_bit_atomics_share_storage_with_dword_reads_and_writes() {
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 516; // includes a final dword that cannot take a qword atomic
+        for &(op, suffix, native) in &DS64_OPS {
+            for ret in [false, true] {
+                if op == "wrxchg" && !ret {
+                    continue;
+                }
+                let atomic = ds64_line(op, suffix, ret, "v1", 8);
+                let mut lines = vec![
+                    "v_lshlrev_b32 v1, 3, v0",
+                    "v_mov_b32 v2, -1",
+                    "v_mov_b32 v3, 1",
+                    "v_mov_b32 v4, 0",
+                    "v_mov_b32 v5, 2",
+                    "ds_write_b64 v1, v[2:3] offset:8",
+                    "s_barrier",
+                ];
+                lines.push(&atomic);
+                lines.extend(["s_barrier", "ds_read_b64 v[4:5], v1 offset:8"]);
+                let t = translate_full(&cs_blob(&lines, &c), None);
+                let w = &t.words;
+                assert!(
+                    insts(w).iter().any(|(o, a)| *o == 17 && a == &[12]),
+                    "{atomic}"
+                );
+                assert_eq!(
+                    insts(w)
+                        .iter()
+                        .filter(|(o, a)| *o == 59 && a[2] == 4)
+                        .count(),
+                    1
+                );
+                // 516 bytes rounds up to 65 qwords, not separate u32 and u64 allocations.
+                let qwords = insts(w)
+                    .into_iter()
+                    .find(|(o, a)| *o == 43 && a[2..] == [65])
+                    .unwrap()
+                    .1[1];
+                assert!(insts(w).iter().any(|(o, a)| *o == 28 && a[2] == qwords));
+                assert!(
+                    count_op(w, if native == 0 { 230 } else { native }) > 0,
+                    "{atomic}"
+                );
+                assert!(count_op(w, 227) > 0); // atomic loads of both halves of the backing qword
+                assert!(count_op(w, 246) >= 2); // two dword writes preserve the other half with CAS
+            }
+        }
+    }
+
+    #[test]
+    fn lds_64_bit_atomics_refuse_unproven_alignment_gds_and_missing_features() {
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 512;
+        for (addr, off) in [("v0", 0), ("v1", 4)] {
+            let atomic = ds64_line("add", "u64", false, addr, off);
+            let p = cs_blob(
+                &[
+                    "v_lshlrev_b32 v1, 3, v0",
+                    "v_mov_b32 v2, 0",
+                    "v_mov_b32 v3, 1",
+                    &atomic,
+                ],
+                &c,
+            );
+            let (_, why) = refused_cs(&p);
+            assert!(
+                why.contains("cannot prove an 8-byte-aligned LDS address"),
+                "{why}"
+            );
+        }
+        let lines = [
+            "v_lshlrev_b32 v1, 3, v0",
+            "v_mov_b32 v2, 0",
+            "v_mov_b32 v3, 1",
+            "ds_add_u64 v1, v[2:3] offset:0",
+        ];
+        let p = cs_blob(&lines, &c);
+        let host = crate::shader::spirv::Host {
+            shared_int64: false,
+            ..Default::default()
+        };
+        match io::translate_stage_on(&p, &[], None, 64, host) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert!(u.op.contains("shaderSharedInt64Atomics"))
+            }
+            r => panic!("{:?}", r.map(|t| t.words.len())),
+        }
+        let mut lines = lines;
+        lines[3] = "ds_add_u64 v1, v[2:3] gds";
+        let mut gds = vec!["s_mov_b32 m0, -1"];
+        gds.extend(lines);
+        assert!(refused_cs(&cs_blob(&gds, &c)).1.contains("on GDS"));
+        lines[3] = "ds_add_src2_u64 v1";
+        assert!(refused_cs(&cs_blob(&lines, &c)).1.contains("source2"));
+        lines[3] = "ds_add_u64 v1, v[2:3] offset:0";
+        c.lds = 0;
+        assert!(refused_cs(&cs_blob(&lines, &c)).1.contains("no LDS"));
     }
 
     #[test]
@@ -6435,6 +6569,268 @@ pub(crate) mod stage {
         for y in 0..8u32 {
             for x in 0..16u32 {
                 assert_eq!(out[(y * 16 + x) as usize], x | y << 8, "({x}, {y})");
+            }
+        }
+    }
+
+    /// Explicit expected qwords exercise the high half, signed ordering, wrapping counters
+    /// and the reversed compare/store operands, independently of SPIR-V instruction counts.
+    const DS64_VALUES: [(&str, &str, u64, u64, u64, u64); 19] = [
+        ("add", "u64", 0xffff_ffff, 1, 0, 0x1_0000_0000),
+        ("sub", "u64", 0x1_0000_0000, 1, 0, 0xffff_ffff),
+        ("rsub", "u64", 0x1_0000_0000, 1, 0, 0xffff_ffff_0000_0001),
+        ("inc", "u64", 0x1_0000_0000, 0x1_0000_0000, 0, 0),
+        ("inc", "u64", 0xffff_ffff, 0x1_0000_0000, 0, 0x1_0000_0000),
+        ("dec", "u64", 0, 0x1_0000_0000, 0, 0x1_0000_0000),
+        ("dec", "u64", 0x1_0000_0001, 0x1_0000_0000, 0, 0x1_0000_0000),
+        ("dec", "u64", 0x1_0000_0000, 0x1_0000_0000, 0, 0xffff_ffff),
+        (
+            "min",
+            "i64",
+            0x8000_0000_0000_0000,
+            1,
+            0,
+            0x8000_0000_0000_0000,
+        ),
+        ("max", "i64", 0x8000_0000_0000_0000, 1, 0, 1),
+        ("min", "u64", 0x8000_0000_0000_0000, 1, 0, 1),
+        (
+            "max",
+            "u64",
+            0x8000_0000_0000_0000,
+            1,
+            0,
+            0x8000_0000_0000_0000,
+        ),
+        (
+            "and",
+            "b64",
+            0xf0f0_ffff_ffff_ffff,
+            0xffff_0000_f0f0_0000,
+            0,
+            0xf0f0_0000_f0f0_0000,
+        ),
+        (
+            "or",
+            "b64",
+            0xf000_0000_0000_0001,
+            0x1000_0000_0000_0010,
+            0,
+            0xf000_0000_0000_0011,
+        ),
+        (
+            "xor",
+            "b64",
+            0xf000_0000_0000_0001,
+            0x1000_0000_0000_0010,
+            0,
+            0xe000_0000_0000_0011,
+        ),
+        (
+            "mskor",
+            "b64",
+            0x1234_5678_8765_4321,
+            0xffff_0000_ffff_0000,
+            0x5555_0000_aaaa_0000,
+            0x5555_5678_aaaa_4321,
+        ),
+        (
+            "cmpst",
+            "b64",
+            0x1_0000_0001,
+            0x1_0000_0001,
+            0x2_0000_0002,
+            0x2_0000_0002,
+        ),
+        (
+            "cmpst",
+            "b64",
+            0x1_0000_0001,
+            0x2_0000_0001,
+            0x3_0000_0003,
+            0x1_0000_0001,
+        ),
+        (
+            "wrxchg",
+            "b64",
+            0x1_0000_0001,
+            0x2_0000_0002,
+            0,
+            0x2_0000_0002,
+        ),
+    ];
+
+    fn ds64_value_program(
+        op: &str,
+        suffix: &str,
+        initial: u64,
+        data: u64,
+        extra: u64,
+    ) -> ParsedShader {
+        let mut lines: Vec<String> = CS_BUFFER.iter().map(|s| s.to_string()).collect();
+        lines.push("v_lshlrev_b32 v1, 3, v0".into());
+        for (reg, value) in [(2, data), (4, extra), (8, initial)] {
+            for (r, w) in [(reg, value as u32), (reg + 1, (value >> 32) as u32)] {
+                lines.push(format!("v_mov_b32 v{r}, {w:#x}"));
+            }
+        }
+        lines.extend([
+            "ds_write_b64 v1, v[8:9] offset:0".into(),
+            "s_barrier".into(),
+            ds64_line(op, suffix, true, "v1", 0),
+            "ds_read_b64 v[8:9], v1 offset:0".into(),
+            "buffer_store_dwordx2 v[6:7], v1, s[12:15], 0 offen".into(),
+            "buffer_store_dwordx2 v[8:9], v1, s[12:15], 0 offen offset:512".into(),
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 512;
+        cs_blob(&lines.iter().map(String::as_str).collect::<Vec<_>>(), &c)
+    }
+
+    #[test]
+    fn lds_64_bit_numeric_fixtures_validate_without_a_device() {
+        for &(op, suffix, initial, data, extra, _) in &DS64_VALUES {
+            translate_full(&ds64_value_program(op, suffix, initial, data, extra), None);
+        }
+    }
+
+    fn ds64_masked_and_partial(bytes: u32) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 3, v0",
+            "v_mov_b32 v2, -1",
+            "v_mov_b32 v3, 1",
+            "ds_write_b64 v1, v[2:3] offset:0",
+            "s_barrier",
+            "v_mov_b32 v2, 1",
+            "v_mov_b32 v3, 0",
+            "v_mov_b32 v6, 0x11",
+            "v_mov_b32 v7, 0x22",
+            "v_and_b32 v10, 1, v0",
+            "[w64] v_cmp_eq_u32 vcc, 1, v10",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "ds_add_rtn_u64 v[6:7], v1, v[2:3] offset:0",
+            "s_mov_b64 exec, s[10:11]",
+            "s_barrier",
+            "ds_read_b64 v[8:9], v1 offset:0",
+            "buffer_store_dwordx2 v[6:7], v1, s[12:15], 0 offen",
+            "buffer_store_dwordx2 v[8:9], v1, s[12:15], 0 offen offset:512",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = bytes; // lane 63 addresses the last, partial qword
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn lds_64_bit_masked_and_partial_fixture_validates_without_a_device() {
+        for bytes in 508..512 {
+            let t = translate_full(&ds64_masked_and_partial(bytes), None);
+            let ops = insts(&t.words);
+            let len = ops
+                .iter()
+                .find(|(op, a)| *op == 43 && a[2..] == [63])
+                .unwrap()
+                .1[1];
+            assert!(ops.iter().any(|(op, a)| *op == 176 && a[3] == len)); // ULessThan
+        }
+    }
+
+    #[test]
+    fn dispatch_preserves_inactive_lds_atomic_results_and_rejects_partial_qwords() {
+        let Some(g) = device() else { return };
+        if !g.shared_int64 {
+            eprintln!("skipped: no shaderSharedInt64Atomics");
+            return;
+        }
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&ds64_masked_and_partial(508), None);
+        let (out, _) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
+            .unwrap();
+        let pair = |k| u64::from(out[k]) | (u64::from(out[k + 1]) << 32);
+        for lane in 0..64 {
+            let (old, new) = if lane == 63 {
+                (0, 0xffff_ffff)
+            } else if lane % 2 == 0 {
+                (0x22_0000_0011, 0x1_ffff_ffff)
+            } else {
+                (0x1_ffff_ffff, 0x2_0000_0000)
+            };
+            assert_eq!(pair(2 * lane), old, "old lane {lane}");
+            assert_eq!(pair(128 + 2 * lane), new, "new lane {lane}");
+        }
+    }
+
+    fn ds64_contended() -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_add_nc_u32 v2, 0xfffffff0, v0",
+            "ds_write_b32 v1, v2",
+            "s_barrier",
+            "v_mov_b32 v1, 0",
+            "v_mov_b32 v2, 1",
+            "v_mov_b32 v3, 0",
+            "ds_add_rtn_u64 v[6:7], v1, v[2:3] offset:0",
+            "s_barrier",
+            "ds_read_b64 v[8:9], v1 offset:0",
+            "v_lshlrev_b32 v1, 3, v0",
+            "buffer_store_dwordx2 v[6:7], v1, s[12:15], 0 offen",
+            "buffer_store_dwordx2 v[8:9], v1, s[12:15], 0 offen offset:512",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 256;
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn lds_64_bit_contended_fixture_validates_without_a_device() {
+        translate_full(&ds64_contended(), None);
+    }
+
+    #[test]
+    fn dispatch_preserves_concurrent_dword_writes_and_serializes_qword_adds() {
+        let Some(g) = device() else { return };
+        if !g.shared_int64 {
+            eprintln!("skipped: no shaderSharedInt64Atomics");
+            return;
+        }
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = translate_full(&ds64_contended(), None);
+        let (out, _) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
+            .unwrap();
+        let pair = |k| u64::from(out[k]) | (u64::from(out[k + 1]) << 32);
+        let initial = 0xffff_fff1_ffff_fff0u64;
+        let mut old: Vec<u64> = (0..64).map(|lane| pair(2 * lane)).collect();
+        old.sort_unstable();
+        assert_eq!(old, (initial..initial + 64).collect::<Vec<_>>());
+        for lane in 0..64 {
+            assert_eq!(pair(128 + 2 * lane), initial + 64, "lane {lane}");
+        }
+    }
+
+    #[test]
+    fn dispatch_runs_64_bit_lds_atomics_and_preserves_the_returned_pair() {
+        let Some(g) = device() else { return };
+        if !g.shared_int64 {
+            eprintln!("skipped: no shaderSharedInt64Atomics");
+            return;
+        }
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for &(op, suffix, initial, data, extra, expected) in &DS64_VALUES {
+            let t = translate_full(&ds64_value_program(op, suffix, initial, data, extra), None);
+            let (out, _) = g
+                .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 256)
+                .unwrap();
+            let pair = |k| u64::from(out[k]) | (u64::from(out[k + 1]) << 32);
+            for lane in 0..64 {
+                assert_eq!(pair(2 * lane), initial, "{op}_{suffix}, old lane {lane}");
+                assert_eq!(
+                    pair(128 + 2 * lane),
+                    expected,
+                    "{op}_{suffix}, new lane {lane}"
+                );
             }
         }
     }

@@ -818,3 +818,99 @@ ff038ebe03010000	s_mov_b32 s14, 0x103
 1050e8e001020380	buffer_atomic_or v2, v1, s[12:15], 0 offen offset:16 glc
 0070e8e000020380	buffer_atomic_or v2, v[0:1], s[12:15], 0 idxen offen glc
 c102047e	v_mov_b32 v2, -1
+83000234	v_lshlrev_b32 v1, 3, v0
+8102067e	v_mov_b32 v3, 1
+82020a7e	v_mov_b32 v5, 2
+000000d901020000	ds_add_u64 v1, v[2:3] offset:0
+000002d901020000	ds_add_u64 v1, v[2:3] gds
+000000db01000000	ds_add_src2_u64 v1
+080000d901020000	ds_add_u64 v1, v[2:3] offset:8
+080080d901020006	ds_add_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080004d901020000	ds_sub_u64 v1, v[2:3] offset:8
+080084d901020006	ds_sub_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080008d901020000	ds_rsub_u64 v1, v[2:3] offset:8
+080088d901020006	ds_rsub_rtn_u64 v[6:7], v1, v[2:3] offset:8
+08000cd901020000	ds_inc_u64 v1, v[2:3] offset:8
+08008cd901020006	ds_inc_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080010d901020000	ds_dec_u64 v1, v[2:3] offset:8
+080090d901020006	ds_dec_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080014d901020000	ds_min_i64 v1, v[2:3] offset:8
+080094d901020006	ds_min_rtn_i64 v[6:7], v1, v[2:3] offset:8
+080018d901020000	ds_max_i64 v1, v[2:3] offset:8
+080098d901020006	ds_max_rtn_i64 v[6:7], v1, v[2:3] offset:8
+08001cd901020000	ds_min_u64 v1, v[2:3] offset:8
+08009cd901020006	ds_min_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080020d901020000	ds_max_u64 v1, v[2:3] offset:8
+0800a0d901020006	ds_max_rtn_u64 v[6:7], v1, v[2:3] offset:8
+080024d901020000	ds_and_b64 v1, v[2:3] offset:8
+0800a4d901020006	ds_and_rtn_b64 v[6:7], v1, v[2:3] offset:8
+080028d901020000	ds_or_b64 v1, v[2:3] offset:8
+0800a8d901020006	ds_or_rtn_b64 v[6:7], v1, v[2:3] offset:8
+08002cd901020000	ds_xor_b64 v1, v[2:3] offset:8
+0800acd901020006	ds_xor_rtn_b64 v[6:7], v1, v[2:3] offset:8
+080030d901020400	ds_mskor_b64 v1, v[2:3], v[4:5] offset:8
+0800b0d901020406	ds_mskor_rtn_b64 v[6:7], v1, v[2:3], v[4:5] offset:8
+080040d901020400	ds_cmpst_b64 v1, v[2:3], v[4:5] offset:8
+0800c0d901020406	ds_cmpst_rtn_b64 v[6:7], v1, v[2:3], v[4:5] offset:8
+0800b4d901020006	ds_wrxchg_rtn_b64 v[6:7], v1, v[2:3] offset:8
+000000d900020000	ds_add_u64 v0, v[2:3] offset:0
+040000d901020000	ds_add_u64 v1, v[2:3] offset:4
+c103fcbe	s_mov_b32 m0, -1
+000034d901080000	ds_write_b64 v1, v[8:9] offset:0
+0000d8d901000008	ds_read_b64 v[8:9], v1 offset:0
+001074e001060380	buffer_store_dwordx2 v[6:7], v1, s[12:15], 0 offen
+001274e001080380	buffer_store_dwordx2 v[8:9], v1, s[12:15], 0 offen offset:512
+8102047e	v_mov_b32 v2, 0x1
+8002067e	v_mov_b32 v3, 0x0
+8002087e	v_mov_b32 v4, 0x0
+80020a7e	v_mov_b32 v5, 0x0
+c102107e	v_mov_b32 v8, 0xffffffff
+8002127e	v_mov_b32 v9, 0x0
+000080d901020006	ds_add_rtn_u64 v[6:7], v1, v[2:3] offset:0
+8002107e	v_mov_b32 v8, 0x0
+8102127e	v_mov_b32 v9, 0x1
+000084d901020006	ds_sub_rtn_u64 v[6:7], v1, v[2:3] offset:0
+000088d901020006	ds_rsub_rtn_u64 v[6:7], v1, v[2:3] offset:0
+8002047e	v_mov_b32 v2, 0x0
+8102067e	v_mov_b32 v3, 0x1
+00008cd901020006	ds_inc_rtn_u64 v[6:7], v1, v[2:3] offset:0
+000090d901020006	ds_dec_rtn_u64 v[6:7], v1, v[2:3] offset:0
+8102107e	v_mov_b32 v8, 0x1
+ff02127e00000080	v_mov_b32 v9, 0x80000000
+000094d901020006	ds_min_rtn_i64 v[6:7], v1, v[2:3] offset:0
+000098d901020006	ds_max_rtn_i64 v[6:7], v1, v[2:3] offset:0
+00009cd901020006	ds_min_rtn_u64 v[6:7], v1, v[2:3] offset:0
+0000a0d901020006	ds_max_rtn_u64 v[6:7], v1, v[2:3] offset:0
+ff02047e0000f0f0	v_mov_b32 v2, 0xf0f00000
+ff02067e0000ffff	v_mov_b32 v3, 0xffff0000
+ff02127efffff0f0	v_mov_b32 v9, 0xf0f0ffff
+0000a4d901020006	ds_and_rtn_b64 v[6:7], v1, v[2:3] offset:0
+9002047e	v_mov_b32 v2, 0x10
+ff02067e00000010	v_mov_b32 v3, 0x10000000
+ff02127e000000f0	v_mov_b32 v9, 0xf0000000
+0000a8d901020006	ds_or_rtn_b64 v[6:7], v1, v[2:3] offset:0
+0000acd901020006	ds_xor_rtn_b64 v[6:7], v1, v[2:3] offset:0
+ff02047e0000ffff	v_mov_b32 v2, 0xffff0000
+ff02087e0000aaaa	v_mov_b32 v4, 0xaaaa0000
+ff020a7e00005555	v_mov_b32 v5, 0x55550000
+ff02107e21436587	v_mov_b32 v8, 0x87654321
+ff02127e78563412	v_mov_b32 v9, 0x12345678
+0000b0d901020406	ds_mskor_rtn_b64 v[6:7], v1, v[2:3], v[4:5] offset:0
+8202087e	v_mov_b32 v4, 0x2
+82020a7e	v_mov_b32 v5, 0x2
+0000c0d901020406	ds_cmpst_rtn_b64 v[6:7], v1, v[2:3], v[4:5] offset:0
+8202067e	v_mov_b32 v3, 0x2
+8302087e	v_mov_b32 v4, 0x3
+83020a7e	v_mov_b32 v5, 0x3
+8202047e	v_mov_b32 v2, 0x2
+0000b4d901020006	ds_wrxchg_rtn_b64 v[6:7], v1, v[2:3] offset:0
+d000044a	v_add_nc_u32 v2, 0xfffffff0, v0
+8102047e	v_mov_b32 v2, 1
+8002067e	v_mov_b32 v3, 0
+6a248abe	s_and_saveexec_b64 s[10:11], vcc
+0a04febe	s_mov_b64 exec, s[10:11]
+000034d901020000	ds_write_b64 v1, v[2:3] offset:0
+91020c7e	v_mov_b32 v6, 0x11
+a2020e7e	v_mov_b32 v7, 0x22
+81001436	v_and_b32 v10, 1, v0
+8114847d	[w64] v_cmp_eq_u32 vcc, 1, v10

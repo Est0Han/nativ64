@@ -101,6 +101,8 @@ pub(super) struct Caps {
     /// `VK_EXT_shader_image_atomic_int64` is enabled and `R64_UINT` is an atomic storage
     /// image: 64-bit image atomics go through binding 3 of the bindless set.
     pub image_int64: bool,
+    /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
+    pub shared_int64: bool,
 }
 
 /// The features of a device we look at, as the 1.0 struct and the 1.1 to 1.3 ones.
@@ -229,6 +231,7 @@ impl Gpu {
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
             image_int64: self.caps.image_int64,
+            shared_int64: self.caps.shared_int64,
         }
     }
 
@@ -280,6 +283,7 @@ impl Gpu {
                         .min(32),
                     conservative: false,
                     image_int64: false,
+                    shared_int64: have.f12.shader_shared_int64_atomics != 0,
                 };
                 // SAFETY: a valid device of this instance.
                 let have_exts = unsafe { instance.enumerate_device_extension_properties(phys) }
@@ -409,6 +413,7 @@ impl Gpu {
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(true);
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
             .shader_float16(have_f.f12.shader_float16 != 0)
+            .shader_shared_int64_atomics(have_f.f12.shader_shared_int64_atomics != 0)
             .buffer_device_address(true)
             .timeline_semaphore(true)
             .descriptor_indexing(true)

@@ -168,6 +168,14 @@ impl Module {
         id
     }
 
+    /// A fresh array type. Layout decorations belong to the type: a Workgroup array must
+    /// not reuse a buffer array that happens to have the same element type and length.
+    pub fn fresh_array(&mut self, element: u32, len: u32) -> u32 {
+        let id = self.id();
+        self.globals.push(inst(Op::TypeArray, &[id, element, len]));
+        id
+    }
+
     /// A global `OpVariable` (never deduplicated).
     pub fn global_var(&mut self, ptr_ty: u32, class: StorageClass, init: Option<u32>) -> u32 {
         let id = self.id();

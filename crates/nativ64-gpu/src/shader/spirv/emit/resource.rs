@@ -2585,7 +2585,316 @@ impl<'a> Tr<'a> {
     // -----------------------------------------------------------------------------------
     // Workgroup memory (chunk 10c)
 
-    /// The workgroup memory: a `u32` array of the record's LDS size.
+    /// One backing array keeps ordinary dword accesses and qword atomics on the same bytes.
+    /// Use qwords only in programs that need them; no pointer cast or second LDS allocation.
+    fn wide_lds(&self) -> bool {
+        self.f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| Self::ds_atomic_op(i.instr.name()).is_some())
+    }
+
+    fn ds_atomic_op(name: &str) -> Option<&str> {
+        let rest = name.strip_prefix("ds_")?;
+        let rest = rest
+            .strip_suffix("_u64")
+            .or_else(|| rest.strip_suffix("_i64"))
+            .or_else(|| rest.strip_suffix("_b64"))?;
+        let op = rest.strip_suffix("_rtn").unwrap_or(rest);
+        matches!(
+            op,
+            "add"
+                | "sub"
+                | "rsub"
+                | "inc"
+                | "dec"
+                | "min"
+                | "max"
+                | "and"
+                | "or"
+                | "xor"
+                | "mskor"
+                | "cmpst"
+                | "wrxchg"
+        )
+        .then_some(op)
+    }
+
+    /// Prove the low three address bits, without assuming an arbitrary VGPR is aligned.
+    /// Copies, shifts, masks and additions cover the usual byte address computations.
+    fn lds_low_bits(&self, s: Src, use_inst: &Inst, depth: u32) -> Option<u32> {
+        if let Src::Const(k) = s {
+            return Some(k & 7);
+        }
+        if depth >= 24 {
+            return None;
+        }
+        let Src::Val(v) = s else {
+            return None;
+        };
+        let ValDef::Inst { block, index } = self.f.vals[v.0 as usize].def else {
+            return None;
+        };
+        let i = &self.f.blocks[block].insts[index];
+        if i.instr.dpp.is_some() || i.instr.sdwa.is_some() || i.instr.mods != Default::default() {
+            return None;
+        }
+        let exec = |i: &Inst| {
+            i.imps
+                .iter()
+                .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if self.s.guards[block][index] != Guard::Proved && exec(i) != exec(use_inst) {
+            return None;
+        }
+        let a = *i.srcs.first()?.first()?;
+        let low = |s| self.lds_low_bits(s, i, depth + 1);
+        match i.instr.name() {
+            "v_mov_b32" => low(a),
+            "v_lshlrev_b32" => {
+                let Src::Const(shift) = a else {
+                    return None;
+                };
+                let shift = shift & 31;
+                if shift >= 3 {
+                    Some(0)
+                } else {
+                    Some((low(i.srcs[1][0])? << shift) & 7)
+                }
+            }
+            "v_and_b32" if a == Src::Const(0xffff_fff8) => Some(0),
+            "v_add_nc_u32" => Some(low(a)?.wrapping_add(low(i.srcs[1][0])?) & 7),
+            "v_sub_nc_u32" => Some(low(a)?.wrapping_sub(low(i.srcs[1][0])?) & 7),
+            _ => None,
+        }
+    }
+
+    /// Atomic read-modify-write for operations without a native SPIR-V instruction.
+    /// Retry from the value returned by compare/exchange, so concurrent updates are kept.
+    fn lds_update(&mut self, ptr: u32, update: impl FnOnce(&mut Self, u32) -> u32) -> u32 {
+        let ty = self.t64();
+        let pf = self.g.t_ptr(StorageClass::Function, ty);
+        let expected = self.g.m.id();
+        self.g.locals.extend(inst(
+            Op::Variable,
+            &[pf, expected, StorageClass::Function as u32],
+        ));
+        let (scope, sem) = (self.g.k(2), self.g.k(0)); // Workgroup, relaxed
+        let initial = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
+        self.g.store(expected, initial);
+        let (header, body, cont, merge) =
+            (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.branch(header);
+        self.g.label(header);
+        self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
+        self.g.branch(body);
+        self.g.label(body);
+        let old = self.g.load(ty, expected);
+        let new = update(self, old);
+        let got = self.g.op(
+            Op::AtomicCompareExchange,
+            ty,
+            &[ptr, scope, sem, sem, new, old],
+        );
+        self.g.store(expected, got);
+        let tb = self.g.t_bool();
+        let done = self.g.op(Op::IEqual, tb, &[got, old]);
+        self.g.term(Op::BranchConditional, &[done, merge, cont]);
+        self.g.label(cont);
+        self.g.branch(header);
+        self.g.label(merge);
+        got
+    }
+
+    fn lds_dword_ptr(&mut self, var: u32, idx: u32) -> (u32, u32) {
+        let (tu, ty) = (self.g.t_u32(), self.t64());
+        let one = self.g.k(1);
+        let word = self.g.op(Op::ShiftRightLogical, tu, &[idx, one]);
+        let half = self.g.op(Op::BitwiseAnd, tu, &[idx, one]);
+        let five = self.g.k(5);
+        let shift = self.g.op(Op::ShiftLeftLogical, tu, &[half, five]);
+        let pt = self.g.t_ptr(StorageClass::Workgroup, ty);
+        (self.g.op(Op::AccessChain, pt, &[var, word]), shift)
+    }
+
+    fn lds_load_dword(&mut self, var: u32, idx: u32) -> u32 {
+        let tu = self.g.t_u32();
+        if !self.wide_lds() {
+            let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+            let ptr = self.g.op(Op::AccessChain, pt, &[var, idx]);
+            return self.g.load(tu, ptr);
+        }
+        let (ptr, shift) = self.lds_dword_ptr(var, idx);
+        let ty = self.t64();
+        let (scope, sem) = (self.g.k(2), self.g.k(0));
+        let value = self.g.op(Op::AtomicLoad, ty, &[ptr, scope, sem]);
+        let value = self.g.op(Op::ShiftRightLogical, ty, &[value, shift]);
+        self.g.op(Op::UConvert, tu, &[value])
+    }
+
+    fn lds_store_dword(&mut self, var: u32, idx: u32, value: u32) {
+        let tu = self.g.t_u32();
+        if !self.wide_lds() {
+            let pt = self.g.t_ptr(StorageClass::Workgroup, tu);
+            let ptr = self.g.op(Op::AccessChain, pt, &[var, idx]);
+            self.g.store(ptr, value);
+            return;
+        }
+        let (ptr, shift) = self.lds_dword_ptr(var, idx);
+        let ty = self.t64();
+        let mask = self.k64(0xffff_ffff);
+        let mask = self.g.op(Op::ShiftLeftLogical, ty, &[mask, shift]);
+        let keep = self.g.op(Op::Not, ty, &[mask]);
+        let value = self.zext(value);
+        let value = self.g.op(Op::ShiftLeftLogical, ty, &[value, shift]);
+        self.lds_update(ptr, |t, old| {
+            let old = t.g.op(Op::BitwiseAnd, ty, &[old, keep]);
+            t.g.op(Op::BitwiseOr, ty, &[old, value])
+        });
+    }
+
+    fn ds_atomic(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
+        let i = &c.inst.instr;
+        let name = i.name();
+        let Some(op) = Self::ds_atomic_op(name) else {
+            if name.starts_with("ds_") && (name.contains("_src2_") || name.contains("condxchg")) {
+                return refuse(&format!(
+                    "{name}: source2/conditional-exchange LDS semantics are not implemented"
+                ));
+            }
+            return Ok(None);
+        };
+        if i.mem.gds {
+            return refuse(&format!("{name} on GDS"));
+        }
+        if !self.host.shared_int64 {
+            return refuse(&format!("{name} requires shaderSharedInt64Atomics"));
+        }
+        let offset = i.mem.offset as u32 & 0xffff;
+        if self
+            .lds_low_bits(c.inst.srcs[0][0], c.inst, 0)
+            .is_none_or(|bits| (bits + offset) & 7 != 0)
+        {
+            return refuse(&format!(
+                "{name}: cannot prove an 8-byte-aligned LDS address"
+            ));
+        }
+        let (var, _) = self.lds()?;
+        let complete_qwords = match self.io() {
+            StageIo::Compute(c) => c.lds_bytes / 8,
+            StageIo::Mesh(m) => m.lds_bytes / 8,
+            _ => unreachable!("lds checked the stage"),
+        };
+        let (tu, ty, tb) = (self.g.t_u32(), self.t64(), self.g.t_bool());
+        self.g.m.capability(Capability::Int64Atomics);
+        let tv = self.g.m.global(Op::TypeVector, None, &[tu, 2]);
+        let mut data = Vec::new();
+        for src in c.srcs.iter().skip(1) {
+            if src.len() != 2 {
+                return bad("a 64-bit DS atomic with incomplete data");
+            }
+            let (lo, hi) = (self.bits_of(src[0]), self.bits_of(src[1]));
+            let pair = self.g.op(Op::CompositeConstruct, tv, &[lo, hi]);
+            data.push(self.g.op(Op::Bitcast, ty, &[pair]));
+        }
+        if data.len()
+            != if matches!(op, "cmpst" | "mskor") {
+                2
+            } else {
+                1
+            }
+        {
+            return bad("a 64-bit DS atomic with the wrong data count");
+        }
+        let addr = self.bits_of(c.srcs[0][0]);
+        let off = self.g.k(offset);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, off]);
+        let three = self.g.k(3);
+        let idx = self.g.op(Op::ShiftRightLogical, tu, &[byte, three]);
+        let len = self.g.k(complete_qwords); // no atomic on a partial final qword
+        let valid = self.g.op(Op::ULessThan, tb, &[idx, len]);
+        let ok = self.and(valid, c.active);
+        let (lo_tmp, hi_tmp) = (self.tmp_var(), self.tmp_hi_var());
+        let zero = self.g.k(0);
+        self.g.store(lo_tmp, zero);
+        self.g.store(hi_tmp, zero);
+        self.guarded(Some(ok), |t| {
+            let pt = t.g.t_ptr(StorageClass::Workgroup, ty);
+            let ptr = t.g.op(Op::AccessChain, pt, &[var, idx]);
+            let (scope, sem) = (t.g.k(2), t.g.k(0));
+            let native = match op {
+                "add" => Some(Op::AtomicIAdd),
+                "sub" => Some(Op::AtomicISub),
+                "min" if name.ends_with("i64") => Some(Op::AtomicSMin),
+                "max" if name.ends_with("i64") => Some(Op::AtomicSMax),
+                "min" => Some(Op::AtomicUMin),
+                "max" => Some(Op::AtomicUMax),
+                "and" => Some(Op::AtomicAnd),
+                "or" => Some(Op::AtomicOr),
+                "xor" => Some(Op::AtomicXor),
+                "wrxchg" => Some(Op::AtomicExchange),
+                _ => None,
+            };
+            let old = if let Some(native) = native {
+                t.g.op(native, ty, &[ptr, scope, sem, data[0]])
+            } else if op == "cmpst" {
+                // DS DATA0 is the comparison; DATA1 is the replacement (unlike MIMG).
+                t.g.op(
+                    Op::AtomicCompareExchange,
+                    ty,
+                    &[ptr, scope, sem, sem, data[1], data[0]],
+                )
+            } else {
+                t.lds_update(ptr, |t, old| {
+                    let (zero, one) = (t.k64(0), t.k64(1));
+                    match op {
+                        "rsub" => t.g.op(Op::ISub, ty, &[data[0], old]),
+                        "inc" => {
+                            let wrap = t.g.op(Op::UGreaterThanEqual, tb, &[old, data[0]]);
+                            let inc = t.g.op(Op::IAdd, ty, &[old, one]);
+                            t.g.op(Op::Select, ty, &[wrap, zero, inc])
+                        }
+                        "dec" => {
+                            let empty = t.g.op(Op::IEqual, tb, &[old, zero]);
+                            let over = t.g.op(Op::UGreaterThan, tb, &[old, data[0]]);
+                            let wrap = t.g.op(Op::LogicalOr, tb, &[empty, over]);
+                            let dec = t.g.op(Op::ISub, ty, &[old, one]);
+                            t.g.op(Op::Select, ty, &[wrap, data[0], dec])
+                        }
+                        "mskor" => {
+                            let keep = t.g.op(Op::Not, ty, &[data[0]]);
+                            let masked = t.g.op(Op::BitwiseAnd, ty, &[old, keep]);
+                            t.g.op(Op::BitwiseOr, ty, &[masked, data[1]])
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+            };
+            let pair = t.g.op(Op::Bitcast, tv, &[old]);
+            let lo = t.g.op(Op::CompositeExtract, tu, &[pair, 0]);
+            let hi = t.g.op(Op::CompositeExtract, tu, &[pair, 1]);
+            t.g.store(lo_tmp, lo);
+            t.g.store(hi_tmp, hi);
+            Ok(())
+        })?;
+        if c.inst.dsts.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if c.inst.dsts.len() != 2 {
+            return bad("a 64-bit DS atomic with the wrong result width");
+        }
+        let lo = self.g.load(tu, lo_tmp);
+        let hi = self.g.load(tu, hi_tmp);
+        Ok(Some(vec![
+            self.lane_result(c, 0, lo),
+            self.lane_result(c, 1, hi),
+        ]))
+    }
+
+    /// The workgroup memory, addressed in dwords, backed by u64 when atomics need it.
     fn lds(&mut self) -> R<(u32, u32)> {
         let bytes = match self.io() {
             StageIo::Compute(c) => c.lds_bytes,
@@ -2599,9 +2908,18 @@ impl<'a> Tr<'a> {
         if let Some(v) = self.res().lds {
             return Ok((v, n));
         }
-        let tu = self.g.t_u32();
-        let len = self.g.k(n);
-        let arr = self.g.m.global(Op::TypeArray, None, &[tu, len]);
+        let wide = self.wide_lds();
+        if wide && !self.host.shared_int64 {
+            return refuse("64-bit LDS storage requires shaderSharedInt64Atomics");
+        }
+        let ty = if wide {
+            self.g.m.capability(Capability::Int64Atomics);
+            self.t64()
+        } else {
+            self.g.t_u32()
+        };
+        let len = self.g.k(if wide { n.div_ceil(2) } else { n });
+        let arr = self.g.m.fresh_array(ty, len);
         let var = self.global(StorageClass::Workgroup, arr);
         self.g.m.name(var, "lds");
         self.res().lds = Some(var);
@@ -2616,6 +2934,9 @@ impl<'a> Tr<'a> {
         let Some(rest) = name.strip_prefix("ds_") else {
             return Ok(None);
         };
+        if let Some(out) = self.ds_atomic(c)? {
+            return Ok(Some(out));
+        }
         let (read, rest) = match (rest.strip_prefix("read"), rest.strip_prefix("write")) {
             (Some(r), _) => (true, r),
             (_, Some(r)) => (false, r),
@@ -2651,7 +2972,6 @@ impl<'a> Tr<'a> {
                 u32::from(i.mem.offset1) * scale,
             ]
         };
-        let p = self.g.t_ptr(StorageClass::Workgroup, tu);
         let two = self.g.k(2);
         let nn = self.g.k(n);
         let mut out = Vec::new();
@@ -2666,8 +2986,7 @@ impl<'a> Tr<'a> {
                 if read {
                     let zero = self.g.k(0);
                     let safe = self.g.select(inside, idx, zero);
-                    let ptr = self.g.op(Op::AccessChain, p, &[var, safe]);
-                    let v = self.g.load(tu, ptr);
+                    let v = self.lds_load_dword(var, safe);
                     let v = self.g.select(inside, v, zero);
                     out.push(self.lane_result(c, e * w + j, v));
                 } else {
@@ -2677,8 +2996,7 @@ impl<'a> Tr<'a> {
                     let d = self.bits_of(d);
                     let ok = self.and(inside, c.active);
                     self.guarded(Some(ok), |t| {
-                        let ptr = t.g.op(Op::AccessChain, p, &[var, idx]);
-                        t.g.store(ptr, d);
+                        t.lds_store_dword(var, idx, d);
                         Ok(())
                     })?;
                 }

@@ -21,6 +21,7 @@ pub struct Gpu {
     pub subgroup_sizes: (u32, u32),
     /// 64-bit image atomics are enabled (`R64_UINT` views of `R32G32_UINT` images).
     pub image_int64: bool,
+    pub shared_int64: bool,
 }
 
 /// A module's pipeline with its two buffers.
@@ -147,6 +148,7 @@ impl Gpu {
             mem_type,
             subgroup_sizes,
             image_int64,
+            shared_int64: f12.shader_shared_int64_atomics != 0,
         })
     }
 
