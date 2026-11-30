@@ -441,12 +441,13 @@ fn operand_dword(code: u16, k: u16, f64: bool, at: usize) -> Result<Rd, IrError>
     let err = |s| Err(bad(at, IrErrorKind::BadOperand(s)));
     let reg = |r| Ok(Rd::Reg(r));
     match code {
-        0..=105 => {
-            if code + k > 105 {
-                return err("SGPR range past s105");
-            }
-            reg(Reg::S(code + k))
-        }
+        // VCC is SGPRs 106 and 107: a range that runs past s105 continues into it
+        0..=105 => match code + k {
+            r @ 0..=105 => reg(Reg::S(r)),
+            106 => reg(Reg::VccLo),
+            107 => reg(Reg::VccHi),
+            _ => err("SGPR range past vcc_hi"),
+        },
         106..=123 => match code + k {
             106 => reg(Reg::VccLo),
             107 => reg(Reg::VccHi),
@@ -916,8 +917,10 @@ fn lower_mubuf(i: &Instr, lo: &mut Lowered) -> Result<(), IrError> {
         ));
     }
     let r = u16::from(m.srsrc);
-    lo.srcs
-        .push((0..4).map(|k| Rd::Reg(Reg::S(r + k))).collect());
+    let rsrc = (0..4)
+        .map(|k| operand_dword(r, k, false, i.at))
+        .collect::<Result<Vec<_>, _>>()?;
+    lo.srcs.push(rsrc);
     lo.srcs
         .push(vec![operand_dword(m.soffset, 0, false, i.at)?.into_src()]);
     Ok(())

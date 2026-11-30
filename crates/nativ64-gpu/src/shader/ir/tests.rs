@@ -946,3 +946,33 @@ fn dead_phi_chains_and_cycles_go_in_one_round() {
     let left: Vec<u32> = f.blocks[1].phis.iter().map(|p| p.dst.0).collect();
     assert_eq!(left, [N + 4, N + 5]);
 }
+
+#[test]
+fn sgpr_range_continues_into_vcc() {
+    // s_load_dwordx4 [s104,s105,vcc_lo,vcc_hi], s[8:9], null ; s_endpgm (LLVM prints the range so)
+    let f = ir(&[0xf4081a04, 0xfa000000, 0xbf810000]);
+    let t = f.to_string();
+    for r in [":s104", ":s105", ":vcc_lo", ":vcc_hi"] {
+        assert!(t.contains(r), "{r} missing:\n{t}");
+    }
+    // a buffer descriptor too: buffer_load_dword v1, v2, [s104,s105,vcc_lo,vcc_hi], 0 offen
+    // (s104, s105 and VCC are entry values here, so the read must name vcc, not s106)
+    let entry = EntryRegs::new().with_sgprs(104..106).with_vgprs(0..4);
+    match build(
+        &code(&[0xe0301000, 0x801a0102, 0xbf810000]),
+        0,
+        false,
+        &entry,
+    ) {
+        Ok(f) => assert!(!f.to_string().contains("s106"), "{f}"),
+        Err(e) => assert!(!e.to_string().contains("s106"), "{e}"),
+    }
+    // past vcc_hi the range is still refused: s_load_dwordx4 from s105 would reach s108
+    let f = build(
+        &code(&[0xf4081a44, 0xfa000000, 0xbf810000]),
+        0,
+        false,
+        &regs(),
+    );
+    assert!(f.is_err());
+}
