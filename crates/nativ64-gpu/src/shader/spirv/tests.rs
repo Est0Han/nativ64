@@ -3897,6 +3897,19 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_descriptor_word_spilled_to_a_vgpr_lane_is_still_the_descriptor() {
+        let mut pre = TEX_CONST_SAMPLER.to_vec();
+        pre.extend(["v_writelane_b32 v20, s0, 0", "v_readlane_b32 s0, v20, 0"]);
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])), None);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_IMPLICIT), 1);
+        // a slot that also holds a word of user data: the spill reads the word as a number
+        pre.insert(6, "v_writelane_b32 v20, s8, 0");
+        let (chunk, op) = refused(&ps_tables(&ps_after(&pre, &[SAMPLE_2D])));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
     fn image_sample_with_a_loaded_texture_and_a_constant_sampler() {
         let t = translate_full(
             &ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[SAMPLE_2D])),

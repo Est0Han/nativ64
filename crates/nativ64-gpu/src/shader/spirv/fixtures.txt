@@ -609,3 +609,6 @@ fcff85bf	s_cbranch_scc1 -4
 081164f000080000	image_atomic_or v8, v[0:1], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
 03ff0587ff000000	s_and_b32 s5, s3, 0xff
 02840a90	s_lshr_b32 s10, s2, 4
+140061d700000102	v_writelane_b32 v20, s0, 0
+000060d714010102	v_readlane_b32 s0, v20, 0
+140061d708000102	v_writelane_b32 v20, s8, 0

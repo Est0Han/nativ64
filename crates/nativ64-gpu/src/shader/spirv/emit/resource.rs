@@ -20,6 +20,7 @@ use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
 use crate::shader::spirv::alu::{Backend, Ctx, Unsupported};
 use crate::shader::spirv::builder::inst;
+use crate::shader::structure::LaneUse;
 
 fn refuse<T>(op: &str) -> R<T> {
     Err(SpirvError::Unsupported(Unsupported {
@@ -280,6 +281,7 @@ fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
 pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
+    lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
     let mut a = Analysis {
         table_loads: HashMap::new(),
@@ -336,7 +338,32 @@ pub(in crate::shader::spirv) fn analyze(
         a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
         return Ok(a);
     }
-    // copies and phis of loaded dwords are loaded dwords
+    // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
+    // every write of which is a loaded descriptor dword passes it on like a copy.
+    let mut slot_writes: HashMap<(u16, u8), Vec<Src>> = HashMap::new();
+    let mut slot_reads: Vec<(Val, (u16, u8))> = Vec::new();
+    for i in f.blocks.iter().flat_map(|blk| &blk.insts) {
+        match lanes.get(&i.instr.at) {
+            Some(&LaneUse::SlotWrite { vgpr, lane }) => {
+                if let Some(&s) = i.srcs.first().and_then(|s| s.first()) {
+                    slot_writes.entry((vgpr, lane)).or_default().push(s);
+                }
+            }
+            Some(&LaneUse::SlotRead { vgpr, lane }) => {
+                if let Some(d) = i.dsts.first() {
+                    slot_reads.push((d.1, (vgpr, lane)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let spilled = |a: &Analysis, slot: &(u16, u8)| {
+        slot_writes.get(slot).is_some_and(|w| {
+            w.iter()
+                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v) && !a.numeric.contains(v)))
+        })
+    };
+    // copies, phis and spill slots of loaded dwords are loaded dwords
     loop {
         let before = (a.loaded.len(), a.origin.len(), a.numeric.len());
         for blk in &f.blocks {
@@ -382,10 +409,30 @@ pub(in crate::shader::spirv) fn analyze(
                 }
             }
         }
+        for (dst, slot) in &slot_reads {
+            if a.loaded.contains(dst) || !spilled(&a, slot) {
+                continue;
+            }
+            a.loaded.insert(*dst);
+            let mut from = slot_writes[slot].iter().map(|s| match s {
+                Src::Val(v) => a.origin.get(v).copied(),
+                _ => None,
+            });
+            if let Some(Some(o)) = from.next() {
+                if from.all(|x| x == Some(o)) {
+                    a.origin.insert(*dst, o);
+                }
+            }
+        }
         if (a.loaded.len(), a.origin.len(), a.numeric.len()) == before {
             break;
         }
     }
+    // the write of a loaded dword to its spill slot is a copy
+    let spill_copy = |i: &Inst| match lanes.get(&i.instr.at) {
+        Some(&LaneUse::SlotWrite { vgpr, lane }) => spilled(&a, &(vgpr, lane)),
+        _ => false,
+    };
     let used_as_number = || refuse("the words of a loaded descriptor used as numbers");
     // a loaded word that only a descriptor operand may hold
     let is_loaded =
@@ -396,7 +443,7 @@ pub(in crate::shader::spirv) fn analyze(
                 return used_as_number();
             }
         }
-        for i in blk.insts.iter().filter(|i| !is_copy(i)) {
+        for i in blk.insts.iter().filter(|i| !is_copy(i) && !spill_copy(i)) {
             let n = i.srcs.len();
             for (j, s) in i.srcs.iter().enumerate() {
                 if s.iter().any(is_loaded) && !descriptor_operand(i, j, n) {

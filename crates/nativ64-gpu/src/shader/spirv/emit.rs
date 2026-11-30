@@ -728,7 +728,10 @@ fn build<'a>(
     let mut inputs: Vec<Reg> = f.args.iter().map(|(r, _)| *r).collect();
     inputs.sort();
     let stage = match io {
-        Some(io) => Some(stage::Stage::new(io, resource::analyze(f, io.tables())?)),
+        Some(io) => Some(stage::Stage::new(
+            io,
+            resource::analyze(f, io.tables(), &s.masks.lanes)?,
+        )),
         None => None,
     };
     let mut slots: HashMap<(u16, u8), u32> = HashMap::new();

@@ -1265,8 +1265,11 @@ it says otherwise.
    for a stride of 0, else the size divided by the stride rounded up (a CBV's 16-byte rows,
    a structured or typed view's elements), all ones for an unbounded size, 0 for another
    kind (**[unverified]**: an S# word 2 read as a number would read 0). Words 0 and 4 to 7,
-   and words 0, 1 and 3 of a 4-dword descriptor, used as numbers are still refused (corpus:
-   `v_writelane_b32` of word 0, an SGPR spill to a VGPR lane, ps 85). Unordered texture views
+   and words 0, 1 and 3 of a 4-dword descriptor, used as numbers are still refused. A spill
+   slot (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane: corpus ps 85
+   `v_writelane_b32` of word 0) every write of which is a loaded dword passes it on like a
+   copy (origin kept when all writes share it); a slot mixing it with other values is still
+   a use as a number. Unordered texture views
    have no such record yet.
    **As built (chunk 9b, typed buffer loads)** (`resource.rs::typed_code`,
    `spirv/emit/resource.rs`). `buffer_load_format_x..xyzw` and `tbuffer_load_format_x..xyzw`
