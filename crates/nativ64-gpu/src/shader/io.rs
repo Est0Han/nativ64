@@ -134,7 +134,7 @@ pub enum PsVgpr {
 pub enum HalfInput {
     /// Preserve both halves as raw bits; interpolation must be flat.
     Flat,
-    /// Unpack before interpolation. A paired input has a second vec4 location.
+    /// Unpack before interpolation. A packed input has a second vec4 location.
     Interpolated { high: Option<u32> },
 }
 
@@ -464,8 +464,8 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
             );
             continue;
         }
-        // A packed input whose second row repeats the first reads no upper semantic: it links
-        // like an unpaired one, and a high-half read of it stays refused.
+        // Only paired inputs name an upper semantic to check. Both physical halves of
+        // the producer's raw dwords are available whenever the packed bit is set.
         let paired = i.flags & 0x10 != 0 && i.row2 != i.row;
         if paired {
             let upper_in = half_element(ps.input_signature.as_ref(), i.row2);
@@ -483,7 +483,7 @@ pub fn link(vs: &ParsedShader, ps: &ParsedShader) -> Link {
         let half = if i.flags & 1 != 0 {
             HalfInput::Flat
         } else {
-            let high = paired.then(|| {
+            let high = (i.flags & 0x10 != 0).then(|| {
                 let loc = next;
                 next += 1;
                 loc
@@ -589,8 +589,7 @@ fn ps_io(rec: &Record, targets: &[u32], link: Option<&Link>) -> Option<PsIo> {
                     flat: i.flags & 1 != 0,
                     linear: i.flags & 2 != 0,
                     fp16: i.flags & 8 != 0,
-                    // A second row repeating the first names no upper semantic (see `link`).
-                    pack2: i.flags & 0x10 != 0 && i.row2 != i.row,
+                    pack2: i.flags & 0x10 != 0,
                     half: location.and_then(|loc| link?.halves.get(&loc).copied()),
                 },
             )

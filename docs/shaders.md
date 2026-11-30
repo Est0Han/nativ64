@@ -600,9 +600,9 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
 PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
-exported dword before rasterization: the low halves occupy an f32 vec4, and paired high
-halves a second f32 vec4 at a fresh location. The PS declares the same locations and
-interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
+exported dword before rasterization: the low halves occupy an f32 vec4, and packed high
+halves a second f32 vec4 at a fresh location, even for an unpaired input. The PS declares
+the same locations and interpolation decorations. `v_interp_p1ll_f16` / `p1lv_f16` start the sum;
 `v_interp_p2_f16` selects the attribute half (including attribute bit 8), rounds the
 interpolated f32 with `OpFConvert` under `OpExecutionMode RoundingModeRTE 16` (requiring
 `shaderFloat16` and `shaderRoundingModeRTEFloat16`),
@@ -622,33 +622,41 @@ this translation does not request denormal preservation.
 
 The link requires a unique float signature row (FLOAT32=3 or FLOAT16=6) for the lower
 semantic, producer coverage of its declared components, and matching second-row semantics
-for a packed pair. A packed export record (flags 3) repeats its own row as its second row:
-the upper half it carries is the next generic signature row, after its own, that no export
+for a packed pair. The high half is physically bits 16 through 31 of the same parameter
+dword the producer exported, regardless of signature rows. This also handles a producer
+packing (x|y, z|w): PS reads of channel x low, x high and y low recover xyz.
+For the semantic check of a paired input only, a packed export record (flags 3) repeats its
+own row; its upper semantic is the next generic signature row, after its own, that no export
 record names, assigned to packed exports in row order. Every real VS/mesh and PS pair of
-the corpus (11065 packed inputs) follows this rule. A packed PS input whose second row
-repeats the first names no upper semantic: it links as unpaired, and a high-half read of it
-is refused. FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
+the corpus (11065 packed inputs) follows this semantic rule. A packed PS input whose second
+row repeats the first names no upper semantic to check, but still transports both halves.
+**[unverified]** Flags bit 4 (0x10) is the hardware's "high half valid" bit.
+FLOAT16 is independent of `MinPrecision`: the corpus uses type 6 with
 precision 0. The native PS input byte called `mask` is not an xyzw component mask for fp16:
 inputs with byte 0x3 read all four physical parameter channels. Signature masks describe
 logical semantic rows, not a restriction on native interpolation operands. Missing exports are refused only when read, so unused
 fp16 declarations need no producer. Ambiguous signatures, inconsistent
-fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, an
-unpaired high-half read and standalone fp16 PS reads remain `Unsupported`. f16 interpolation
-without the fp16 input flag is refused because it reads raw parameter bits on the console.
+fp16/packed flags, overlapping locations, a transport disagreeing with the PS flags, a
+high-half read without the packed bit and standalone fp16 PS reads remain `Unsupported`.
+f16 interpolation without the fp16 input flag is refused because it reads raw parameter bits
+on the console.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
 f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
 and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
 their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
 the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
-covering paired and unpacked inputs, both halves and a mismatched link; SPIR-V validation
-checks the resulting interfaces.
+covering paired, unpaired packed and unpacked inputs, both halves and a mismatched link;
+SPIR-V validation checks the resulting interfaces.
 
 `nativ64-shader --spirv --stats [--subgroup <n>] <blob.dxbc>...` keeps standalone totals and
 also reports fp16/packed PS candidates, standalone validated PS, synthetic pairs translated,
-synthetic pairs validated, and newly validated PS. Each candidate gets a synthetic VS
-exporting every declared generic input, with matching lower/upper signature rows, through
-the same semantic linker and translator as `--pair`. Both stages must pass `spirv-val`
+synthetic pairs validated, and newly validated PS. It also counts completed unpaired packed
+high-half reads (`v_interp_p2_f16`) in translated synthetic pairs and synthetic links refused
+for exceeding the location budget. Each candidate gets a synthetic VS exporting every
+declared generic input, with matching lower signature rows and matching upper semantics for
+paired inputs, through the same semantic linker and translator as `--pair`.
+Both stages must pass `spirv-val`
 under Vulkan 1.2 to count as validated; the subgroup restriction is unchanged. Refusals and
 validation failures are reported separately. This measures PS coverage with a compatible
 exporter, not captured draw-pair coverage; synthetic values are never rendered.

@@ -561,6 +561,11 @@ cf0800f804040404	exp pos0, v4, v4, v4, v4 done
 03005ad700020e04	v_interp_p2_f16 v3, v1, attr0.x, v3
 03405ad700020e04	v_interp_p2_f16 v3, v1, attr0.x, v3 op_sel:[0,0,0,1]
 0f0800f803030303	exp mrt0, v3, v3, v3, v3 done
+040042d700000202	v_interp_p1ll_f16 v4, v0, attr0.x
+04005ad700021204	v_interp_p2_f16 v4, v1, attr0.x, v4
+050042d740000202	v_interp_p1ll_f16 v5, v0, attr0.y
+05005ad740021604	v_interp_p2_f16 v5, v1, attr0.y, v5
+0f0800f803040505	exp mrt0, v3, v4, v5, v5 done
 7f038abe	[w64] s_mov_b32 s10, exec_hi
 7e038bbe	[w64] s_mov_b32 s11, exec_lo
 0a03febe	[w64] s_mov_b32 exec_lo, s10

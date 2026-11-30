@@ -804,7 +804,7 @@ impl<'a> Tr<'a> {
         let Some((attr, chan)) = attr_of(i) else {
             return bad("an interpolation without its attribute");
         };
-        // bit 8 of the attribute field: the upper half of a packed pair of f16 inputs
+        // bit 8 of the attribute field: the upper half of a packed f16 input dword
         let high = i
             .info
             .slots

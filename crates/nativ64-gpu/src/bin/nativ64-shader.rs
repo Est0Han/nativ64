@@ -12,6 +12,7 @@
 //! is in PATH, listing the others by first unsupported op. It also reports fp16/packed PS
 //! coverage linked with a synthetic matching exporter, separately from standalone totals;
 //! both stages must translate and validate, under the same subgroup restriction.
+//! Unpaired packed high-half reads are counted once per translated `v_interp_p2_f16`.
 //! `--spirv --alu-stats` counts the
 //! programs whose every ALU instruction translates; `--spirv <blob> -o out.spv` writes one
 //! module (the real entry point of a vertex or pixel blob, the probe of the others);
@@ -879,8 +880,9 @@ fn synthetic_exporter(ps: &shader::ParsedShader) -> Result<shader::ParsedShader,
             usage: 6,
             row: i.row,
             param: n as u8,
-            // As compiled exports: the record repeats its row, and a packed export (flags 3)
-            // carries the next signature row no record names, which is the PS's second row.
+            // As compiled exports: the record repeats its row. A packed export (flags 3)
+            // reserves the next unnamed signature row for the paired semantic check.
+            // Unpaired packed inputs still transport both halves of each raw dword.
             row2: i.row,
             slot: i.param_slot,
             flags: if i.flags & 0x10 != 0 { 3 } else { 0 },
@@ -987,6 +989,26 @@ fn spirv_val(words: &[u32], scratch: &std::path::Path) -> Option<Result<(), Stri
     })
 }
 
+/// Count completed interpolation reads, rather than both p1 and p2 of the same half.
+fn unpaired_high_read(i: &gfx10::Instr, inputs: &[shader::native::PsInput]) -> bool {
+    if i.name() != "v_interp_p2_f16" {
+        return false;
+    }
+    let attr = i
+        .info
+        .slots
+        .iter()
+        .position(|s| matches!(s, gfx10::Slot::Attr))
+        .and_then(|k| i.operands.get(k));
+    let Some(gfx10::Operand::Imm(attr)) = attr else {
+        return false;
+    };
+    attr & 0x100 != 0
+        && inputs
+            .iter()
+            .any(|i| u32::from(i.attr) == attr & 0x3f && i.flags & 0x18 == 0x18 && i.row2 == i.row)
+}
+
 /// `--spirv --stats`: per stage, the programs that structure, translate and validate, and the
 /// others by first unsupported op. With `--subgroup <n>` the programs that need a wider
 /// subgroup than `n` (`io::refuse_wave`) count as refused, and each stage also reports the
@@ -1012,6 +1034,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
     let mut linked = [0u32; 5];
     let mut linked_errors: BTreeMap<String, u32> = BTreeMap::new();
     let mut linked_invalid = Vec::new();
+    let mut unpaired_high = [0u32; 2]; // translated synthetic pairs, completed high-half reads
     let mut sampled_modes = BTreeSet::new();
     // One deterministic real producer per PS: first compatible path in argument order.
     // Index by semantic to avoid a Cartesian product of all corpus shaders.
@@ -1063,6 +1086,7 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             Some(shader::native::StageData::Pixel(data))
             if data.inputs.iter().any(|i| i.flags & 0x18 != 0));
         let mut standalone_valid = false;
+        let mut unpaired_reads = 0;
         for (name, rec) in p.native.records() {
             // a program of the blob's own stage gets its real entry point
             let own = p.record().is_some_and(|r| std::ptr::eq(r, rec));
@@ -1079,6 +1103,16 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             let Ok(func) = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs) else {
                 continue;
             };
+            if own && half_ps {
+                if let shader::native::StageData::Pixel(data) = &rec.data {
+                    unpaired_reads = func
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .filter(|i| unpaired_high_read(&i.instr, &data.inputs))
+                        .count() as u32;
+                }
+            }
             let st = structure::structure(&func);
             if alu_only {
                 let e = alu_ok.entry(name.to_string()).or_default();
@@ -1182,6 +1216,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             match pair {
                 Ok((v, p)) => {
                     linked[2] += 1;
+                    unpaired_high[0] += u32::from(unpaired_reads != 0);
+                    unpaired_high[1] += unpaired_reads;
                     // Count validation only when BOTH exporter and PS validate.
                     match (spirv_val(&v.words, &scratch), spirv_val(&p.words, &scratch)) {
                         (Some(Ok(())), Some(Ok(()))) => {
@@ -1292,6 +1328,16 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
          {} pairs translated, {} pairs validated, {} newly validated PS",
         linked[0], linked[1], linked[2], linked[3], linked[4]
     );
+    println!(
+        "unpaired packed high-half reads translated with synthetic exporter: {} reads in {} PS",
+        unpaired_high[1], unpaired_high[0]
+    );
+    let location_refusals: u32 = linked_errors
+        .iter()
+        .filter(|(why, _)| why.contains("a linked interface exceeding"))
+        .map(|(_, n)| n)
+        .sum();
+    println!("fp16/packed synthetic link location-budget refusals: {location_refusals}");
     println!("synthetic pair refusals (includes subgroup restrictions):");
     for (why, n) in top(linked_errors.into_iter().collect()) {
         println!("{n:6}  {why}");
@@ -1346,11 +1392,20 @@ mod linked_stats_tests {
 
     #[test]
     fn synthetic_pairs_recover_fp16_pixel_coverage() {
-        for flags in [8, 0x0a, 0x18, 0x1a, 0x19] {
+        for (flags, paired) in [
+            (8, false),
+            (0x0a, false),
+            (0x18, true),
+            (0x1a, true),
+            (0x19, true),
+            (0x18, false),
+            (0x1a, false),
+            (0x19, false),
+        ] {
             let mut payload = vec![0; gfx10::ENTRY];
             // Read attr0.w with native mask 1/3: these bytes do not mask xyzw.
             // FLOAT16 (6), MinPrecision=0, and flags 0x1a reproduce corpus metadata.
-            let words: [u32; 8] = [
+            let mut words: [u32; 8] = [
                 0xbefc_0308,
                 0xd742_0003,
                 0x0202_00c0,
@@ -1360,6 +1415,11 @@ mod linked_stats_tests {
                 0x0303_0303,
                 0xbf81_0000,
             ];
+            let high = flags & 0x10 != 0 && !paired;
+            if high {
+                words[2] |= 0x100;
+                words[4] |= 0x100;
+            }
             payload.extend(words.into_iter().flat_map(u32::to_le_bytes));
             let record = Record {
                 at: 0,
@@ -1384,7 +1444,7 @@ mod linked_stats_tests {
                         },
                         attr: 0,
                         default: 0,
-                        row2: 2,
+                        row2: if paired { 2 } else { 1 },
                         param_slot: 0,
                         flags,
                     }],
@@ -1425,6 +1485,20 @@ mod linked_stats_tests {
                 },
                 native_programs: 1,
             };
+            let rec = ps.record().unwrap();
+            let code = shader::io::stage_code(&ps, rec);
+            let program = gfx10::follow(&code, gfx10::ENTRY, rec.wave32()).unwrap();
+            let shader::native::StageData::Pixel(data) = &rec.data else {
+                unreachable!();
+            };
+            assert_eq!(
+                program
+                    .instrs
+                    .iter()
+                    .filter(|i| unpaired_high_read(i, &data.inputs))
+                    .count(),
+                usize::from(high)
+            );
             assert!(shader::io::translate_stage(&ps, &[], None, 64).is_err());
             let vs = synthetic_exporter(&ps).unwrap();
             assert!(corpus_pair_matches(&vs, &ps));

@@ -2674,6 +2674,7 @@ pub(crate) mod stage {
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
     use crate::shader::container::XDAT_NATIVE;
+    use crate::shader::gfx10;
     use crate::shader::io::{self, Link};
     use crate::shader::native::tests::{payload, xbch};
     use crate::shader::native::StageData;
@@ -3568,8 +3569,8 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn a_packed_input_repeating_its_row_links_without_an_upper_half() {
-        for (flat, high) in [(false, false), (true, false), (false, true)] {
+    fn a_packed_input_repeating_its_row_keeps_both_physical_halves() {
+        for (flat, high) in [(false, false), (true, false), (false, true), (true, true)] {
             let (vs, mut ps) = half_pair(flat, true, high, false);
             let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
                 unreachable!();
@@ -3577,31 +3578,117 @@ pub(crate) mod stage {
             data.inputs[0].row2 = data.inputs[0].row;
             let link = io::link(&vs, &ps);
             assert_eq!(link.refusal, None);
-            let pair = io::translate_pair(&vs, &ps, &[], 64);
-            if high {
-                // A high-half read has no upper semantic to read.
-                assert!(matches!(
-                    pair,
-                    Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
-                ));
-                continue;
-            }
-            let (v, p) = pair.unwrap();
+            let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
             validate(&v.words);
             validate(&p.words);
             if !flat {
-                assert_eq!(link.halves[&0], io::HalfInput::Interpolated { high: None });
+                assert!(matches!(
+                    link.halves[&0],
+                    io::HalfInput::Interpolated { high: Some(_) }
+                ));
             }
         }
     }
 
     #[test]
-    fn half_inputs_refuse_unpaired_high_reads_and_overlapping_locations() {
-        let (vs, ps) = half_pair(false, false, true, false);
-        assert!(matches!(
-            io::translate_pair(&vs, &ps, &[], 64),
-            Err(io::StageError::Spirv(SpirvError::Unsupported(_)))
-        ));
+    fn unpaired_packed_xyz_inputs_execute_in_lockstep() {
+        use super::super::alu::{f16_to_f32, f32_to_f16_rte};
+        for flags in [0x18, 0x1a] {
+            for export_flags in [0, 3] {
+                let (mut vs, _) = half_pair(false, true, false, false);
+                let mut ps = ps_blob_attr0(
+                    2,
+                    &[
+                        "s_mov_b32 m0, s10",
+                        "v_interp_p1ll_f16 v3, v0, attr0.x",
+                        "v_interp_p2_f16 v3, v1, attr0.x, v3",
+                        "v_interp_p1ll_f16 v4, v0, attr0.x",
+                        "v_interp_p2_f16 v4, v1, attr0.x, v4",
+                        "v_interp_p1ll_f16 v5, v0, attr0.y",
+                        "v_interp_p2_f16 v5, v1, attr0.y, v5",
+                        "exp mrt0, v3, v4, v5, v5 done",
+                    ],
+                    flags,
+                    |p| {
+                        // Unpaired: row2 == row.
+                        p[PS_AT + STAGE + 0x24 + 5] = 1;
+                        // The middle read selects the high half of physical channel x.
+                        for offset in [20 + 4, 28 + 4] {
+                            p[CODE_AT + gfx10::ENTRY + offset + 1] |= 1;
+                        }
+                    },
+                );
+                // Only one xyz semantic: no unnamed signature row can supply its y.
+                for sig in [&mut vs.output_signature, &mut ps.input_signature] {
+                    let sig = sig.as_mut().unwrap();
+                    sig.elements.retain(|e| e.name == "TEXCOORD");
+                    sig.elements[0].mask = 7;
+                    sig.elements[0].rw_mask = 7;
+                }
+                let StageData::Vertex(data) = &mut vs.native.vs.as_mut().unwrap().data else {
+                    unreachable!();
+                };
+                data.outputs[0].flags = export_flags;
+                let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                    unreachable!();
+                };
+                data.inputs.truncate(1);
+                let (v, p) = io::translate_pair(&vs, &ps, &[], 64).unwrap();
+                validate(&v.words);
+                validate(&p.words);
+                let xyz = [[1.0f32, 2.0, 3.0], [4.0, 6.0, 8.0], [10.0, 12.0, 14.0]];
+                let vertices: Vec<_> = xyz
+                    .iter()
+                    .map(|vtx| {
+                        let pack = |a: f32, b: f32| {
+                            f32_to_f16_rte(a.to_bits()) | (f32_to_f16_rte(b.to_bits()) << 16)
+                        };
+                        // The VS exports these raw dwords as (x|y, z|w).
+                        let words = vec![pack(vtx[0], vtx[1]), pack(vtx[2], -99.0), 0, 0];
+                        execute_half_stage(&v.words, &[(0, words)].into_iter().collect())
+                    })
+                    .collect();
+                let mut inputs = BTreeMap::new();
+                for (&loc, channels) in &vertices[0] {
+                    inputs.insert(
+                        loc,
+                        (0..channels.len())
+                            .map(|ch| {
+                                (f32::from_bits(channels[ch]) * 0.25
+                                    + f32::from_bits(vertices[1][&loc][ch]) * 0.25
+                                    + f32::from_bits(vertices[2][&loc][ch]) * 0.5)
+                                    .to_bits()
+                            })
+                            .collect(),
+                    );
+                }
+                let output = execute_half_stage(&p.words, &inputs);
+                for ch in 0..3 {
+                    let expected = xyz[0][ch] * 0.25 + xyz[1][ch] * 0.25 + xyz[2][ch] * 0.5;
+                    assert_eq!(
+                        f16_to_f32(output[&0][ch] & 0xffff),
+                        expected.to_bits(),
+                        "flags={flags:#x}, export_flags={export_flags}, channel={ch}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_inputs_refuse_unpacked_high_reads_and_overlapping_locations() {
+        for flags in [8, 0x0a] {
+            let (vs, mut ps) = half_pair(false, false, true, false);
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs[0].flags = flags;
+            assert!(matches!(
+                io::translate_pair(&vs, &ps, &[], 64),
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+                if u.op == "the high half of an input without a packed fp16 pair"
+            ));
+        }
         let (vs, ps) = half_pair(false, true, true, false);
         let mut link = io::link(&vs, &ps);
         link.halves
@@ -3639,33 +3726,37 @@ pub(crate) mod stage {
 
     #[test]
     fn half_locations_respect_portable_and_device_limits() {
-        let (vs, mut ps) = half_pair(false, true, false, false);
-        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
-            unreachable!();
-        };
-        data.inputs.last_mut().unwrap().attr = 30;
-        let link = io::link(&vs, &ps);
-        assert_eq!(
-            link.halves[&0],
-            io::HalfInput::Interpolated { high: Some(31) }
-        );
-        assert!(link.refusal.is_none());
-        assert!(link.check_locations(32).is_ok());
-        assert!(link.check_locations(31).is_err());
-        let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
-            unreachable!();
-        };
-        data.inputs.last_mut().unwrap().attr = 31;
-        assert!(io::link(&vs, &ps)
-            .refusal
-            .unwrap()
-            .contains("32 vec4 locations"));
-        assert!(io::translate_pair(&vs, &ps, &[], 64).is_err());
-        // A forged link is checked again at emission.
-        let mut link = link;
-        link.halves
-            .insert(0, io::HalfInput::Interpolated { high: Some(32) });
-        assert!(io::translate_stage(&vs, &[], Some(&link), 64).is_err());
+        // Both unpaired and paired packed inputs reserve the high location.
+        for row2 in [1, 2] {
+            let (vs, mut ps) = half_pair(false, true, false, false);
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs[0].row2 = row2;
+            data.inputs.last_mut().unwrap().attr = 30;
+            let link = io::link(&vs, &ps);
+            assert_eq!(
+                link.halves[&0],
+                io::HalfInput::Interpolated { high: Some(31) }
+            );
+            assert!(link.refusal.is_none());
+            assert!(link.check_locations(32).is_ok());
+            assert!(link.check_locations(31).is_err());
+            let StageData::Pixel(data) = &mut ps.native.ps.as_mut().unwrap().data else {
+                unreachable!();
+            };
+            data.inputs.last_mut().unwrap().attr = 31;
+            assert!(io::link(&vs, &ps)
+                .refusal
+                .unwrap()
+                .contains("32 vec4 locations"));
+            assert!(io::translate_pair(&vs, &ps, &[], 64).is_err());
+            // A forged link is checked again at emission.
+            let mut link = link;
+            link.halves
+                .insert(0, io::HalfInput::Interpolated { high: Some(32) });
+            assert!(io::translate_stage(&vs, &[], Some(&link), 64).is_err());
+        }
     }
 
     #[test]
