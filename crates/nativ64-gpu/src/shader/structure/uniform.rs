@@ -773,3 +773,130 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     }
     out
 }
+
+/// Where the lanes an EXEC (or a mask built from it) holds come from, in a pixel program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecClass {
+    /// Narrower than the entry EXEC: only the live (covered, not demoted) lanes. Host helper
+    /// invocations are outside it.
+    Exact,
+    /// Built by `s_wqm`: every lane of a quad with a live lane, helpers included. The host
+    /// helpers (`MaximallyReconvergesKHR`) are those lanes.
+    Wqm,
+    /// Neither is proved.
+    Unknown,
+}
+
+fn join(a: Option<ExecClass>, b: Option<ExecClass>) -> Option<ExecClass> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(x), Some(y)) if x == y => Some(x),
+        _ => Some(ExecClass::Unknown),
+    }
+}
+
+/// The class of every mask dword that is an EXEC value, a copy of one, or a lane compare made
+/// under one. Optimistic fixpoint: a value starts unknown to the pass and only moves up.
+pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
+    use ExecClass::*;
+    let mut out: HashMap<Val, ExecClass> = HashMap::new();
+    for &(r, v) in &f.args {
+        out.insert(v, if is_exec(r) { Exact } else { Unknown });
+    }
+    // `None`: a constant (neutral) or a mask value the pass has not reached yet
+    let class = |out: &HashMap<Val, ExecClass>, s: &Src| -> Option<ExecClass> {
+        match s {
+            Src::Const(_) | Src::Undef => None,
+            Src::Val(v) => match out.get(v) {
+                Some(c) => Some(*c),
+                None if m.masks.contains(v)
+                    && matches!(
+                        f.vals[v.0 as usize].def,
+                        ValDef::Inst { .. } | ValDef::Phi { .. }
+                    ) =>
+                {
+                    None
+                }
+                None => Some(Unknown),
+            },
+            _ => Some(Unknown),
+        }
+    };
+    loop {
+        let mut changed = false;
+        let mut set = |out: &mut HashMap<Val, ExecClass>, v: Val, c: Option<ExecClass>| {
+            if let Some(c) = c {
+                let n = join(out.get(&v).copied(), Some(c));
+                if out.get(&v).copied() != n {
+                    out.insert(v, n.unwrap());
+                    changed = true;
+                }
+            }
+        };
+        for &b in &f.rpo {
+            let blk = &f.blocks[b];
+            for p in &blk.phis {
+                if m.masks.contains(&p.dst) {
+                    let c = p
+                        .args
+                        .iter()
+                        .fold(None, |a, (_, s)| join(a, class(&out, s)));
+                    set(&mut out, p.dst, c);
+                }
+            }
+            for inst in &blk.insts {
+                let exec = inst
+                    .imps
+                    .iter()
+                    .find(|(r, _)| *r == Reg::ExecLo)
+                    .map(|(_, s)| class(&out, s))
+                    .unwrap_or(Some(Unknown));
+                let Some(op) = super::mask_op(&inst.instr) else {
+                    // a lane compare (or carry) under EXEC, and `v_cmpx`'s new EXEC
+                    for &(r, v) in &inst.dsts {
+                        if !matches!(r, Reg::V(_) | Reg::Scc) && m.masks.contains(&v) {
+                            set(&mut out, v, exec);
+                        }
+                    }
+                    continue;
+                };
+                let srcs: Vec<Option<ExecClass>> = super::mask_srcs(inst, op)
+                    .map(|s| class(&out, &s))
+                    .collect();
+                let any = |c| srcs.contains(&Some(c));
+                let all = |c| srcs.iter().all(|x| *x == Some(c) || x.is_none());
+                let known = srcs.iter().any(Option::is_some);
+                let result = if !known {
+                    None
+                } else {
+                    Some(match op.bit {
+                        super::Bit::Wqm => Wqm,
+                        super::Bit::Mov => srcs.iter().fold(None, |a, c| join(a, *c)).unwrap(),
+                        super::Bit::And if any(Exact) => Exact,
+                        super::Bit::And if all(Wqm) => Wqm,
+                        super::Bit::Or if all(Exact) => Exact,
+                        super::Bit::Or if !any(Unknown) => Wqm,
+                        // `a & !b` narrows `a`; `!a & b` narrows `b` (EXEC, the last source)
+                        super::Bit::Andn2 if srcs[0] == Some(Exact) => Exact,
+                        super::Bit::Andn1 if srcs.last() == Some(&Some(Exact)) => Exact,
+                        _ => Unknown,
+                    })
+                };
+                for &(r, v) in &inst.dsts {
+                    if r == Reg::Scc || !m.masks.contains(&v) {
+                        continue;
+                    }
+                    // `s_*_saveexec`: the SGPR gets the old EXEC, EXEC gets the result
+                    if op.save && !op.wr && !is_exec(r) {
+                        set(&mut out, v, exec);
+                    } else {
+                        set(&mut out, v, result);
+                    }
+                }
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
+}

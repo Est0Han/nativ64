@@ -26,7 +26,7 @@ mod uniform;
 mod wave;
 pub use dependence::{wave_dependence, wave_exchanges, WaveDependence};
 use uniform::narrows;
-pub use uniform::{Dom, LaneUse};
+pub use uniform::{Dom, ExecClass, LaneUse};
 pub use wave::{Scan, WaveOp};
 
 use super::gfx10::{Enc, Instr, Operand};
@@ -226,9 +226,22 @@ pub struct Masks {
     /// The wave instructions items 1-4 of the chunk 7 design give a meaning to, by the byte
     /// offset of the instruction. They are not in `cross_lane`.
     pub lanes: HashMap<usize, LaneUse>,
+    /// Pixel programs: the provenance of each EXEC value and of the masks built from one.
+    pub exec_class: HashMap<Val, uniform::ExecClass>,
+    /// The program has an `s_wqm`: its EXEC may hold helper lanes.
+    pub has_wqm: bool,
 }
 
 impl Masks {
+    /// The class of a mask operand; `Unknown` when it is not an EXEC-derived value.
+    pub fn exec_class_of(&self, s: &Src) -> uniform::ExecClass {
+        match s {
+            Src::Val(v) => self.exec_class.get(v).copied(),
+            _ => None,
+        }
+        .unwrap_or(uniform::ExecClass::Unknown)
+    }
+
     pub fn is_mask(&self, v: Val) -> bool {
         self.masks.contains(&v)
     }
@@ -362,6 +375,12 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
         }
     }
     uniform_masks(f, &mut m);
+    m.has_wqm = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| i.instr.name().starts_with("s_wqm_"));
+    m.exec_class = uniform::exec_classes(f, &m);
     m.uniform_vals = uniform::uniform_vals(f, &m);
     (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m);
     m.lanes = uniform::lane_uses(f, &m, &m.slots);

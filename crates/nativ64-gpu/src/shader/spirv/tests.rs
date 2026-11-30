@@ -4013,10 +4013,49 @@ pub(crate) mod stage {
         assert_eq!(count(&w, BUILT_IN, &[23]), 1); // HelperInvocation
         assert!(insts(&w).iter().any(|(op, _)| *op == 339)); // Ballot
         assert!(insts(&w).iter().any(|(op, _)| *op == 335)); // Any
-                                                             // Until WQM provenance is tracked, even an otherwise valid read is refused.
+                                                             // an `s_wqm` after the read does not matter: EXEC is still the entry one there
         let p = ps_blob(
             0x100,
             &["v_readfirstlane_b32 s5, v0", "[w64] s_wqm_b64 exec, exec"],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1);
+    }
+
+    #[test]
+    fn pixel_readfirstlane_under_wqm_keeps_helpers() {
+        let p = ps_blob(
+            0x100,
+            &["[w64] s_wqm_b64 exec, exec", "v_readfirstlane_b32 s5, v0"],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0); // no HelperInvocation load
+    }
+
+    #[test]
+    fn pixel_readfirstlane_after_restoring_exact_exec_excludes_helpers() {
+        let p = ps_blob(
+            0x100,
+            &[
+                "[w64] s_mov_b64 s[2:3], exec",
+                "[w64] s_wqm_b64 exec, exec",
+                "[w64] s_and_b64 exec, exec, s[2:3]",
+                "v_readfirstlane_b32 s5, v0",
+            ],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 1);
+    }
+
+    #[test]
+    fn pixel_readfirstlane_with_unproved_wqm_state_is_refused() {
+        let p = ps_blob(
+            0x100,
+            &[
+                "[w64] s_wqm_b64 exec, exec",
+                "[w64] s_not_b64 exec, exec",
+                "v_readfirstlane_b32 s5, v0",
+            ],
         );
         match io::translate_stage(&p, &[], None, 64) {
             Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {

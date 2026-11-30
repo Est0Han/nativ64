@@ -586,8 +586,14 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   where EXEC is proved, else the first lane of the EXEC guard (`BallotFindLSB` + `Shuffle`). It
   is the first lane of the host subgroup, so the wave rule refuses it ("the first active lane")
   unless the subgroup width equals the wave width. Guarded reads use a safe shuffle index
-  and fall back to broadcast-first when EXEC is empty. Pixel reads exclude helpers; programs
-  containing WQM are refused until the EXEC WQM state is proved at the read.
+  and fall back to broadcast-first when EXEC is empty. In a pixel program each EXEC value has
+  a provenance (`ExecClass`, `structure/uniform.rs`): the entry EXEC and anything that narrows
+  it (`and`, `v_cmpx`, `andn2` of it) is Exact, `s_wqm` is Wqm, and the rest is Unknown. An
+  Exact read excludes the host helpers (`!HelperInvocation`); a Wqm read keeps them (the
+  module declares `MaximallyReconvergesKHR`, so the host helpers are the console's quad
+  lanes); an Unknown one is refused when the program has an `s_wqm`. Ballots, counts, ranks
+  and mask compares whose mask is Exact also drop the helpers; Wqm and Unknown masks keep
+  them (known gap for Unknown). Whole-wave sections set EXEC to all ones and keep helpers.
 - Sharper uniformity: `s_mov exec, X` where `X` is a scalar copy of an EXEC value gives the
   lanes of that value back (`within`), so the masks uniform over the saved EXEC stay uniform
   over the restored one. Copies retain their origin dword and EXEC definition; a wave64
