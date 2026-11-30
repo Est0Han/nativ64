@@ -45,6 +45,38 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> std::io::Result<()
     writer.write_image_data(rgba).map_err(std::io::Error::other)
 }
 
+/// Set once a present came more than `NATIV64_DUMP_AFTER_SLOW=<ms>` after the previous one: from
+/// then on every frame is dumped (frame numbers drift between runs, a stall marks a scene load).
+static SLOW_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The presented frame that came after the stall (0 until then).
+pub static SLOW_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Note a present for `NATIV64_DUMP_AFTER_SLOW`.
+fn note_present_time(frame: u64) {
+    static THRESHOLD: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(ms) = *THRESHOLD.get_or_init(|| {
+        std::env::var("NATIV64_DUMP_AFTER_SLOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    }) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap();
+    let from: u64 = std::env::var("NATIV64_DUMP_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if frame >= from
+        && last.is_some_and(|t| now.duration_since(t).as_millis() > ms)
+        && !SLOW_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        SLOW_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    }
+    *last = Some(now);
+}
+
 /// Which presented frames are dumped: 1, 2, 4, 8, ... and every 60th, so a long run does not
 /// fill the disk with 4K PNGs. `NATIV64_DUMP_FROM=<n>` skips the frames before `n` (a late frame
 /// is then reached without paying for the dumps of the early ones). `NATIV64_DUMP_EVERY=<n>`
@@ -65,7 +97,9 @@ pub fn dump_wanted(frame: u64) -> bool {
             .unwrap_or(0)
     });
     frame >= from
-        && (frame.is_power_of_two()
+        && ((SLOW_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("NATIV64_DUMP_DRAWS").is_none())
+            || frame.is_power_of_two()
             || frame.is_multiple_of(60)
             || (every > 0 && frame.is_multiple_of(every)))
 }
@@ -90,6 +124,7 @@ impl<'g> VkBackend<'g> {
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
         self.draw.mem.end_frame();
+        note_present_time(self.frames);
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);

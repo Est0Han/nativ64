@@ -34,6 +34,24 @@ pub fn draws_frame() -> Option<u64> {
     })
 }
 
+/// Whether `frame` is the frame `NATIV64_DUMP_DRAWS` names: a number, or `slow+<n>`, the `n`th
+/// frame after the one `NATIV64_DUMP_AFTER_SLOW` caught (frame numbers drift between runs).
+fn is_draws_frame(frame: u64) -> bool {
+    static SLOW: OnceLock<Option<u64>> = OnceLock::new();
+    let slow = *SLOW.get_or_init(|| {
+        dir()?;
+        let v = std::env::var("NATIV64_DUMP_DRAWS").ok()?;
+        v.trim().strip_prefix("slow+")?.parse().ok()
+    });
+    match slow {
+        Some(n) => {
+            let s = super::present::SLOW_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+            s > 0 && frame == s + n
+        }
+        None => draws_frame() == Some(frame),
+    }
+}
+
 /// Most snapshots and bytes one frame's draw dump keeps before writing them out.
 const SNAP_MAX: usize = 96;
 const SNAP_BYTES: u64 = 2 << 30;
@@ -94,13 +112,12 @@ impl VkBackend<'_> {
     /// Whether the draws of the frame being recorded are described.
     pub(super) fn inspecting(&self) -> bool {
         dir().is_some()
-            && (super::present::dump_wanted(self.frames + 1)
-                || draws_frame() == Some(self.frames + 1))
+            && (super::present::dump_wanted(self.frames + 1) || is_draws_frame(self.frames + 1))
     }
 
     /// Whether the draws of the frame being recorded are dumped one by one.
     pub(super) fn dumping_draws(&self) -> bool {
-        draws_frame() == Some(self.frames + 1)
+        is_draws_frame(self.frames + 1)
     }
 
     /// A draw of the frame was recorded on `target` (called by the draw path).

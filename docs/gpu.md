@@ -562,6 +562,10 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   (a draw the replay skipped prints `not drawn`). The copies stay in host buffers until the
   frame's submission ends (at most 96 and 2 GiB), then are written and freed. Combine with
   `NATIV64_DUMP_FROM` to reach the frame sooner.
+- `NATIV64_DUMP_AFTER_SLOW=<ms>` (with `NATIV64_DUMP_FROM`): once a present comes more than `<ms>`
+  after the previous one (a scene load stalls the replay), every later frame is dumped, and
+  `NATIV64_DUMP_DRAWS=slow+<n>` names the `n`th frame after that stall. Frame numbers drift by
+  hundreds between runs, so a fixed number misses the moment of interest.
 - `NATIV64_VK_FAULT=1` (NVIDIA: `VK_NV_device_diagnostic_checkpoints`, `VK_EXT_device_fault`)
   sets a checkpoint before each draw and dispatch, noted with the frame, the pipeline and the
   root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the
