@@ -497,6 +497,8 @@ and [draw group limits](https://docs.vulkan.org/refpages/latest/refpages/source/
   sets a checkpoint before each draw and dispatch, noted with the frame, the pipeline and the
   root block; when a fence wait fails (a GPU fault, NVIDIA Xid 13) it prints the checkpoints the
   queue reached, the draws between them and the faulting device addresses (`backend/vk/fault.rs`).
+- `NATIV64_VA_LOG=1` (or a path) appends every host import and host buffer with its GPU address and
+  length to `/tmp/nativ64-va.log`: maps a faulting GPU address back to its object.
 - `NATIV64_IMPORT_CAP_MB=<n>` overrides the host-pointer import cap (default 2048).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.

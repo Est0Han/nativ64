@@ -99,6 +99,13 @@ impl Gpu {
             }
             let address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            super::va_log(
+                true,
+                "import",
+                address,
+                len,
+                &format!("host={:#x}", ptr as usize),
+            );
             Ok(HostBuffer {
                 gpu: self,
                 buffer,
@@ -113,6 +120,7 @@ impl Gpu {
 impl Drop for HostBuffer<'_> {
     fn drop(&mut self) {
         // SAFETY: created by `import_host` on this device; callers wait for their work.
+        super::va_log(false, "import", self.address, self.len, "");
         unsafe {
             self.gpu.device.destroy_buffer(self.buffer, None);
             self.gpu.device.free_memory(self.memory, None);

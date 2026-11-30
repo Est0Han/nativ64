@@ -108,6 +108,7 @@ impl<'g> HostBuf<'g> {
             std::ptr::write_bytes(ptr, 0, size);
             let address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
+            super::va_log(true, "hostbuf", address, size, "");
             Ok(HostBuf {
                 gpu,
                 buffer,
@@ -137,6 +138,7 @@ impl<'g> HostBuf<'g> {
 impl Drop for HostBuf<'_> {
     fn drop(&mut self) {
         // SAFETY: created by `new`; the queue is idle when a backend drops or replaces it.
+        super::va_log(false, "hostbuf", self.address, self.size, "");
         unsafe {
             self.gpu.device.destroy_buffer(self.buffer, None);
             self.gpu.device.free_memory(self.memory, None);

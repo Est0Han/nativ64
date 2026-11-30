@@ -91,6 +91,36 @@ fn vk_try<T>(call: &'static str, r: ash::prelude::VkResult<T>) -> Result<T> {
     r.map_err(|e| VkError::Vk(call, e))
 }
 
+/// `NATIV64_VA_LOG=1`: appends `+`/`-` lines (time in ms, GPU address, length, kind, detail) for
+/// every device-addressable allocation we make or free, to `/tmp/nativ64-va.log` (a path
+/// given as the value is used instead): maps a faulting GPU address back to its object.
+pub(crate) fn va_log(add: bool, kind: &str, addr: u64, len: usize, detail: &str) {
+    use std::io::Write;
+    static F: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let f = F.get_or_init(|| {
+        let v = std::env::var("NATIV64_VA_LOG")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")?;
+        let path = if v == "1" {
+            "/tmp/nativ64-va.log".to_string()
+        } else {
+            v
+        };
+        std::fs::File::create(path).ok().map(Mutex::new)
+    });
+    let Some(f) = f else { return };
+    let ms = T0
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
+    let _ = writeln!(
+        f.lock().unwrap(),
+        "{ms} {} {kind} {addr:#x} {len:#x} {detail}",
+        if add { '+' } else { '-' }
+    );
+}
+
 /// Print `msg` to stderr unless the same message was already printed.
 fn log_once(msg: String) {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
