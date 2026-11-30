@@ -1494,10 +1494,12 @@ impl<'g> VkBackend<'g> {
         let hole1 = self.hole(d, cb, true);
         let hole3 = self.hole_of(d, cb, true, true);
         let default = self.draw.samplers.get(Spec::default_sampler());
+        let default_cmp = self.draw.samplers.get(Spec::default_comparison());
         let mut images = Vec::new();
         let mut storages = Vec::new();
         let mut wides = Vec::new();
         let mut samplers = Vec::new();
+        let mut cmp_samplers = Vec::new();
         for i in again {
             let view = self.view_of(i);
             self.tex.bound[i] = view.unwrap_or_default();
@@ -1515,12 +1517,20 @@ impl<'g> VkBackend<'g> {
                 wides.push((i, v));
             }
             if fresh.contains(&(i as u32)) {
-                let sampler = match &self.tex.entries[i] {
-                    Entry::Sampler(s) => self.draw.samplers.get(*s).or(default),
-                    _ => default,
+                // binding 2 holds the plain variant, binding 4 the comparison one (the Dref
+                // instructions read it)
+                let (plain, cmp) = match &self.tex.entries[i] {
+                    Entry::Sampler(s) => (
+                        self.draw.samplers.get(s.without_compare()).or(default),
+                        self.draw.samplers.get(*s).or(default_cmp),
+                    ),
+                    _ => (default, default_cmp),
                 };
-                if let Some(s) = sampler {
+                if let Some(s) = plain {
                     samplers.push((i, s));
+                }
+                if let Some(s) = cmp {
+                    cmp_samplers.push((i, s));
                 }
             }
         }
@@ -1556,8 +1566,13 @@ impl<'g> VkBackend<'g> {
             .iter()
             .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s))
             .collect();
-        let mut writes =
-            Vec::with_capacity(images.len() + storages.len() + wides.len() + samplers.len());
+        let cmp_infos: Vec<vk::DescriptorImageInfo> = cmp_samplers
+            .iter()
+            .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s))
+            .collect();
+        let mut writes = Vec::with_capacity(
+            images.len() + storages.len() + wides.len() + samplers.len() + cmp_samplers.len(),
+        );
         for (k, &(i, _)) in images.iter().enumerate() {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -1596,6 +1611,16 @@ impl<'g> VkBackend<'g> {
                     .dst_array_element(i as u32)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&sampler_infos[k..=k]),
+            );
+        }
+        for (k, &(i, _)) in cmp_samplers.iter().enumerate() {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(4)
+                    .dst_array_element(i as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&cmp_infos[k..=k]),
             );
         }
         // SAFETY: the set is update-after-bind and not in use (the queue is idle); the infos
@@ -2095,6 +2120,47 @@ mod tests {
         );
         let r = b.read_back(target).unwrap();
         assert!(all_pixels(&r, [255, 0, 0, 255]), "{:?}", pixel(&r, 2, 2));
+    }
+
+    /// A heap sampler of a plain (not comparison) filter whose ComparisonFunc is `func`.
+    fn plain_sampler_with_func(func: u32, slot: u64) {
+        let mut w = [0u32; 13];
+        w[1..4].copy_from_slice(&[3; 3]);
+        w[5] = 1;
+        w[6] = func;
+        w[12] = 1000.0f32.to_bits();
+        // SAFETY: a valid description and a slot in title memory.
+        unsafe { create_sampler(std::ptr::null_mut(), w.as_ptr().cast(), slot) };
+    }
+
+    #[test]
+    fn a_depth_compare_through_a_heap_sampler_uses_its_comparison_function() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        // a depth image holding 0.5; the program compares the reference 0 with it
+        let depth = texture(16, 8, 40, 2);
+        let mut list = vec![Command::ClearDepthStencil {
+            handle: super::super::replay::tests::dsv(depth),
+            flags: 1,
+            depth: 0.5,
+            stencil: 0,
+            rects: vec![],
+        }];
+        b.execute(&[std::mem::take(&mut list)]);
+        let pipe = sampling_pipeline(stage::draw_ps_comparing_through_a_heap_sampler());
+        let target = texture(16, 8, 28, TARGET);
+        // ComparisonFunc 2 is less (0 < 0.5 holds: red), 5 greater (it does not: black)
+        for (func, want) in [(2, [255, 0, 0, 0]), (5, [0, 0, 0, 0])] {
+            let t = table();
+            srv(depth, None, t + 0x20);
+            plain_sampler_with_func(func, t + 0x40);
+            b.execute(&[textured_draw(pipe, rtv(target), t)]);
+            assert!(
+                all_pixels(&b.read_back(target).unwrap(), want),
+                "ComparisonFunc {func}"
+            );
+        }
     }
 
     #[test]

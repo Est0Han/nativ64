@@ -230,6 +230,8 @@ impl<'g> Bindless<'g> {
                 vk::DescriptorType::SAMPLER,
                 // the `R64_UINT` views of the storage images (64-bit atomics)
                 vk::DescriptorType::STORAGE_IMAGE,
+                // the comparison variants of the heap samplers (depth compares)
+                vk::DescriptorType::SAMPLER,
             ];
             let bindings: Vec<_> = kinds
                 .iter()
@@ -243,7 +245,7 @@ impl<'g> Bindless<'g> {
                 })
                 .collect();
             let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 4];
+                | vk::DescriptorBindingFlags::PARTIALLY_BOUND; 5];
             let mut bf =
                 vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
             let set_layout = vk_try(

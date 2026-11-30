@@ -2834,7 +2834,11 @@ pub(crate) mod stage {
         "image_sample v[4:7], v[2:3], s[0:7], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D";
 
     fn draw_ps_sampling(pre: &[&'static str]) -> Vec<u8> {
-        let lines = ps_after(pre, &[SAMPLE_2D_S16]);
+        draw_ps_with(pre, SAMPLE_2D_S16)
+    }
+
+    fn draw_ps_with(pre: &[&'static str], sample: &'static str) -> Vec<u8> {
+        let lines = ps_after(pre, &[sample]);
         blob_bytes(
             false,
             &prog(&lines),
@@ -2862,6 +2866,15 @@ pub(crate) mod stage {
     /// As [`draw_ps_sampling_a_texture`], the S# a heap sampler at table + 0x40.
     pub(crate) fn draw_ps_sampling_a_heap_sampler() -> Vec<u8> {
         draw_ps_sampling(&TABLE_12_TEX_LOADED_SAMPLER)
+    }
+
+    /// As [`draw_ps_sampling_a_heap_sampler`] with a depth compare (`image_sample_c_lz`, the
+    /// reference 0 in v1) of the depth texture, the result in red.
+    pub(crate) fn draw_ps_comparing_through_a_heap_sampler() -> Vec<u8> {
+        draw_ps_with(
+            &TABLE_12_TEX_LOADED_SAMPLER,
+            "image_sample_c_lz v4, v[1:3], s[0:7], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        )
     }
 
     const VS_CODE: [&str; 6] = [
@@ -4147,6 +4160,30 @@ pub(crate) mod stage {
         assert!(t.samplers.is_empty());
         assert_eq!(count(&t.words, BINDING, &[2]), 1);
         assert_eq!(count(&t.words, DESCRIPTOR_SET, &[1]), 0);
+    }
+
+    #[test]
+    fn a_depth_compare_reads_the_comparison_variants_of_the_heap_samplers() {
+        let pre = [
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_load_dwordx4 s[12:15], s[8:9], 0x40",
+        ];
+        let c_lz = "image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D";
+        // a depth compare alone: binding 4 only
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[c_lz])), None);
+        assert!(t.samplers.is_empty());
+        assert_eq!(count(&t.words, BINDING, &[4]), 1);
+        assert_eq!(count(&t.words, BINDING, &[2]), 0);
+        // both kinds of sample through one heap sampler: one array each
+        let t = translate_full(&ps_tables(&ps_after(&pre, &[SAMPLE_2D, c_lz])), None);
+        assert_eq!(count(&t.words, BINDING, &[2]), 1);
+        assert_eq!(count(&t.words, BINDING, &[4]), 1);
+        assert_eq!(count_op(&t.words, OP_SAMPLE_DREF_EXPLICIT), 1);
+        assert_eq!(
+            count_op(&t.words, OP_SAMPLE_EXPLICIT) + count_op(&t.words, OP_SAMPLE_IMPLICIT),
+            1
+        );
     }
 
     #[test]

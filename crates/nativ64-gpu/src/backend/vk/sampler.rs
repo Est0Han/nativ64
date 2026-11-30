@@ -164,6 +164,23 @@ impl Spec {
         }
     }
 
+    /// This sampler comparing with `op` (a `VkCompareOp` raw value).
+    pub fn with_compare(self, op: i32) -> Spec {
+        Spec {
+            compare: Some(op),
+            ..self
+        }
+    }
+
+    /// This sampler without its comparison: what every non-Dref instruction needs (the value
+    /// of a plain sample through a comparison sampler is undefined).
+    pub fn without_compare(self) -> Spec {
+        Spec {
+            compare: None,
+            ..self
+        }
+    }
+
     /// What an index that is not a sampler holds (so no shader reads an unwritten one):
     /// bilinear, repeat, every mip level.
     pub fn default_sampler() -> Spec {
@@ -181,21 +198,34 @@ impl Spec {
         }
     }
 
-    /// The spec of a heap sampler view (None for other views).
+    /// The spec of a heap sampler view, **with its comparison** (None for other views): the
+    /// compare function is the D3D12 `ComparisonFunc` of word 6 (`w[6] - 1`), whatever the
+    /// filter says. The descriptors take two variants of it: `without_compare` for the
+    /// instructions that sample plainly (binding 2), this one for the depth compares of
+    /// `image_sample_c*` (binding 4).
     pub fn of_view(v: &crate::d3d12::descriptor::View) -> Option<Spec> {
         use crate::d3d12::descriptor::View;
+        let words = |w: &[u32; 13]| {
+            let s = Spec::from_d3d12(w);
+            s.with_compare(s.compare.unwrap_or((w[6].clamp(1, 8) - 1) as i32))
+        };
         match v {
-            View::Sampler(w) => Some(Spec::from_d3d12(w)),
+            View::Sampler(w) => Some(words(w)),
             View::ConsoleSampler(w) => {
                 log_once(format!(
                     "console sampler words (the first 13 are read as a D3D12 description): {w:#x?}"
                 ));
                 let mut d = [0u32; 13];
                 d.copy_from_slice(&w[..13]);
-                Some(Spec::from_d3d12(&d))
+                Some(words(&d))
             }
             _ => None,
         }
+    }
+
+    /// What the compare binding (4) holds at an index that is not a sampler.
+    pub fn default_comparison() -> Spec {
+        Spec::default_sampler().with_compare(vk::CompareOp::LESS_OR_EQUAL.as_raw())
     }
 }
 
@@ -308,6 +338,35 @@ mod tests {
         d.depth = true;
         let op = vk::CompareOp::LESS_OR_EQUAL.as_raw();
         assert_eq!(Spec::from_static(&d).compare, Some(op));
+    }
+
+    #[test]
+    fn a_heap_sampler_has_a_comparison_and_a_plain_variant() {
+        use crate::d3d12::descriptor::View;
+        let less = vk::CompareOp::LESS.as_raw();
+        // a plain filter with ComparisonFunc 2 (less): the comparison variant compares
+        let mut w = [0u32; 13];
+        w[0] = 0x15;
+        w[6] = 2;
+        w[12] = 1000.0f32.to_bits();
+        let s = Spec::of_view(&View::Sampler(w)).unwrap();
+        assert_eq!(s.compare, Some(less));
+        assert_eq!(s.without_compare().compare, None);
+        assert_eq!(s.without_compare(), Spec::from_d3d12(&w));
+        // a comparison filter keeps its function; the plain variant only loses it
+        w[0] |= 1 << 7;
+        w[6] = 4; // less or equal
+        let s = Spec::of_view(&View::Sampler(w)).unwrap();
+        assert_eq!(s.compare, Some(vk::CompareOp::LESS_OR_EQUAL.as_raw()));
+        assert_eq!(Spec { compare: None, ..s }, s.without_compare());
+        // console words: their first 13 in the same order
+        let mut c = [0u32; 27];
+        c[..13].copy_from_slice(&w);
+        c[6] = 8; // always
+        let s = Spec::of_view(&View::ConsoleSampler(c)).unwrap();
+        assert_eq!(s.compare, Some(vk::CompareOp::ALWAYS.as_raw()));
+        assert_eq!(s.without_compare().compare, None);
+        assert_eq!(Spec::of_view(&View::Constant(0, 0)), None);
     }
 
     #[test]

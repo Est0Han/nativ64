@@ -1177,7 +1177,10 @@ it says otherwise.
      `OpImageSampleDrefExplicitLod` at Lod 0.0, the compare value the first address dword, the
      result one value (dmask 0x1 only; 3D refused, SPIR-V has no Dref on 3D); a constant S# it
      uses has `SamplerDesc::depth` set, which the backend makes a comparison sampler of the S#
-     function (`compareOp` = the S# code). `a16`: the coordinates and the level are f16 pairs
+     function (`compareOp` = the S# code). Through a heap sampler (`Loaded`) the Dref reads
+     `samplers_cmp[index]` (set 0 **binding 4**) instead of binding 2: a depth compare through
+     a sampler without `compareEnable` (or a plain sample through one with it) is undefined in
+     Vulkan, with no validation error. `a16`: the coordinates and the level are f16 pairs
      (low half first, `UnpackHalf2x16`) after the compare value and the gradients, which keep a
      dword each (llvm-mc: 5 dwords for a 2D `image_sample_d ... a16`); `d16`: results packed as
      half pairs as d16 loads (see below). Refused: tfe, lwe, unorm, MSAA, 1D array, the other
@@ -1522,7 +1525,12 @@ it says otherwise.
      mode, address modes (mirror once needs 1.2 core `samplerMirrorClampToEdge`: check), LOD
      bias / min / max, anisotropy (only when the feature is on), compare op, border colour
      (transparent black, opaque black, opaque white; another colour → the nearest with a
-     log). The `images` flag of `Translated` no longer fails a pipeline; a stage that needs
+     log). A heap sampler is two `Spec`s: binding 2 holds it without comparison
+     (`without_compare`), binding 4 with the compare function of the D3D12 `ComparisonFunc`
+     of word 6 (`w[6] - 1`, for `View::ConsoleSampler` the first 13 words read the same way
+     **[unverified]**) whatever its filter; an index that is not a sampler holds the default
+     sampler and its `LESS_OR_EQUAL` twin. Samplers are cached by spec: one more descriptor
+     an index and at most twice the sampler objects. The `images` flag of `Translated` no longer fails a pipeline; a stage that needs
      what 10b does not build (storage images, a texture or sampler type `translate` refuses)
      still fails by name.
    * **Console topologies**: `topology()` (`backend/vk/pipeline.rs:182`) and the stream's

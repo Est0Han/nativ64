@@ -524,6 +524,8 @@ pub(in crate::shader::spirv) struct Res {
     /// Sampled-image arrays by image dimension: `(variable, image type)`.
     textures: BTreeMap<u8, (u32, u32)>,
     sampler_array: Option<u32>,
+    /// The comparison variants (binding 4), read by the depth compares.
+    sampler_cmp_array: Option<u32>,
     /// Storage-image arrays by image dimension: `(variable, image type)` (set 0, binding 1).
     images: BTreeMap<u8, (u32, u32)>,
     /// The same binding seen as `R32ui` images for the atomics, by image dimension.
@@ -553,6 +555,7 @@ impl Res {
                 || !self.atomic_images.is_empty()
                 || !self.atomic64_images.is_empty()
                 || self.sampler_array.is_some()
+                || self.sampler_cmp_array.is_some()
                 || !self.samplers.is_empty(),
             self.analysis.memory_addresses,
             !self.images.is_empty()
@@ -567,6 +570,7 @@ impl Res {
             root: None,
             textures: BTreeMap::new(),
             sampler_array: None,
+            sampler_cmp_array: None,
             images: BTreeMap::new(),
             atomic_images: BTreeMap::new(),
             atomic64_images: BTreeMap::new(),
@@ -594,6 +598,8 @@ const BIND_STORAGE: u32 = 1;
 const BIND_SAMPLERS: u32 = 2;
 /// The `R64_UINT` views of the 64-bit storage images (atomics only).
 const BIND_ATOMIC64: u32 = 3;
+/// The comparison variants of the heap samplers (`image_sample_c*`).
+const BIND_SAMPLERS_CMP: u32 = 4;
 /// The set of the static samplers.
 const SET_STATIC: u32 = 1;
 
@@ -1358,9 +1364,15 @@ impl<'a> Tr<'a> {
         self.g.m.global(Op::TypeSampler, None, &[])
     }
 
-    /// The array of samplers (set 0, binding 2).
-    fn sampler_array(&mut self) -> u32 {
-        if let Some(v) = self.res().sampler_array {
+    /// The array of samplers (set 0, binding 2), or (`cmp`) of their comparison variants
+    /// (binding 4): a depth compare through a plain sampler is undefined.
+    fn sampler_array(&mut self, cmp: bool) -> u32 {
+        let have = if cmp {
+            self.res().sampler_cmp_array
+        } else {
+            self.res().sampler_array
+        };
+        if let Some(v) = have {
             return v;
         }
         self.g.m.capability(Capability::RuntimeDescriptorArray);
@@ -1374,11 +1386,23 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .decorate(var, Decoration::DescriptorSet, &[SET_BINDLESS]);
+        self.g.m.decorate(
+            var,
+            Decoration::Binding,
+            &[if cmp {
+                BIND_SAMPLERS_CMP
+            } else {
+                BIND_SAMPLERS
+            }],
+        );
         self.g
             .m
-            .decorate(var, Decoration::Binding, &[BIND_SAMPLERS]);
-        self.g.m.name(var, "samplers");
-        self.res().sampler_array = Some(var);
+            .name(var, if cmp { "samplers_cmp" } else { "samplers" });
+        if cmp {
+            self.res().sampler_cmp_array = Some(var);
+        } else {
+            self.res().sampler_array = Some(var);
+        }
         var
     }
 
@@ -1600,7 +1624,7 @@ impl<'a> Tr<'a> {
         let samp = &c.inst.srcs[ns - 1];
         let ts = self.t_sampler();
         let sampler = if loaded(self, samp.first()) {
-            let arr = self.sampler_array();
+            let arr = self.sampler_array(cmp);
             let si = self.bits_of(c.srcs[ns - 1][0]);
             self.non_uniform(si);
             self.array_element(arr, ts, si)

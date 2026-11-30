@@ -637,3 +637,4 @@ ff02107e0df0feca	v_mov_b32 v8, 0xcafef00d
 ff02127eefbeadde	v_mov_b32 v9, 0xdeadbeef
 ff02147e19010000	v_mov_b32 v10, 0x119
 8b02167e	v_mov_b32 v11, 11
+0801bcf001048000	image_sample_c_lz v4, v[1:3], s[0:7], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
