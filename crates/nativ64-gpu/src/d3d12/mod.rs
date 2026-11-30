@@ -21,6 +21,7 @@ pub mod descriptor;
 pub mod device;
 pub mod display;
 pub mod fence;
+pub mod footprint;
 pub mod frame;
 pub mod info;
 pub mod list;

@@ -188,6 +188,10 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
         crate::d3d12::resource::create_committed_resource as *const (),
     )
     .with(
+        38,
+        crate::d3d12::footprint::get_copyable_footprints as *const (),
+    )
+    .with(
         127,
         crate::d3d12::resource::create_committed_resource3 as *const (),
     )

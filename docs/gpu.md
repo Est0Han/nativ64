@@ -44,6 +44,8 @@ APIs only (libc as its only dependency).
 - `d3d12/query.rs`: `CreateQueryHeap` (slot 39): keeps the description only; no results yet.
 - `d3d12/descriptor.rs`: `CreateSamplerX` (slot 61, `+0x1e8`) records the console's 27-word sampler as
   `View::ConsoleSampler`.
+- `d3d12/footprint.rs`: `GetCopyableFootprints` (slot 38) with the PC rules (row pitch 256,
+  placement 512, last row unpadded; depth and stencil planes copy as typeless colour).
 - `d3d12/resource.rs`: `RegisterPagePoolX` / `UnregisterPagePoolX` (slots 74, 75): pools kept as
   `(address, pages)` behind a handle (index + 1); unaligned address, zero pages or null out are
   E_INVALIDARG; nothing reads them yet.
