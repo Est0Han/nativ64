@@ -737,6 +737,17 @@ stays refused.
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
 
+**Wave32 compute entries.** The old blanket refusal in `io::refuse_entry` is removed.
+GFX10 compute uses the same enabled x/y/z thread-id VGPRs and group-id SGPRs in both
+wave modes. `LocalSize` and dispatch counts are unchanged; each invocation remains one
+thread. The IR already limits EXEC/VCC masks to their low dwords in wave32, and the console
+lane index uses `LocalInvocationIndex & 31`. Wave-dependent operations still pass through
+`refuse_wave`: a subgroup of 32 can supply a wave32 ballot, count or reduction, while other
+widths retain the existing dependence checks. This keeps the existing wave64-on-32
+exchange path separate. Tests validate 3D ids over two waves per group, 32-bit mask save/
+restore and counts; the optional device test checks a 2x2x2 dispatch of 4x4x4 groups.
+No GPU or corpus run is implied by those translation tests.
+
 **Corpus** (`nativ64-shader --spirv --stats --subgroup <n>`, release, same 19101 blobs):
 
 | | structured | of them depending on the wave on 32 | SPIR-V valid on 64 | valid on 32 | refused |

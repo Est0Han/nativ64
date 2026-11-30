@@ -724,7 +724,7 @@ impl fmt::Display for StageError {
 impl std::error::Error for StageError {}
 
 /// The entry states of a compute program the translation does not provide, by name: the
-/// thread-group info SGPR (RSRC2 bit 10), the scratch offset (bit 0), wave32.
+/// thread-group info SGPR (RSRC2 bit 10) and the scratch offset (bit 0).
 pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
     let StageData::Compute(d) = &rec.data else {
         return Ok(());
@@ -733,8 +733,6 @@ pub fn refuse_entry(rec: &Record) -> Result<(), SpirvError> {
         "a compute entry with the thread-group info SGPR"
     } else if d.rsrc2 & 1 != 0 {
         "a compute entry with a scratch offset"
-    } else if rec.wave32() {
-        "a wave32 compute program"
     } else {
         return Ok(());
     };

@@ -5300,6 +5300,86 @@ pub(crate) mod stage {
         assert!(!t.images && !t.storage_images);
     }
 
+    /// Two console waves per 4x4x4 group. Write global x/y/z and the console lane,
+    /// preserving the dispatch's group counts rather than scaling them by the wave size.
+    fn cs_wave32_ids() -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshl_add_u32 v4, s4, 2, v0",
+            "v_lshl_add_u32 v5, s5, 2, v1",
+            "v_lshl_add_u32 v6, s6, 2, v2",
+            "v_mbcnt_lo_u32_b32 v7, -1, 0",
+            "v_lshl_add_u32 v8, v6, 3, v5",
+            "v_lshl_add_u32 v8, v8, 3, v4",
+            "v_lshlrev_b32 v8, 4, v8",
+            "buffer_store_dwordx4 v[4:7], v8, s[12:15], 0 offen",
+        ]);
+        let mut c = CsSpec::new(4 << 1 | 7 << 7 | 2 << 11, [4, 4, 4]);
+        c.flags |= 0x20;
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn wave32_compute_uses_the_existing_ids_and_lane_layout() {
+        let p = cs_wave32_ids();
+        for size in [8, 32, 64] {
+            let t = io::translate_stage(&p, &[], None, size).unwrap();
+            validate(&t.words);
+            assert_eq!(entry_model(&t.words), 5);
+            assert!(insts(&t.words)
+                .iter()
+                .any(|(op, o)| *op == 16 && o[1] == 17 && o[2..] == [4, 4, 4]));
+            for builtin in [26, 27, 29] {
+                // WorkgroupId, LocalInvocationId, LocalInvocationIndex
+                assert_eq!(count(&t.words, BUILT_IN, &[builtin]), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn wave32_compute_masks_require_matching_subgroups() {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_bcnt1_i32_b32 s4, vcc_lo",
+            "s_and_saveexec_b32 s3, vcc_lo",
+            "v_mov_b32 v8, s4",
+            "s_mov_b32 exec_lo, s3",
+        ];
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.flags |= 0x20;
+        let p = cs_blob(&lines, &c);
+        let t = io::translate_stage(&p, &[], None, 32).unwrap();
+        validate(&t.words);
+        assert!(count_op(&t.words, 339) > 0); // GroupNonUniformBallot
+        for size in [8, 64] {
+            let e = io::translate_stage(&p, &[], None, size)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("wave32") && e.contains("lane count"), "{e}");
+        }
+    }
+
+    #[test]
+    fn wave32_dispatch_writes_3d_ids_and_restarts_lanes_after_32() {
+        let t = io::translate_stage(&cs_wave32_ids(), &[], None, 32).unwrap();
+        validate(&t.words);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g
+            .run_stage(&t.words, [2, 2, 2], &[], &[], &[], 8 * 8 * 8 * 4)
+            .unwrap();
+        for z in 0..8u32 {
+            for y in 0..8u32 {
+                for x in 0..8u32 {
+                    let at = ((z * 8 + y) * 8 + x) as usize * 4;
+                    let local = ((z % 4) * 4 + y % 4) * 4 + x % 4;
+                    assert_eq!(&out[at..at + 4], &[x, y, z, local & 31]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn image_loads_and_stores_use_the_slot_kind() {
         let t = translate_full(&cs_image_copy(&[]), None);
@@ -5559,7 +5639,6 @@ pub(crate) mod stage {
         for (rsrc2, flags, what) in [
             (base | 0x400, 0xa0000, "thread-group info"),
             (base | 1, 0xa0000, "scratch"),
-            (base, 0xa0020, "wave32"),
         ] {
             let mut c = CsSpec::new(rsrc2, [8, 8, 1]);
             c.flags = flags;

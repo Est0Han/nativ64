@@ -777,3 +777,12 @@ f902927df2008404	v_cmp_lt_f16_sdwa vcc_lo, 1.0, v1 src0_sel:WORD_0 src1_sel:WORD
 000100f40400000c	[w64] s_load_dword s4, s[0:1], s6 offset:0x4
 000100f4fcff1f0c	[w64] s_load_dword s4, s[0:1], s6 offset:-0x4
 00080080	[w64] s_add_u32 s0, s0, s8
+040046d704040104	v_lshl_add_u32 v4, s4, 2, v0
+050046d705040504	v_lshl_add_u32 v5, s5, 2, v1
+060046d706040904	v_lshl_add_u32 v6, s6, 2, v2
+070065d7c1000102	v_mbcnt_lo_u32_b32 v7, -1, 0
+080046d706071504	v_lshl_add_u32 v8, v6, 3, v5
+080046d708071104	v_lshl_add_u32 v8, v8, 3, v4
+84101034	v_lshlrev_b32 v8, 4, v8
+001078e008040380	buffer_store_dwordx4 v[4:7], v8, s[12:15], 0 offen
+0303febe	s_mov_b32 exec_lo, s3
