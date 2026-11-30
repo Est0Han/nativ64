@@ -191,6 +191,12 @@ static DEVICE_TABLE: SlotTable<160> = SlotTable::new(Iface::Device)
         127,
         crate::d3d12::resource::create_committed_resource3 as *const (),
     )
+    // `CreateCommittedResourceX`: the arguments of slot 27; its description goes on with console
+    // compression options, which we have no use for.
+    .with(
+        76,
+        crate::d3d12::resource::create_committed_resource as *const (),
+    )
     .with(74, crate::d3d12::resource::register_page_pool as *const ())
     .with(
         75,
@@ -310,6 +316,11 @@ mod tests {
             assert_eq!(create_device(n, p, &other, &mut out), E_NOINTERFACE);
             assert!(out.is_null());
         }
+    }
+
+    #[test]
+    fn console_committed_resource_slot() {
+        assert_eq!(DEVICE_TABLE.slot(76), DEVICE_TABLE.slot(27));
     }
 
     #[test]

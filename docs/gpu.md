@@ -53,7 +53,9 @@ APIs only (libc as its only dependency).
   (`DeserializeComputePipelineStateX`).
 - `d3d12/signature.rs`: `CreateCommandSignature` (slot 41): stride and argument descriptions copied;
   the root signature is not kept.
-- `d3d12/resource.rs`: `CreateCommittedResource` (slot 27) and `CreateCommittedResource3` (slot 127,
+- `d3d12/resource.rs`: `CreateCommittedResource` (slot 27; also slot 76, `+0x260`,
+  `CreateCommittedResourceX`, which the AMD upscaler DLL calls: same arguments, the console options
+  after the description are not read) and `CreateCommittedResource3` (slot 127,
   `+0x3f8`): zeroed memory sized and aligned by the console layout, taken from the host
   reservation table (2^32..2^40) so its address is the GPU address; freed with the resource.
   Heap properties and clear value are not kept; a size error is E_INVALIDARG.
