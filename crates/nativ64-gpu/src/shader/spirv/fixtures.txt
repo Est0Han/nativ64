@@ -420,6 +420,7 @@ bf00064c	v_sub_nc_u32 v3, 63, v0
 090065d700000102	[w64] v_mbcnt_lo_u32_b32 v9, s0, 0
 09050a7e	[w64] v_readfirstlane_b32 s5, v9
 00050a7e	[w64] v_readfirstlane_b32 s5, v0
+00050c7e	[w64] v_readfirstlane_b32 s6, v0
 02050a7e	[w64] v_readfirstlane_b32 s5, v2
 0a050a7e	[w64] v_readfirstlane_b32 s5, v10
 01050a7e	[w64] v_readfirstlane_b32 s5, v1
@@ -594,3 +595,8 @@ a80c8ebe	s_brev_b64 s[14:15], 40
 1801bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
 2801bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
 1001bcf001046000	image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+008006bf	s_cmp_eq_u32 s0, 0
+010085bf	s_cbranch_scc1 1
+00810080	s_add_u32 s0, s0, 1
+00840abf	s_cmp_lt_u32 s0, 4
+fcff85bf	s_cbranch_scc1 -4

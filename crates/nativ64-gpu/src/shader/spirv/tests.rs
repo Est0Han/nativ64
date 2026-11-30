@@ -318,6 +318,12 @@ fn interp_wave(
                                 .unwrap()
                         })
                         .collect();
+                    // an exchanged read covers the console wave whatever the host's width
+                    let host = if s.exchange.contains(&i.instr.at) {
+                        64
+                    } else {
+                        host
+                    };
                     for (n, st) in sts.iter_mut().enumerate() {
                         let start = n / host * host;
                         let end = (start + host).min(xs.len());
@@ -2368,7 +2374,7 @@ fn a_readfirstlane_of_a_per_lane_value_is_the_first_lane_of_the_subgroup() {
     }
     // a narrower subgroup is not the console's first lane
     let wave64 = func(&lines);
-    assert!(narrow(&wave64, 32).unwrap().contains("first active lane"));
+    assert!(narrow(&wave64, 16).unwrap().contains("first active lane"));
     assert_eq!(narrow(&wave64, 64), None);
     assert_eq!(narrow(&func(&["v_readfirstlane_b32 s5, v0"]), 32), None);
     assert!(narrow(&func(&["v_readfirstlane_b32 s5, v0"]), 64).is_some());
@@ -5562,6 +5568,69 @@ fn a_wave64_vertex_or_pixel_program_runs_each_subgroup_of_32_as_a_partial_wave()
     }
 }
 
+/// Two console waves; the second first lane runs under a narrowed EXEC.
+const EXCHANGED: [&str; 5] = [
+    "[w64] v_readfirstlane_b32 s5, v0",
+    "[w64] v_cmp_lt_u32 vcc, 3, v0",
+    "[w64] s_and_saveexec_b64 s[2:3], vcc",
+    "[w64] v_readfirstlane_b32 s6, v0",
+    "[w64] s_mov_b64 exec, s[2:3]",
+];
+
+#[test]
+fn a_wave64_compute_or_mesh_program_exchanges_first_lanes_between_its_halves() {
+    let (fun, mut s) = wave_ok(&EXCHANGED);
+    let exchange = crate::shader::io::refuse_wave(&fun, &s, 32, false).unwrap();
+    assert_eq!(exchange.len(), 2);
+    // other widths stay refused, and a width of 64 needs no exchange
+    assert!(narrow(&func(&EXCHANGED), 16).is_some());
+    assert!(narrow(&func(&EXCHANGED), 128).is_some());
+    let at64 = crate::shader::io::refuse_wave(&fun, &s, 64, false).unwrap();
+    assert!(at64.is_empty());
+    s.exchange = exchange;
+    let p = translate_wave(&fun, &s, 128).unwrap();
+    validate(&p.words);
+    // 128 invocations on subgroups of 32 read what two console waves of 64 read; the second
+    // wave's EXEC lets no lane run when its inputs are small, and then reads lane 0
+    for ins in [|l: u32| l, |l: u32| if l < 64 { l + 9 } else { 2 - l % 3 }] {
+        let split = lock(&fun, &s, 128, 32, |l| vec![(V0, ins(l))]);
+        for (wave, out) in split.chunks(64).enumerate() {
+            let base = 64 * wave as u32;
+            let console = lock(&fun, &s, 64, 64, |l| vec![(V0, ins(base + l))]);
+            for (a, b) in out.iter().zip(&console) {
+                assert_eq!(get(a, Reg::S(5)), get(b, Reg::S(5)));
+                assert_eq!(get(a, Reg::S(6)), get(b, Reg::S(6)));
+            }
+            assert_eq!(get(&out[63], Reg::S(5)), ins(base));
+        }
+    }
+    // beside another dependence, under a branch or in a loop, the program stays refused
+    let beside = [
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "[w64] v_cmp_lt_u32 vcc, 3, v0",
+        "[w64] s_bcnt1_i32_b64 s4, vcc",
+    ];
+    let branch = [
+        "s_cmp_eq_u32 s0, 0",
+        "s_cbranch_scc1 1",
+        "[w64] v_readfirstlane_b32 s5, v0",
+    ];
+    let repeated = [
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "s_add_u32 s0, s0, 1",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -4",
+    ];
+    for (lines, what) in [
+        (&beside[..], "a lane count"),
+        (&branch[..], "first active lane"),
+        (&repeated[..], "first active lane"),
+    ] {
+        let why = narrow(&func(lines), 32).unwrap_or_else(|| panic!("{lines:?} accepted"));
+        assert!(why.contains(what), "{why}");
+    }
+}
+
 #[test]
 fn quads_own_lanes_and_uniform_values_run_on_any_subgroup_size() {
     // the maximum of one value every lane holds
@@ -5624,7 +5693,7 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
     println!("{want}: subgroups of {min} to {max}");
     let mut sum = SUM_SECTION.to_vec();
     sum.extend(["v_mov_b32_e32 v3, v1", "v_mov_b32_e32 v4, s6"]);
-    let programs: [(&str, u32, Vec<&str>); 6] = [
+    let programs: [(&str, u32, Vec<&str>); 7] = [
         (
             "quad swizzle: broadcast, swap, select",
             32,
@@ -5673,9 +5742,13 @@ fn subgroup_programs_on_a_device_match_the_wave_evaluator() {
             ],
         ),
         ("whole-wave sum and prefix sum", 32, sum),
+        ("first lanes exchanged, wave64", 128, EXCHANGED.to_vec()),
     ];
     for (what, lanes, lines) in programs {
-        let (fun, s) = wave_ok(&lines);
+        let (fun, mut s) = wave_ok(&lines);
+        if lanes == 128 {
+            s.exchange = crate::shader::structure::wave_exchanges(&fun, &s).unwrap();
+        }
         let p = translate_wave(&fun, &s, lanes).unwrap_or_else(|e| panic!("{what}: {e}"));
         validate(&p.words);
         let ins = |l: u32| vec![(V0, l)];

@@ -4,7 +4,7 @@
 //! VS+PS pair by semantic. The emitter (`spirv/emit/stage.rs`) turns a `StageIo` into the
 //! entry point.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -749,21 +749,32 @@ pub fn host_composes_waves(rec: &Record) -> bool {
 }
 
 /// Refuses wave-dependent operations unless the host subgroup can stand for a console wave:
-/// it is as wide, or the waves are `host_composed` and a wave64 program runs on 32, each
-/// subgroup being a console wave whose lanes 32..63 were not launched. Otherwise a narrower
-/// subgroup misses lanes; a wider one mixes independent console waves.
+/// it is as wide, or a wave64 program runs on 32 and either the waves are `host_composed`, each
+/// subgroup being a console wave whose lanes 32..63 were not launched, or (compute and mesh)
+/// every such operation can be exchanged between the halves; the result is then the offsets to
+/// exchange (`Structured::exchange`), empty otherwise. Else a narrower subgroup misses lanes;
+/// a wider one mixes independent console waves.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
     subgroup_size: u32,
     host_composed: bool,
-) -> Result<(), SpirvError> {
+) -> Result<HashSet<usize>, SpirvError> {
     let wave = if func.wave32 { 32 } else { 64 };
-    if subgroup_size == wave || (host_composed && wave == 64 && subgroup_size == 32) {
-        return Ok(());
+    let halves = wave == 64 && subgroup_size == 32;
+    if subgroup_size == wave || (host_composed && halves) {
+        return Ok(HashSet::new());
     }
-    let Some(d) = structure::wave_dependence(func, st) else {
-        return Ok(());
+    let d = if halves {
+        match structure::wave_exchanges(func, st) {
+            Ok(at) => return Ok(at),
+            Err(d) => d,
+        }
+    } else {
+        match structure::wave_dependence(func, st) {
+            Some(d) => d,
+            None => return Ok(HashSet::new()),
+        }
     };
     Err(SpirvError::Unsupported(spirv::Unsupported {
         chunk: 7,
@@ -800,8 +811,9 @@ pub fn translate_stage(
     let code = stage_code(p, rec);
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
-    let st = structure::structure(&func).map_err(StageError::Structure)?;
-    refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec)).map_err(StageError::Spirv)?;
+    let mut st = structure::structure(&func).map_err(StageError::Structure)?;
+    st.exchange = refuse_wave(&func, &st, subgroup_size, host_composes_waves(rec))
+        .map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io).map_err(StageError::Spirv)
 }
 

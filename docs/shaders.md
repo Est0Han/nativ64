@@ -675,8 +675,8 @@ comes first: wave-dependent programs require equal wave and subgroup widths.
 `subgroupSize` (`translate_stage`, `translate_pair`; part of the pipeline cache key). A program
 whose wave (32 or 64) differs from the subgroup width is `Unsupported` (the same path as
 every other gap, so the
-pipeline is not replayed and the log names the reason and the offset) when a compute or mesh
-stage of it, or a vertex or pixel stage outside the case below, has:
+pipeline is not replayed and the log names the reason and the offset) when a stage of it,
+outside the two cases below, has:
 
 | Depends on the wave: refused | Accepted on any size |
 |---|---|
@@ -696,6 +696,20 @@ lanes, does not arise here: spill slots are variables, whole-wave sections becom
 operation, and a `v_readlane` at a computed lane, other `v_writelane`s and `ds_bpermute` are
 refused. **[unverified]** that no program assumes a wave with more than 32 launched lanes; masks
 are tracked for the invocations present only, as in any partial subgroup of a 64-wide host.
+
+**Compute and mesh on 32: first-lane exchange** (`structure::wave_exchanges`,
+`Tr::wave_first_lane`). A wave64 compute or mesh program runs on subgroups of 32 when every
+operation of the left column it has is a first active lane (`v_readfirstlane` of a per-lane
+value) in a block the whole workgroup runs exactly once: every path from the entry passes it
+and no path returns to it. Such a read goes through workgroup memory, one key and one value
+dword per console wave: lane 0 (`LocalInvocationIndex % 64`) stores its key, the others take
+the minimum with an atomic (the key is the lane number when EXEC lets it run; lane 0 offers 64
+otherwise, so it wins an empty EXEC), the winner stores its value and all load it, with a
+workgroup `ControlBarrier` between the three phases. The console wave is
+`LocalInvocationIndex / 64`, so no full subgroups or lane order of the host is needed (Vulkan
+promises no mapping from the index to subgroup invocations, even with full subgroups). One
+other dependence, one such read under a branch or in a loop, or another width, and the program
+stays refused.
 
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
@@ -722,7 +736,7 @@ scalars it changes read only by the lanes that entered) might accept some; not m
   may run a stage at 32 (AMD compiles some stages wave32) and no pipeline asks for a size or
   full subgroups yet: step 1 below closes it.
 - Compute lanes are assumed to follow `LocalInvocationIndex` inside a subgroup (they did in
-  the device test).
+  the device test); the first-lane exchange does not depend on it.
 - Width-independent approximations stay as they were: scalar bits used as lane masks read
   bit 0 (7a).
 
@@ -734,7 +748,8 @@ scalars it changes read only by the lanes that entered) might accept some; not m
    translated, for every stage. Only some hosts (AMD); a compute group whose X size is not a
    multiple of 64 must be relinearised (`LocalSize` of the whole group, ids derived from the
    index).
-2. **Split form** for compute and mesh elsewhere: one invocation carries console lanes `i`
+2. **Split form** for compute and mesh the first-lane exchange (above, built) does not
+   cover: one invocation carries console lanes `i`
    and `i + 32`, on 32 full host lanes. Registers and masks become pairs; every vector and
    memory instruction is emitted twice, each half under its own `active`; a per-lane branch is
    taken when either half takes it, so flow goes back to predication; reductions combine the

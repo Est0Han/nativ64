@@ -24,7 +24,7 @@ use std::fmt;
 mod dependence;
 mod uniform;
 mod wave;
-pub use dependence::{wave_dependence, WaveDependence};
+pub use dependence::{wave_dependence, wave_exchanges, WaveDependence};
 use uniform::narrows;
 pub use uniform::{Dom, LaneUse};
 pub use wave::{Scan, WaveOp};
@@ -1293,6 +1293,9 @@ pub struct Structured {
     pub guards: Vec<Vec<Guard>>,
     pub demotes: Vec<Demote>,
     pub tree: Vec<Node>,
+    /// Byte offsets of the first-active-lane reads that go through workgroup memory, the host
+    /// subgroup being half the wave (`io::refuse_wave` fills it).
+    pub exchange: HashSet<usize>,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1328,6 +1331,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         guards,
         demotes,
         tree,
+        exchange: HashSet::new(),
     })
 }
 

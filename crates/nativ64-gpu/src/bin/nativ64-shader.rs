@@ -1106,18 +1106,20 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             }
             let e = stage.entry(name.to_string()).or_default();
             e[0] += 1;
-            let Ok(st) = st else {
+            let Ok(mut st) = st else {
                 continue;
             };
             e[1] += 1;
             let composed = shader::io::host_composes_waves(rec);
-            let refused = shader::io::refuse_wave(&func, &st, subgroup, composed).is_err();
+            let wave = shader::io::refuse_wave(&func, &st, subgroup, composed);
+            let refused = wave.is_err();
             if refused {
                 narrow.entry(name.to_string()).or_default()[0] += 1;
                 if let Some(d) = structure::wave_dependence(&func, &st) {
                     *why.entry((name.to_string(), d.what)).or_default() += 1;
                 }
             }
+            st.exchange = wave.unwrap_or_default();
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
                     .and_then(|()| spirv::translate_io(&func, &st, io))

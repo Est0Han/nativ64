@@ -611,6 +611,9 @@ struct Tr<'a> {
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
     /// its definition left it: the section may reuse the register afterwards.
     leaves: HashMap<Val, u32>,
+    /// The workgroup arrays of `wave_first_lane`, one dword per console wave of the group:
+    /// the first lane's key and its value.
+    exchange_vars: Option<[u32; 2]>,
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
@@ -764,6 +767,7 @@ fn build<'a>(
         lane_ifs: 0,
         slots,
         leaves,
+        exchange_vars: None,
         sg_id: None,
         local_id: None,
         wave_lanes: lanes,
@@ -996,6 +1000,18 @@ impl Tr<'_> {
                 Some(LaneUse::WaveSkip) => continue,
                 // the first lane EXEC lets run: the host's first active invocation, or, where
                 // the instruction runs under a narrower guard, the first one whose guard holds
+                // the host subgroup is half the wave: through workgroup memory
+                Some(LaneUse::FirstLane) if self.s.exchange.contains(&i.instr.at) => {
+                    let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
+                    else {
+                        return bad("a readfirstlane of something that is not a dword");
+                    };
+                    let pred = self.exec_pred(b, k, i)?;
+                    let r = self.wave_first_lane(x, pred)?;
+                    let (reg, val) = i.dsts[0];
+                    self.write(reg, val, Opd::V(r))?;
+                    continue;
+                }
                 Some(LaneUse::FirstLane) => {
                     let Some(Opd::V(x)) = i.srcs[0].first().map(|&d| self.read(d)).transpose()?
                     else {
@@ -1223,6 +1239,83 @@ impl Tr<'_> {
             });
         }
         acc.unwrap_or_else(|| self.g.kb(false))
+    }
+
+    /// The value `x` has in the first lane of this invocation's console wave64 that `pred`
+    /// lets run (lane 0 when none does), through workgroup memory: the lane is
+    /// `LocalInvocationIndex % 64`, so nothing depends on how the host forms its subgroups.
+    /// The whole workgroup must get here (`structure::wave_exchanges`).
+    fn wave_first_lane(&mut self, x: u32, pred: Option<u32>) -> R<u32> {
+        let lanes = match self.stage.as_ref().map(|s| s.io()) {
+            Some(StageIo::Compute(c)) => c.group.iter().product(),
+            Some(StageIo::Mesh(m)) => m.group_lanes,
+            Some(_) => return bad("a lane exchange outside a compute or mesh program"),
+            None => match self.wave_lanes {
+                Some(n) => n,
+                None => return bad("a lane exchange in a probe of one lane"),
+            },
+        };
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let [keys, values] = match self.exchange_vars {
+            Some(v) => v,
+            None => {
+                let n = self.g.k(lanes.div_ceil(64));
+                let arr = self.g.m.global(Op::TypeArray, None, &[tu, n]);
+                let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
+                let v = ["wave_first_key", "wave_first_value"].map(|name| {
+                    let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
+                    self.g.m.name(v, name);
+                    match self.stage.as_mut() {
+                        Some(s) => s.vars.push(v),
+                        None => self.extra_iface.push(v),
+                    }
+                    v
+                });
+                self.exchange_vars = Some(v);
+                v
+            }
+        };
+        let index = match self.stage {
+            Some(_) => self.load_builtin(spirv::BuiltIn::LocalInvocationIndex, tu),
+            None => self.local_index(),
+        };
+        let (zero, six, low) = (self.g.k(0), self.g.k(6), self.g.k(63));
+        let lane = self.g.op(Op::BitwiseAnd, tu, &[index, low]);
+        let wave = self.g.op(Op::ShiftRightLogical, tu, &[index, six]);
+        let pw = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let key_at = self.g.op(Op::AccessChain, pw, &[keys, wave]);
+        let value_at = self.g.op(Op::AccessChain, pw, &[values, wave]);
+        // a running lane's key is its number; lane 0, running or not, offers 64 at least, so
+        // that it wins when no lane runs
+        let is_zero = self.g.op(Op::IEqual, tb, &[lane, zero]);
+        let (fallback, never) = (self.g.k(64), self.g.k(u32::MAX));
+        let idle = self.g.select(is_zero, fallback, never);
+        let key = match pred {
+            Some(p) => self.g.select(p, lane, idle),
+            None => lane,
+        };
+        // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory
+        let (wg, sem) = (self.g.k(2), self.g.k(0x108));
+        self.guarded(Some(is_zero), |t| {
+            t.g.store(key_at, key);
+            Ok(())
+        })?;
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        let other = self.g.bnot(is_zero);
+        self.guarded(Some(other), |t| {
+            // Scope Workgroup, relaxed: the barriers order the phases
+            let _ = t.g.op(Op::AtomicUMin, tu, &[key_at, wg, zero, key]);
+            Ok(())
+        })?;
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        let first = self.g.load(tu, key_at);
+        let wins = self.g.op(Op::IEqual, tb, &[first, key]);
+        self.guarded(Some(wins), |t| {
+            t.g.store(value_at, x);
+            Ok(())
+        })?;
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        Ok(self.g.load(tu, value_at))
     }
 
     /// True when the branch of block `b` is taken.

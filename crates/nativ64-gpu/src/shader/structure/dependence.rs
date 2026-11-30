@@ -3,10 +3,12 @@
 //! narrower than the program's wave, an operation misses some console lanes. A wider
 //! subgroup mixes independent console waves. Wave-dependent operations require equal widths.
 
+use std::collections::HashSet;
+
 use super::uniform::{Dom, LaneUse};
 use super::wave::Scan;
 use super::{BranchKind, Masks, Structured};
-use crate::shader::ir::{Func, Inst, Src, Term, Val, ValDef};
+use crate::shader::ir::{BlockId, Func, Inst, Src, Term, Val, ValDef};
 
 /// The first operation whose result requires one host subgroup per console wave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,18 +99,57 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
     }
 }
 
-/// The first operation of `f` that needs the whole wave in one subgroup, in block order.
-pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
+/// Every invocation of the workgroup runs block `b` exactly once: no path from the entry ends
+/// without passing it, and no path leads from it back to it.
+fn runs_once(f: &Func, b: BlockId) -> bool {
+    // true when a walk from `from` that does not pass `b` meets a block `stop` accepts
+    let reaches = |from: Vec<BlockId>, stop: &dyn Fn(BlockId) -> bool| {
+        let mut seen = vec![false; f.blocks.len()];
+        let mut todo = from;
+        while let Some(x) = todo.pop() {
+            if stop(x) {
+                return true;
+            }
+            if x != b && !std::mem::replace(&mut seen[x], true) {
+                todo.extend(successors(&f.blocks[x].term));
+            }
+        }
+        false
+    };
+    let ends_elsewhere = reaches(vec![f.entry], &|x| {
+        x != b && successors(&f.blocks[x].term).is_empty()
+    });
+    let cycles = reaches(successors(&f.blocks[b].term), &|x| x == b);
+    !ends_elsewhere && !cycles
+}
+
+fn successors(t: &Term) -> Vec<BlockId> {
+    match *t {
+        Term::Jump(a) => vec![a],
+        Term::Branch { taken, fall, .. } => vec![taken, fall],
+        Term::End => Vec::new(),
+    }
+}
+
+/// The operations of `f` that need the whole wave in one subgroup, in block order, each with
+/// whether the two 32-lane halves of a wave64 can exchange it through workgroup memory: a
+/// first active lane in a block the whole workgroup runs exactly once, so that every invocation
+/// meets the exchange's barriers.
+fn dependences<'a>(
+    f: &'a Func,
+    s: &'a Structured,
+) -> impl Iterator<Item = (WaveDependence, bool)> + 'a {
     let m = &s.masks;
-    for (b, blk) in f.blocks.iter().enumerate() {
+    f.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+        let mut found = Vec::new();
         for inst in &blk.insts {
             let at = inst.instr.at;
-            let found = m
-                .lanes
-                .get(&at)
-                .and_then(|&u| needs_the_wave(f, m, inst, u));
-            if let Some(what) = found {
-                return Some(WaveDependence { at, what });
+            let Some(&u) = m.lanes.get(&at) else {
+                continue;
+            };
+            if let Some(what) = needs_the_wave(f, m, inst, u) {
+                let exchange = u == LaneUse::FirstLane && runs_once(f, b);
+                found.push((WaveDependence { at, what }, exchange));
             }
         }
         // the 7a vote: the wave enters a region when any of its lanes does
@@ -116,12 +157,23 @@ pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
             (&blk.term, s.branches.get(b))
         {
             if !t.vals.iter().all(|&v| mask_wave_uniform(f, m, v)) {
-                return Some(WaveDependence {
-                    at: blk.at,
-                    what: "a wave-wide branch",
-                });
+                let what = "a wave-wide branch";
+                found.push((WaveDependence { at: blk.at, what }, false));
             }
         }
-    }
-    None
+        found
+    })
+}
+
+/// The first operation of `f` that needs the whole wave in one subgroup, in block order.
+pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
+    dependences(f, s).next().map(|(d, _)| d)
+}
+
+/// The byte offsets of the wave-dependent operations of `f` when the two halves of its waves
+/// can exchange all of them; otherwise the first one they cannot.
+pub fn wave_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
+    dependences(f, s)
+        .map(|(d, exchange)| if exchange { Ok(d.at) } else { Err(d) })
+        .collect()
 }

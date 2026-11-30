@@ -75,9 +75,11 @@ impl Support {
             ),
             (io.max_vertices, self.vertices, "mesh output vertices"),
             (io.max_primitives, self.primitives, "mesh output primitives"),
-            // The emitter adds one workgroup dword for the allocation counts.
+            // The emitter adds one workgroup dword for the allocation counts, and may add two
+            // per console wave for first-lane exchanges.
             (
-                io.lds_bytes.saturating_add(4),
+                io.lds_bytes
+                    .saturating_add(4 + 8 * io.group_lanes.div_ceil(64)),
                 self.shared,
                 "mesh shared memory bytes",
             ),
