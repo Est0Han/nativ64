@@ -696,20 +696,14 @@ impl<'g> VkBackend<'g> {
         } else if desc.flags & format::FLAG_RENDER_TARGET != 0 {
             usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
         }
-        // Unordered access (D3D12 flag 0x4) when the format, or the UNORM twin of an sRGB
-        // one (storage views take it), supports storage images.
+        // A typeless resource may have a storage-capable typed view even when the
+        // resource's default interpretation lacks STORAGE_IMAGE (e.g. R16_UNORM vs float).
         let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT;
-        let mut storage = false;
-        if desc.flags & format::FLAG_UNORDERED != 0 && info.aspect == vk::ImageAspectFlags::COLOR {
-            let twin_ok = super::pipeline::srgb_twin(desc.format)
-                .and_then(|t| format::lookup(t, 0))
-                .is_some_and(|t| self.gpu.storage_format(t.format));
-            if !info.compressed && self.gpu.storage_format(info.format) {
-                storage = true;
-            } else if twin_ok {
-                storage = true;
-                flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
-            }
+        let candidate =
+            format::storage_candidate(desc.format, desc.flags, |f| self.gpu.storage_format(f));
+        let mut storage = candidate.is_some();
+        if candidate.is_some_and(|f| f != info.format) {
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
         }
         let volume = desc.dimension == TEXTURE3D;
         let image_type = if volume {
@@ -717,6 +711,11 @@ impl<'g> VkBackend<'g> {
         } else {
             vk::ImageType::TYPE_2D
         };
+        let n = u32::from(desc.depth_or_array_size).max(1);
+        // Keep the query and creation flags identical, including cube compatibility.
+        if !volume && n % 6 == 0 && u64::from(h) == desc.width {
+            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
+        }
         // The device may not offer every usage the title asks for with this format: a usage
         // that Vulkan would reject is dropped (storage) or the image is skipped (attachments,
         // which the draws need).
@@ -755,12 +754,7 @@ impl<'g> VkBackend<'g> {
             ));
             return None;
         }
-        let n = u32::from(desc.depth_or_array_size).max(1);
-        // views may reinterpret the format (typeless, sRGB); 2D arrays of 6 layers or a
-        // multiple may be cubes
-        if !volume && n % 6 == 0 && u64::from(h) == desc.width {
-            flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
-        }
+        // No format list: retain all compatible views, including the R64_UINT atomic view.
         let ci = vk::ImageCreateInfo::default()
             .flags(flags)
             .image_type(image_type)

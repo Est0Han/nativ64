@@ -399,7 +399,10 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     if let Some(&v) = t.views.get(&key) {
         return Some(v);
     }
+    // EXTENDED_USAGE images can include STORAGE unsupported by this sampled format.
+    let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
     let ci = vk::ImageViewCreateInfo::default()
+        .push_next(&mut usage)
         .image(t.image)
         .view_type(ty)
         .format(format)
@@ -458,9 +461,18 @@ fn storage_view_of_format(
     wide: bool,
 ) -> Option<vk::ImageView> {
     if !t.storage {
+        let reason = if t.desc.flags & super::format::FLAG_UNORDERED == 0 {
+            "the resource does not allow unordered access"
+        } else if t.info.aspect != vk::ImageAspectFlags::COLOR {
+            "depth/stencil images cannot have colour storage views"
+        } else {
+            "no supported storage format or image usage on this device"
+        };
         log_once(format!(
-            "no unordered access to {:?}: not a storage image",
-            t.desc
+            "no unordered access to {:?}: {reason} (image format {:?}, view DXGI {})",
+            t.desc,
+            t.info.format,
+            desc.map_or(0, |w| w[0])
         ));
         return None;
     }
@@ -520,6 +532,7 @@ fn storage_view_of_format(
             let d = match d {
                 29 => 28,
                 91 => 87,
+                93 => 88,
                 d => d,
             };
             match super::format::lookup(d, 0) {
@@ -566,7 +579,8 @@ fn storage_view_of_format(
         return Some(v);
     }
     let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
-    let mut ci = vk::ImageViewCreateInfo::default()
+    let ci = vk::ImageViewCreateInfo::default()
+        .push_next(&mut usage)
         .image(t.image)
         .view_type(ty)
         .format(format)
@@ -577,9 +591,6 @@ fn storage_view_of_format(
             base_array_layer: first,
             layer_count: layers,
         });
-    if wide {
-        ci = ci.push_next(&mut usage);
-    }
     // SAFETY: a valid image of ours; destroyed with it (`VkBackend::destroy`).
     match unsafe { gpu.device.create_image_view(&ci, None) } {
         Ok(v) => {
@@ -1705,6 +1716,58 @@ mod tests {
             layout,
             flags,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mutable_storage_images_keep_sampled_and_array_views() {
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        for (dxgi, view_dxgi) in [(53, 54), (53, 56), (29, 28), (93, 88)] {
+            let view_format = super::super::format::lookup(view_dxgi, 0).unwrap().format;
+            if !g.storage_format(view_format) {
+                println!("skipped: {view_format:?} has no storage support");
+                continue;
+            }
+            for layers in [1, 3, 6] {
+                let mut rd = desc(8, 8, 2, dxgi, 4, 0);
+                rd.depth_or_array_size = layers;
+                g.submit_once(|d, cb| {
+                    let mut t = b.make_image(d, cb, rd, 0).expect("a mutable storage image");
+                    assert!(t.storage, "DXGI {dxgi}, {layers} layers");
+                    assert!(texture_view(&g, &mut t, None).is_some());
+                    let vd = [view_dxgi, 5, 1, u32::from(layers - 1), 1, 0, 0, 0, 0, 0];
+                    let view = storage_view(&g, &mut t, Some(vd)).expect("a typed array UAV");
+                    assert_eq!(storage_view(&g, &mut t, Some(vd)), Some(view));
+                    assert!(t.views.keys().any(|k| {
+                        k[0] & STORAGE_KEY != 0
+                            && k[1] == view_format.as_raw() as u32
+                            && k[2..6] == [1, 1, u32::from(layers - 1), 1]
+                    }));
+                    // Keep the image alive until the recorded initial barrier completes.
+                    let key = 1 + b.images.len();
+                    b.images.insert(key, Some(t));
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn depth_uav_flags_do_not_turn_depth_images_into_colour() {
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        for (dxgi, flags) in [(53, 0x8030_0006), (19, 0x0180_0006)] {
+            g.submit_once(|d, cb| {
+                let rd = desc(8, 8, 1, dxgi, flags, 0);
+                let mut t = b.make_image(d, cb, rd, 0).expect("a depth image");
+                assert!(!t.storage);
+                assert!(t.info.aspect.contains(vk::ImageAspectFlags::DEPTH));
+                assert!(storage_view(&g, &mut t, None).is_none());
+                let key = 1 + b.images.len();
+                b.images.insert(key, Some(t));
+            })
+            .unwrap();
         }
     }
 

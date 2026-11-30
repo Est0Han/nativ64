@@ -429,6 +429,42 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_writes_through_a_typed_r16_uav() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        for (view_dxgi, expected) in [(54, 0x3c00u16), (56, 0xffff)] {
+            let format = super::super::format::lookup(view_dxgi, 0).unwrap().format;
+            if !g.storage_format(format) {
+                println!("skipped: {format:?} has no storage support");
+                continue;
+            }
+            let tex = texture(8, 2, 53, 4);
+            let table = title_memory(&[0u8; 256]);
+            let vd = [view_dxgi, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: a live resource, valid UAV description and a slot in title memory.
+            let index = unsafe {
+                create_unordered_access_view(
+                    std::ptr::null_mut(),
+                    tex as *mut _,
+                    std::ptr::null_mut(),
+                    &vd,
+                    table,
+                );
+                registry_index_at(table).expect("a registered UAV")
+            };
+            let out = title_memory(&[0u8; 64]);
+            b.execute(&[dispatch(compute_pipeline(Some(WRITER)), out, index, table)]);
+            let r = b.read_back(tex).expect("the R16 image");
+            assert_eq!(r.bytes.len(), 8 * 2 * 2);
+            for pixel in r.bytes.as_chunks::<2>().0 {
+                assert_eq!(u16::from_le_bytes(*pixel), expected);
+            }
+            assert!(b.images[&tex].as_ref().unwrap().storage);
+        }
+    }
+
+    #[test]
     fn dispatches_that_cannot_be_replayed_are_counted_by_reason() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };

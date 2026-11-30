@@ -347,6 +347,42 @@ no raw T# path here to apply it. Integer texture sampling also needs integer SPI
 types; the current sampled image arrays are float. These are known coverage gaps, not
 proven causes of the reported colours, and no guessed decoder or numeric conversion is added.
 
+UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
+(`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal
+tiling `STORAGE_IMAGE` feature for the mapped format and the implemented typed colour
+views of a typeless family. If only a view supports storage (for example R16_FLOAT when
+the default R16_UNORM does not), the image keeps its original format and gains `STORAGE`
+with `MUTABLE_FORMAT | EXTENDED_USAGE`. No format list restricts the compatible views.
+The complete image usage and create flags are checked against the physical device before
+creation. Sampled, storage and attachment views each restrict their inherited image usage
+to their own purpose; otherwise an sRGB sampled view would incorrectly require storage.
+Support is queried at runtime, not inferred from the NVIDIA or RADV driver name.
+
+Three flag combinations illustrate different failure cases (higher bits are not decoded):
+
+| DXGI resource | Flags | Selected Vulkan format | UAV consequence |
+| --- | --- | --- | --- |
+| 53 R16_TYPELESS | `0x80300006` | D16_UNORM | Depth + UAV flags; no colour storage view of a depth image |
+| 86 B5G5R5A1_UNORM | `0x00300005` | A1R5G5B5_UNORM_PACK16 | Render target + UAV; requires storage support for this packed format |
+| 19 R32G8X24_TYPELESS | `0x01800006` | D32_SFLOAT_S8_UINT | Depth + UAV flags; no colour storage view of a depth/stencil image |
+
+The other set bits are respectively 20/21/31, 20/21 and 23/24; their console meanings
+are not inferred from the public PC flag enum.
+
+The depth/UAV combination is forbidden by public PC D3D12 rules. Its presence here does
+not establish console semantics. Neither `MUTABLE_FORMAT` nor equal texel sizes makes a
+depth format compatible with a colour format. Likewise replacing packed 5551 with R16_FLOAT
+would change the pixel interpretation. These cases remain explicitly unsupported rather
+than allocating a second, unsynchronised representation. The typeless colour fix therefore
+does not establish working UAVs for those depth resources or for unsupported packed storage.
+The [D3D12 resource flags](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_resource_flags),
+[DXGI formats](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format),
+[Vulkan image creation flags](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageCreateInfo.html)
+and [view usage restrictions](https://docs.vulkan.org/refpages/latest/refpages/source/VkImageViewUsageCreateInfo.html)
+define the rules used here. Tests simulate differing storage format support and exercise
+typed R16 writes, sRGB/UNORM views, array layers and depth refusal when Vulkan is available.
+No extra image or staging allocation is introduced; RAM/VRAM changes still need a title run.
+
 Fact checks (read-only; no reference implementation copied): XCL `gpu/desc.rs:77-78,
 123-147,151-163` establishes unified image codes, packed order, sRGB and DST_SEL;
 X2W `startup_stubs/buffer_format_word3.h:1-4,40-59` establishes buffer selectors

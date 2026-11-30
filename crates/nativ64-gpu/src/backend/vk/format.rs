@@ -122,6 +122,46 @@ pub fn clear_color(format: vk::Format, color: [f32; 4]) -> vk::ClearColorValue {
     }
 }
 
+/// A storage-capable interpretation of a resource. Only typeless colour families and
+/// the existing linear interpretation of sRGB may use a different format. A depth image
+/// cannot acquire colour views through MUTABLE_FORMAT, even when the resource allows UAVs.
+pub(super) fn storage_candidate(
+    dxgi: u32,
+    flags: u32,
+    mut supports: impl FnMut(vk::Format) -> bool,
+) -> Option<vk::Format> {
+    let info = lookup(dxgi, flags)?;
+    if flags & FLAG_UNORDERED == 0 || info.aspect != COLOR || info.compressed {
+        return None;
+    }
+    if supports(info.format) {
+        return Some(info.format);
+    }
+    // Typed views currently implemented by lookup, in the resource's DXGI family.
+    // Equal byte sizes alone do not establish compatible DXGI interpretations.
+    let views: &[u32] = match dxgi {
+        1 => &[2],
+        9 => &[10, 11, 13],
+        15 => &[16],
+        23 => &[24],
+        27 => &[28, 31],
+        33 => &[34, 35, 37],
+        39 => &[41],
+        48 => &[49, 51],
+        53 => &[56, 54, 58],
+        60 => &[61, 63],
+        29 => &[28],
+        90 | 91 => &[87],
+        92 | 93 => &[88],
+        _ => &[],
+    };
+    views
+        .iter()
+        .filter_map(|&v| lookup(v, 0))
+        .map(|v| v.format)
+        .find(|&f| supports(f))
+}
+
 /// Whether the image format applies the sRGB transfer function (RGB only).
 pub fn is_srgb(format: vk::Format) -> bool {
     use vk::Format as F;
@@ -251,6 +291,69 @@ mod tests {
         let clear = clear_color(vk::Format::R8G8B8A8_UNORM, [0.25, 0.5, 0.75, 1.0]);
         // SAFETY: clear_color selects float32 for a normalized format.
         assert_eq!(unsafe { clear.float32 }, [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn typeless_storage_checks_the_typed_views() {
+        use vk::Format as F;
+        // Model a device with float storage but no normalized R16 storage.
+        assert_eq!(
+            storage_candidate(53, FLAG_UNORDERED, |f| f == F::R16_SFLOAT),
+            Some(F::R16_SFLOAT)
+        );
+        assert_eq!(
+            storage_candidate(53, FLAG_UNORDERED, |f| f == F::R16_UNORM),
+            Some(F::R16_UNORM)
+        );
+        assert_eq!(storage_candidate(53, FLAG_UNORDERED, |_| false), None);
+        assert_eq!(storage_candidate(53, 0, |_| true), None);
+        // A typed UNORM resource must not silently become float.
+        assert_eq!(
+            storage_candidate(56, FLAG_UNORDERED, |f| f == F::R16_SFLOAT),
+            None
+        );
+        for dxgi in [29, 91, 93] {
+            let linear = lookup(super::super::pipeline::srgb_twin(dxgi).unwrap(), 0)
+                .unwrap()
+                .format;
+            assert_eq!(
+                storage_candidate(dxgi, FLAG_UNORDERED, |f| f == linear),
+                Some(linear)
+            );
+        }
+        // Compression and depth are not colour storage reinterpretations.
+        assert_eq!(storage_candidate(71, FLAG_UNORDERED, |_| true), None);
+        assert_eq!(storage_candidate(55, FLAG_UNORDERED, |_| true), None);
+    }
+
+    #[test]
+    fn resource_usage_bits_are_independent_of_the_high_flags() {
+        use vk::Format as F;
+        for (dxgi, flags, expected, attachments) in [
+            (53, 0x8030_0006, F::D16_UNORM, FLAG_DEPTH_STENCIL),
+            (
+                86,
+                0x0030_0005,
+                F::A1R5G5B5_UNORM_PACK16,
+                FLAG_RENDER_TARGET,
+            ),
+            (19, 0x0180_0006, F::D32_SFLOAT_S8_UINT, FLAG_DEPTH_STENCIL),
+        ] {
+            assert_ne!(flags & FLAG_UNORDERED, 0);
+            assert_eq!(
+                flags & (FLAG_RENDER_TARGET | FLAG_DEPTH_STENCIL),
+                attachments
+            );
+            assert_eq!(lookup(dxgi, flags).unwrap().format, expected);
+            let candidate = storage_candidate(dxgi, flags, |_| true);
+            if attachments == FLAG_DEPTH_STENCIL {
+                assert_eq!(candidate, None);
+            } else {
+                assert_eq!(candidate, Some(expected));
+                // Packed colour cannot use an unrelated R16 view just because it fits.
+                assert_eq!(storage_candidate(dxgi, flags, |f| f == F::R16_SFLOAT), None);
+            }
+        }
     }
 
     #[test]

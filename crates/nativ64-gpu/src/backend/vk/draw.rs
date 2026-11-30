@@ -434,7 +434,13 @@ impl<'g> VkBackend<'g> {
         if let Some(&v) = self.draw.image_views.get(&key) {
             return Some(v);
         }
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(if depth {
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        });
         let ci = vk::ImageViewCreateInfo::default()
+            .push_next(&mut usage)
             .image(img.image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(img.info.format)
