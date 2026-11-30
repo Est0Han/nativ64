@@ -704,6 +704,17 @@ impl Gpu {
             .contains(vk::FormatFeatureFlags::STORAGE_IMAGE)
     }
 
+    /// Whether images of `format` can be sampled with linear filtering (optimal tiling).
+    pub(super) fn linear_filter(&self, format: vk::Format) -> bool {
+        // SAFETY: a query on a physical device of this instance.
+        let p = unsafe {
+            self.instance
+                .get_physical_device_format_properties(self.phys, format)
+        };
+        p.optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }
+
     /// First memory type allowed by `bits` with all of `flags`.
     pub(super) fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.mem_props.memory_type_count).find(|&i| {

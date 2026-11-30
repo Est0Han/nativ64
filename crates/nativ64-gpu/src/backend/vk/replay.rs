@@ -298,6 +298,9 @@ pub struct VkBackend<'g> {
     /// While the textures only a whole-heap shader could read are made: they take the room
     /// under `extra_budget` and evict nothing.
     pub(super) extra: bool,
+    /// The compositor of multi-plane presents: None before the first, Some(None) if it
+    /// could not be made.
+    pub(super) compositor: Option<Option<super::composite::Compositor>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
@@ -448,6 +451,7 @@ impl<'g> VkBackend<'g> {
             alloc_budget: u64::MAX,
             hard_budget: u64::MAX,
             extra: false,
+            compositor: None,
             extra_full: false,
             full_at: None,
             #[cfg(test)]
@@ -1589,10 +1593,21 @@ impl<'g> VkBackend<'g> {
         if t.info.aspect != vk::ImageAspectFlags::COLOR {
             return None;
         }
-        let g = self.gpu;
         let (w, h, bytes) = (t.desc.width as u32, t.desc.height, t.info.bytes);
+        self.read_back_image(t.image, w, h, bytes, t.info.format)
+    }
+
+    /// The bytes of colour `image` (`w` x `h`, `bytes` per pixel, in GENERAL, idle).
+    pub(super) fn read_back_image(
+        &self,
+        image: vk::Image,
+        w: u32,
+        h: u32,
+        bytes: u32,
+        format: vk::Format,
+    ) -> Option<Readback> {
+        let g = self.gpu;
         let size = u64::from(w) * u64::from(h) * u64::from(bytes);
-        let image = t.image;
         let d = &g.device;
         // SAFETY: the buffer and its memory are destroyed before returning; the copy has
         // completed when `submit_once` returns.
@@ -1648,7 +1663,7 @@ impl<'g> VkBackend<'g> {
                         out = Some(Readback {
                             width: w,
                             height: h,
-                            format: t.info.format,
+                            format,
                             bytes: v,
                         });
                     }
@@ -1667,6 +1682,9 @@ impl Drop for VkBackend<'_> {
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
             self.swapchains.clear();
+            if let Some(Some(c)) = self.compositor.take() {
+                c.destroy(&self.gpu.device);
+            }
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);

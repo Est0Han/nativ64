@@ -433,8 +433,15 @@ X8 mappings, transfer-function selection, sampled sRGB views and numeric V# swiz
   4. Return S_OK. All earlier work is complete (null backend), so the flip is immediate.
 - **G3:** `PresentX` becomes a queue operation after the submissions before it: the backend
   copies (or blits, with `source_rect`) plane 0's first resource to the swapchain image of
-  the title's window and, with `NATIV64_DUMP_FRAMES=<dir>`, writes it as a PNG. Extra planes
-  (a UI plane over the game's) are composed in order once the run shows any.
+  the title's window and, with `NATIV64_DUMP_FRAMES=<dir>`, writes it as a PNG.
+- **Two planes** (seen since the title is told it runs on the lower-tier console: a 1920x1080
+  scene plane 0 and a 3840x2160 interface plane 1, the stride 0x48 confirmed): plane 0 alone
+  left every boot, setup and legal screen black, as they are drawn only in plane 1. Each
+  plane with a resource of ours is passed on (`shown_planes`); with two, the compute shader of
+  `shader/spirv/composite.rs` (`backend/vk/composite.rs`) writes `over + under * (1 - over.a)`
+  (premultiplied alpha, as the display and VIctory's compositor blend), each sampled
+  linearly in its source window, into an `rgba8` image the size of the largest window; the
+  swapchain blit and the frame dump take that image. Planes past the second are ignored.
 
 ### CopyPageMappingsBatchX (queue slot 31, +0xf8)
 

@@ -8,6 +8,7 @@
 
 pub mod alu;
 pub mod builder;
+pub mod composite;
 pub mod emit;
 pub mod rect;
 

@@ -20,9 +20,9 @@ pub trait Backend: Send {
     fn name(&self) -> &'static str;
     /// Replay `lists` in order.
     fn execute(&mut self, lists: &[Vec<Command>]);
-    /// Show `resource` (a resource of ours, as a pointer) after the earlier submissions,
-    /// restricted to `rect` when given.
-    fn present(&mut self, resource: usize, rect: Option<Rect>);
+    /// Show the `PresentX` planes (a resource of ours, as a pointer, and the source rectangle
+    /// when given, each) after the earlier submissions: plane 1 over plane 0.
+    fn present(&mut self, planes: &[(usize, Option<Rect>)]);
 }
 
 /// Counts and completes at once.
@@ -42,7 +42,7 @@ impl Backend for NullBackend {
         self.commands += lists.iter().map(|l| l.len() as u64).sum::<u64>();
         trace::execute(lists);
     }
-    fn present(&mut self, _: usize, _: Option<Rect>) {
+    fn present(&mut self, _: &[(usize, Option<Rect>)]) {
         self.presents += 1;
         trace::present(None);
     }
@@ -63,7 +63,7 @@ impl Backend for VulkanBackend {
         trace::execute(lists);
         self.0.execute(lists);
     }
-    fn present(&mut self, resource: usize, rect: Option<Rect>) {
+    fn present(&mut self, planes: &[(usize, Option<Rect>)]) {
         let window = main_window().and_then(|hwnd| {
             let surface = window_surface(hwnd)?;
             let size = window_client_size(hwnd)
@@ -85,7 +85,7 @@ impl Backend for VulkanBackend {
             a.target - b.target,
             a.state - b.state
         )));
-        self.0.present(resource, rect, window);
+        self.0.present_planes(planes, window);
     }
 }
 
@@ -160,7 +160,7 @@ mod tests {
     fn null_backend_counts() {
         let mut n = NullBackend::default();
         n.execute(&[vec![Command::Topology(4)], vec![]]);
-        n.present(0, None);
+        n.present(&[(0, None)]);
         assert_eq!((n.lists, n.commands, n.presents), (2, 1, 1));
     }
 }

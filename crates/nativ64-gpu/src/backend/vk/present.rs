@@ -112,6 +112,18 @@ pub fn dump_wanted(frame: u64) -> bool {
             || (every > 0 && frame.is_multiple_of(every)))
 }
 
+/// The first of `planes` that `drawn` accepts, else the first plane (`planes` is not empty).
+fn first_drawn(
+    planes: &[(usize, Option<Rect>)],
+    drawn: impl Fn(usize) -> bool,
+) -> (usize, Option<Rect>) {
+    planes
+        .iter()
+        .copied()
+        .find(|&(r, _)| drawn(r))
+        .unwrap_or(planes[0])
+}
+
 impl<'g> VkBackend<'g> {
     /// Dump presented images (see `dump_wanted`) as PNGs in `dir` (created when missing).
     pub fn set_dump_dir(&mut self, dir: std::path::PathBuf) {
@@ -129,6 +141,15 @@ impl<'g> VkBackend<'g> {
     /// Present `resource` (after the earlier submissions, which have completed): dump it, and
     /// blit `rect` of it (all when None) to `window`.
     pub fn present(&mut self, resource: usize, rect: Option<Rect>, window: Option<Window>) {
+        self.present_planes(&[(resource, rect)], window);
+    }
+
+    /// Present `planes` (resource and source rectangle each): plane 0 alone, or plane 1 over
+    /// plane 0 when both have an image (`composite.rs`), dumped and blitted to `window`.
+    pub fn present_planes(&mut self, planes: &[(usize, Option<Rect>)], window: Option<Window>) {
+        if planes.is_empty() {
+            return;
+        }
         let _call = super::profile::call(true, super::profile::Step::Present);
         self.frames += 1;
         self.draw.mem.end_frame();
@@ -143,24 +164,35 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
-        let Some((image, w, h)) = self.colour_image(resource) else {
+        let composed = self.compose_planes(planes);
+        // Alone, the first plane that has an image (not always plane 0) and its rectangle.
+        let (resource, rect) = first_drawn(planes, |r| self.colour_image(r).is_some());
+        let Some((image, w, h)) = composed.or_else(|| self.colour_image(resource)) else {
             log_once("PresentX of a resource nothing rendered to: nothing shown".into());
             return;
         };
+        let source_format = match composed {
+            Some(_) => super::composite::COMPOSED_FORMAT,
+            None => {
+                self.images[&resource]
+                    .as_ref()
+                    .expect("a colour image")
+                    .info
+                    .format
+            }
+        };
         if let Some(dir) = self.dump.clone().filter(|_| dump_wanted(self.frames)) {
             let t = super::profile::start();
-            self.dump_frame(resource, &dir);
+            match composed {
+                Some(_) => self.dump_image(image, w, h, source_format, &dir),
+                None => self.dump_frame(resource, &dir),
+            }
             super::profile::stop(super::profile::Phase::Dump, t);
         }
         if self.inspecting_at_present() {
             self.dump_targets();
         }
         let Some(win) = window else { return };
-        let source_format = self.images[&resource]
-            .as_ref()
-            .expect("a colour image")
-            .info
-            .format;
         if !self.swapchains.contains_key(&win.hwnd) {
             let sc =
                 match self
@@ -180,18 +212,10 @@ impl<'g> VkBackend<'g> {
         };
         sc.set_source_format(source_format);
         sc.resize(win.size.0, win.size.1);
-        // The source region: the rectangle clamped to the image, or all of it.
-        let r = rect
-            .map(|r| {
-                [
-                    r[0].clamp(0, w as i32),
-                    r[1].clamp(0, h as i32),
-                    r[2].clamp(0, w as i32),
-                    r[3].clamp(0, h as i32),
-                ]
-            })
-            .filter(|r| r[2] > r[0] && r[3] > r[1])
-            .unwrap_or([0, 0, w as i32, h as i32]);
+        // The source region: the rectangle clamped to the image, or all of it (the composed
+        // image is already the planes' windows).
+        let rect = if composed.is_some() { None } else { rect };
+        let r = super::composite::source_window(rect, w, h);
         let result = sc.present_with(|d, cb, dst, _, extent| {
             let layer = vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -233,7 +257,18 @@ impl<'g> VkBackend<'g> {
         let Some(rb) = self.read_back(resource) else {
             return;
         };
-        let Some(rgba) = rgba8(&rb) else {
+        self.write_dump(&rb, dir);
+    }
+
+    /// Dumps the composed image (4 bytes per pixel).
+    fn dump_image(&mut self, image: vk::Image, w: u32, h: u32, format: vk::Format, dir: &Path) {
+        if let Some(rb) = self.read_back_image(image, w, h, 4, format) {
+            self.write_dump(&rb, dir);
+        }
+    }
+
+    fn write_dump(&self, rb: &Readback, dir: &Path) {
+        let Some(rgba) = rgba8(rb) else {
             log_once(format!("the dump does not convert {:?}", rb.format));
             return;
         };
@@ -247,6 +282,15 @@ impl<'g> VkBackend<'g> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alone_falls_back_to_the_first_drawn_plane() {
+        let r: Rect = [0, 0, 4, 4];
+        let planes = [(1, None), (2, Some(r))];
+        assert_eq!(first_drawn(&planes, |x| x == 2), (2, Some(r)));
+        assert_eq!(first_drawn(&planes, |_| true), (1, None));
+        assert_eq!(first_drawn(&planes, |_| false), (1, None));
+    }
 
     #[test]
     fn dump_subset() {

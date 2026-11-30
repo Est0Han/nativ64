@@ -10,6 +10,7 @@ use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::d3d12::command::Rect;
 use crate::d3d12::resource::desc_of;
 use crate::xobj::{HRESULT, S_OK};
 
@@ -54,6 +55,29 @@ pub fn frames() -> u64 {
 /// The tokens of the last flips, oldest first.
 pub fn recent_tokens() -> Vec<u64> {
     state().ring.iter().map(|&(t, _)| t).collect()
+}
+
+/// The planes with a resource of ours, from plane 0 on: the first resource of each and its
+/// source rectangle (word 3) when there is one.
+///
+/// # Safety
+/// As `present_x`.
+unsafe fn shown_planes(plane_count: u32, planes: *const u8) -> Vec<(usize, Option<Rect>)> {
+    (0..plane_count as usize)
+        .filter_map(|i| {
+            let plane = planes.add(i * PLANE_SIZE);
+            let count = plane.add(8).cast::<u32>().read_unaligned();
+            let resources = plane.add(0x10).cast::<*mut *mut c_void>().read_unaligned();
+            if count == 0 || resources.is_null() {
+                return None;
+            }
+            let res = resources.read_unaligned();
+            desc_of(res)?;
+            let rect_ptr = plane.add(0x18).cast::<*const Rect>().read_unaligned();
+            let rect = (!rect_ptr.is_null()).then(|| rect_ptr.read_unaligned());
+            Some((res as usize, rect))
+        })
+        .collect()
 }
 
 /// Queue slot 32 once the queue's counters are read: `lists` and `commands` are its totals.
@@ -103,43 +127,36 @@ pub(crate) unsafe fn present_x(
     }
     let plane = planes;
     let token = plane.cast::<u64>().read_unaligned();
-    let count = plane.add(8).cast::<u32>().read_unaligned();
-    let resources = plane.add(0x10).cast::<*mut *mut c_void>().read_unaligned();
     st.frames += 1;
     nativ64::gameinput::set_presented_frame(st.frames);
     if st.ring.len() == RING {
         st.ring.pop_front();
     }
     st.ring.push_back((token, Instant::now()));
-    if count == 0 || resources.is_null() {
-        return S_OK;
-    }
-    let res = resources.read_unaligned();
-    match desc_of(res) {
-        Some(d) => {
-            let rect_ptr = plane.add(0x18).cast::<*const [i32; 4]>().read_unaligned();
-            let rect = (!rect_ptr.is_null()).then(|| rect_ptr.read_unaligned());
-            crate::backend::with(|b| b.present(res as usize, rect));
-            if st.frames == 1 || st.frames.is_power_of_two() {
-                eprintln!(
-                    "nativ64: PresentX frame {} token {token}: {}x{} format {}, {} lists and \
-                     {} commands since the last line",
-                    st.frames,
-                    d.width,
-                    d.height,
-                    d.format,
-                    lists - st.last_lists.min(lists),
-                    commands - st.last_commands.min(commands)
-                );
-                st.last_lists = lists;
-                st.last_commands = commands;
-            }
+    // Planes that are empty, null or not ours are skipped: the others are still presented.
+    let shown = shown_planes(plane_count, planes);
+    let Some(&(res, _)) = shown.first() else {
+        if !st.logged_foreign {
+            st.logged_foreign = true;
+            eprintln!("nativ64: PresentX has no plane with a resource of ours");
         }
-        None => {
-            if !st.logged_foreign {
-                st.logged_foreign = true;
-                eprintln!("nativ64: PresentX resource {res:p} is not one of ours");
-            }
+        return S_OK;
+    };
+    if let Some(d) = desc_of(res as *mut c_void) {
+        crate::backend::with(|b| b.present(&shown));
+        if st.frames == 1 || st.frames.is_power_of_two() {
+            eprintln!(
+                "nativ64: PresentX frame {} token {token}: {}x{} format {}, {} lists and \
+                 {} commands since the last line",
+                st.frames,
+                d.width,
+                d.height,
+                d.format,
+                lists - st.last_lists.min(lists),
+                commands - st.last_commands.min(commands)
+            );
+            st.last_lists = lists;
+            st.last_commands = commands;
         }
     }
     S_OK
@@ -157,6 +174,53 @@ mod tests {
         p[1] = u64::from(count);
         p[2] = resources as u64;
         p
+    }
+
+    /// Every plane with a resource of ours is shown, in order, with its source rectangle.
+    #[test]
+    fn shown_planes_keep_each_plane_with_a_resource() {
+        unsafe {
+            let n = std::ptr::null_mut();
+            let make = |w: u64, h: u32| {
+                let desc = ResourceDesc {
+                    width: w,
+                    height: h,
+                    ..Default::default()
+                };
+                let mut r = n;
+                assert_eq!(
+                    create_at_address(n, 0x1000, &desc, 0, n, &RESOURCE_IIDS[0], &mut r),
+                    S_OK
+                );
+                r
+            };
+            let mut scene = [make(1920, 1080)];
+            let mut ui = [make(3840, 2160)];
+            let rect: Rect = [0, 0, 1920, 1080];
+            let mut p = [
+                plane(1, 1, scene.as_mut_ptr()),
+                plane(1, 1, ui.as_mut_ptr()),
+            ];
+            p[0][3] = &rect as *const Rect as u64;
+            let shown = shown_planes(2, p.as_ptr().cast());
+            assert_eq!(
+                shown,
+                vec![(scene[0] as usize, Some(rect)), (ui[0] as usize, None)]
+            );
+            // A plane without a resource is left out.
+            let none = [plane(1, 1, scene.as_mut_ptr()), plane(1, 0, n.cast())];
+            assert_eq!(shown_planes(2, none.as_ptr().cast()).len(), 1);
+            // Plane 0 invalid (no resource, null list): plane 1 is still shown.
+            let first = [
+                plane(1, 0, scene.as_mut_ptr()),
+                plane(1, 1, n.cast()),
+                plane(1, 1, ui.as_mut_ptr()),
+            ];
+            assert_eq!(
+                shown_planes(3, first.as_ptr().cast()),
+                vec![(ui[0] as usize, None)]
+            );
+        }
     }
 
     /// The state is global, so one test drives it.

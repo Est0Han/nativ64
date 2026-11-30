@@ -5,6 +5,7 @@
 //! `VkError::Load`, never a link error. Driver failures are `VkError`s, not panics.
 
 mod bindless;
+mod composite;
 mod compute;
 mod device;
 mod draw;
