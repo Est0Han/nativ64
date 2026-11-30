@@ -1157,8 +1157,14 @@ it says otherwise.
      `SampledImageArrayNonUniformIndexing`, `ShaderNonUniform`). The S# is four constants
      (decoded to a `SamplerDesc`, deduplicated, set 1 binding k) or `Loaded` (`samplers[index]`,
      set 0 binding 2). `OpImageSampleImplicitLod` for `image_sample` (refused in a vertex
-     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). Refused: a16, d16
-     (on samples; d16 loads are translated, see below), tfe, lwe, unorm, MSAA, 1D array, the other
+     stage), `ExplicitLod` for `_l` (last address dword) and `_lz` (0.0). `image_sample_c_lz`:
+     `OpImageSampleDrefExplicitLod` at Lod 0.0, the compare value the first address dword, the
+     result one value (dmask 0x1 only; 3D refused, SPIR-V has no Dref on 3D); a constant S# it
+     uses has `SamplerDesc::depth` set, which the backend makes a comparison sampler of the S#
+     function (`compareOp` = the S# code). `a16`: the coordinates and the level are f16 pairs
+     (low half first, `UnpackHalf2x16`) after the compare value and the gradients, which keep a
+     dword each (llvm-mc: 5 dwords for a 2D `image_sample_d ... a16`); `d16`: results packed as
+     half pairs as d16 loads (see below). Refused: tfe, lwe, unorm, MSAA, 1D array, the other
      sample variants (`_b`, `_c`, `_o`) by name; `_d` is translated (see below).
      Cube: the hardware address `(s, t, face)` is turned back into a direction (`2 * (x - 1.5)`
      per face plane, the usual face order and signs) **[unverified]**: the `1.5` and the face

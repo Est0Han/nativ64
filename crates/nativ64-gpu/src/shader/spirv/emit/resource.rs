@@ -1338,6 +1338,57 @@ impl<'a> Tr<'a> {
         self.g.op(Op::CompositeConstruct, v3, &[x, y, z])
     }
 
+    /// Component `k` of a group of float address components starting at dword `at`: a dword
+    /// each, or with `a16` two f16 per dword, the first in the low half.
+    fn address_f32(&mut self, addr: &[Opd<Gen>], a16: bool, at: usize, k: usize) -> u32 {
+        let tf = self.g.t_f32();
+        if !a16 {
+            let bits = self.bits_of(addr[at + k]);
+            return self.g.as_f32(bits);
+        }
+        let w = self.bits_of(addr[at + k / 2]);
+        let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+        let pair = self.g.ext(v2, GL::UnpackHalf2x16, &[w]);
+        self.g.op(Op::CompositeExtract, tf, &[pair, (k % 2) as u32])
+    }
+
+    /// The results of an image read in its destination dwords: one per channel, or with `d16`
+    /// two f16 per dword, the first in the low half (the high half of an odd last dword 0).
+    fn image_results(
+        &mut self,
+        c: &Ctx<Gen>,
+        vals: Vec<u32>,
+        d16: bool,
+        what: &str,
+    ) -> R<Vec<Opd<Gen>>> {
+        let ndst = if d16 {
+            vals.len().div_ceil(2)
+        } else {
+            vals.len()
+        };
+        if ndst != c.inst.dsts.len() {
+            return bad(&format!("{what} whose results do not match its dmask"));
+        }
+        let mut out = Vec::new();
+        if d16 {
+            let (tf, tu) = (self.g.t_f32(), self.g.t_u32());
+            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
+            let zero = self.g.fconst(0.0);
+            for (j, pair) in vals.chunks(2).enumerate() {
+                let hi = pair.get(1).copied().unwrap_or(zero);
+                let v = self.g.op(Op::CompositeConstruct, v2, &[pair[0], hi]);
+                let packed = self.g.ext(tu, GL::PackHalf2x16, &[v]);
+                out.push(self.lane_result(c, j, packed));
+            }
+        } else {
+            for (j, x) in vals.into_iter().enumerate() {
+                let bits = self.g.as_bits(x);
+                out.push(self.lane_result(c, j, bits));
+            }
+        }
+        Ok(out)
+    }
+
     fn image_sample(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
@@ -1345,6 +1396,8 @@ impl<'a> Tr<'a> {
             "image_sample" => (false, false),
             "image_sample_l" => (true, false),
             "image_sample_lz" => (true, true),
+            // depth compare at level 0
+            "image_sample_c_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
             "image_gather4_lz" => (true, true),
             // explicit gradients, no level
@@ -1353,15 +1406,18 @@ impl<'a> Tr<'a> {
         };
         let grad = name == "image_sample_d";
         let gather = name == "image_gather4_lz";
+        let cmp = name == "image_sample_c_lz";
         let m = i.img;
-        if m.a16 || m.d16 || m.tfe || m.lwe || m.unorm {
-            return refuse(&format!("{name} with a16, d16, tfe, lwe or unorm"));
+        if m.tfe || m.lwe || m.unorm {
+            return refuse(&format!("{name} with tfe, lwe or unorm"));
         }
         let Some((_, _, ncoord)) = Self::image_dim(m.dim) else {
             return refuse(&format!("{name} on dimension {}", m.dim));
         };
-        // a gather reads the four texels of a 2D footprint: not on a 1D or 3D image
-        if gather && !matches!(m.dim, 1 | 3 | 5) {
+        let ncoord = ncoord as usize;
+        // a gather reads the four texels of a 2D footprint: not on a 1D or 3D image; SPIR-V has
+        // no depth compare on a 3D image
+        if (gather && !matches!(m.dim, 1 | 3 | 5)) || (cmp && m.dim == 2) {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
         let ns = c.srcs.len();
@@ -1378,8 +1434,15 @@ impl<'a> Tr<'a> {
             // a cube's gradients are in face space, which is not decoded
             (true, d) => return refuse(&format!("{name} on dimension {d}")),
         };
+        // the address: the compare value, the gradients dx then dy, the coordinates and the
+        // level, a dword each; with a16 the coordinates and the level are f16 pairs, the
+        // compare value and the gradients keep their dwords (16-bit gradients are the `_g16`
+        // opcodes; llvm-mc takes 5 dwords for a 2D `image_sample_d ... a16`)
+        let extra = usize::from(cmp);
+        let at_coord = extra + 2 * ngrad;
+        let ncl = ncoord + nlod;
         let addr = &c.srcs[ns - 3];
-        if addr.len() != ncoord as usize + nlod + 2 * ngrad {
+        if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
         let is_vertex = matches!(self.io(), StageIo::Vertex(_));
@@ -1396,11 +1459,9 @@ impl<'a> Tr<'a> {
             if chans.len() != 1 {
                 return refuse(&format!("{name} with dmask {:#x}", m.dmask));
             }
-            if c.inst.dsts.len() != 4 {
-                return bad("an image gather whose results are not four dwords");
-            }
-        } else if chans.len() != c.inst.dsts.len() {
-            return bad("an image sample whose results do not match its dmask");
+        } else if cmp && m.dmask != 1 {
+            // the comparison result is one value, in the first channel
+            return refuse(&format!("{name} with dmask {:#x}", m.dmask));
         }
         // the resource: only a table slot has an image we can name
         let rsrc = &c.inst.srcs[ns - 2];
@@ -1412,7 +1473,8 @@ impl<'a> Tr<'a> {
         let index = self.bits_of(c.srcs[ns - 2][0]);
         self.non_uniform(index);
         let image = self.array_element(tex, img, index);
-        // the sampler: loaded from a table, or four constant words
+        // the sampler: loaded from a table, or four constant words (a comparison sampler for a
+        // depth compare)
         let samp = &c.inst.srcs[ns - 1];
         let ts = self.t_sampler();
         let sampler = if loaded(self, samp.first()) {
@@ -1421,7 +1483,9 @@ impl<'a> Tr<'a> {
             self.non_uniform(si);
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
-            let var = self.static_sampler(SamplerDesc::from_words([*a, *b, *c2, *d]));
+            let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
+            desc.depth = cmp;
+            let var = self.static_sampler(desc);
             self.g.load(ts, var)
         } else {
             return refuse("a sampler that is neither constant nor loaded from a table");
@@ -1432,9 +1496,8 @@ impl<'a> Tr<'a> {
         // the coordinates
         let tf = self.g.t_f32();
         let mut cs = Vec::new();
-        for &a in &addr[2 * ngrad..2 * ngrad + ncoord as usize] {
-            let bits = self.bits_of(a);
-            cs.push(self.g.as_f32(bits));
+        for k in 0..ncoord {
+            cs.push(self.address_f32(addr, m.a16, at_coord, k));
         }
         let coord = if m.dim == 3 {
             self.cube_direction(cs[0], cs[1], cs[2])
@@ -1451,15 +1514,24 @@ impl<'a> Tr<'a> {
         let res = if gather {
             let comp = self.g.k(chans[0]);
             self.g.op(Op::ImageGather, v4, &[si, coord, comp])
+        } else if cmp {
+            let bits = self.bits_of(addr[0]);
+            let dref = self.g.as_f32(bits);
+            let lod = self.g.fconst(0.0);
+            // ImageOperands Lod; the result is the comparison's, one value
+            self.g.op(
+                Op::ImageSampleDrefExplicitLod,
+                tf,
+                &[si, coord, dref, 2, lod],
+            )
         } else if !explicit {
             self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
         } else if grad {
             let mut d = [0; 2];
-            for (k, v) in d.iter_mut().enumerate() {
+            for (j, v) in d.iter_mut().enumerate() {
                 let mut comps = Vec::new();
-                for &a in &addr[k * ngrad..(k + 1) * ngrad] {
-                    let bits = self.bits_of(a);
-                    comps.push(self.g.as_f32(bits));
+                for k in 0..ngrad {
+                    comps.push(self.address_f32(addr, false, extra + j * ngrad, k));
                 }
                 *v = if ngrad == 1 {
                     comps[0]
@@ -1475,22 +1547,28 @@ impl<'a> Tr<'a> {
             let lod = if zero_lod {
                 self.g.fconst(0.0)
             } else {
-                let bits = self.bits_of(addr[ncoord as usize]);
-                self.g.as_f32(bits)
+                self.address_f32(addr, m.a16, at_coord, ncoord)
             };
             // ImageOperands Lod
             self.g
                 .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 2, lod])
         };
-        let mut out = Vec::new();
         // a gather returns all four texels, the sample the channels of dmask
-        let picked: Vec<u32> = if gather { (0..4).collect() } else { chans };
-        for (j, ch) in picked.into_iter().enumerate() {
-            let x = self.g.op(Op::CompositeExtract, tf, &[res, ch]);
-            let bits = self.g.as_bits(x);
-            out.push(self.lane_result(c, j, bits));
-        }
-        Ok(Some(out))
+        let vals: Vec<u32> = if cmp {
+            vec![res]
+        } else {
+            let picked: Vec<u32> = if gather { (0..4).collect() } else { chans };
+            picked
+                .into_iter()
+                .map(|ch| self.g.op(Op::CompositeExtract, tf, &[res, ch]))
+                .collect()
+        };
+        let what = if gather {
+            "an image gather"
+        } else {
+            "an image sample"
+        };
+        Ok(Some(self.image_results(c, vals, m.d16, what)?))
     }
 
     // -----------------------------------------------------------------------------------
@@ -1668,37 +1746,11 @@ impl<'a> Tr<'a> {
             let image = self.array_element(var, img, index);
             self.g.op(Op::ImageRead, v4, &[image, coord])
         };
-        let chans: Vec<u32> = (0..4).filter(|ch| m.dmask >> ch & 1 != 0).collect();
-        let ndst = if m.d16 {
-            chans.len().div_ceil(2)
-        } else {
-            chans.len()
-        };
-        if ndst != c.inst.dsts.len() {
-            return bad("an image load whose results do not match its dmask");
-        }
         let mut vals = Vec::new();
-        for ch in chans {
+        for ch in (0..4).filter(|ch| m.dmask >> ch & 1 != 0) {
             vals.push(self.g.op(Op::CompositeExtract, tf, &[res, ch]));
         }
-        let mut out = Vec::new();
-        if m.d16 {
-            // two channels per dword, the first in the low half
-            let v2 = self.g.m.global(Op::TypeVector, None, &[tf, 2]);
-            let zero = self.g.fconst(0.0);
-            for (j, pair) in vals.chunks(2).enumerate() {
-                let hi = pair.get(1).copied().unwrap_or(zero);
-                let v = self.g.op(Op::CompositeConstruct, v2, &[pair[0], hi]);
-                let packed = self.g.ext(tu, GL::PackHalf2x16, &[v]);
-                out.push(self.lane_result(c, j, packed));
-            }
-        } else {
-            for (j, x) in vals.into_iter().enumerate() {
-                let bits = self.g.as_bits(x);
-                out.push(self.lane_result(c, j, bits));
-            }
-        }
-        Ok(Some(out))
+        Ok(Some(self.image_results(c, vals, m.d16, "an image load")?))
     }
 
     fn image_load(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {

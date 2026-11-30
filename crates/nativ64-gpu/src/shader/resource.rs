@@ -31,6 +31,9 @@ pub struct SamplerDesc {
     pub max_lod: u16,
     /// Border colour: 0 transparent black, 1 opaque black, 2 opaque white, 3 a table entry.
     pub border: u8,
+    /// Used by a depth compare (`_c` opcodes): a comparison sampler of `compare`. Not in the
+    /// words; the translator sets it, so the same words make two samplers when both uses occur.
+    pub depth: bool,
 }
 
 impl SamplerDesc {
@@ -50,6 +53,7 @@ impl SamplerDesc {
             min_lod: wide(w[1], 0, 12) as u16,
             max_lod: wide(w[1], 12, 12) as u16,
             border: bits(w[3], 30, 2),
+            depth: false,
         }
     }
 

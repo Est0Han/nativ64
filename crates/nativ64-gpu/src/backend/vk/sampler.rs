@@ -3,9 +3,10 @@
 //! (`View::Sampler`, the D3D12 description; `View::ConsoleSampler`, whose first 13 words are
 //! read the same way), both reduced to one `Spec` and made once per distinct spec.
 //!
-//! shortcuts: a minimum or maximum reduction filter, a comparison sampler built from a hardware
-//! S# (only the `_c` opcodes use it) and a border colour from the hardware's table are
-//! approximated (weighted average, no comparison, transparent black) and logged once; the
+//! A static sampler a depth compare uses (`SamplerDesc::depth`) compares with its S# function.
+//!
+//! shortcuts: a minimum or maximum reduction filter and a border colour from the hardware's table
+//! are approximated (weighted average, transparent black) and logged once; the
 //! "half border" and "mirror once" address modes of the hardware map to the nearest Vulkan mode
 //! **[unverified]**.
 
@@ -84,7 +85,8 @@ impl Spec {
             min_lod: d.min_lod_f32().to_bits(),
             max_lod: d.max_lod_f32().min(LOD_NONE).to_bits(),
             anisotropy: if aniso { d.max_anisotropy() as u8 } else { 1 },
-            compare: None,
+            // the S# codes are VkCompareOp's (never, less, equal, ..., always)
+            compare: d.depth.then_some(i32::from(d.compare)),
             border: match d.border {
                 1 => OPAQUE_BLACK,
                 2 => OPAQUE_WHITE,
@@ -295,6 +297,17 @@ mod tests {
         assert_eq!((s.mag_linear, s.min_linear, s.mip), (true, true, 2));
         assert_eq!(s.anisotropy, 4);
         assert_eq!(f32::from_bits(s.max_lod), 12.0);
+        assert_eq!(s.compare, None);
+    }
+
+    #[test]
+    fn a_static_sampler_of_a_depth_compare_compares_with_its_function() {
+        // depth compare function 3 (less or equal) in bits 12-14 of word 0
+        let mut d = SamplerDesc::from_words([0x3000, 0, 0, 0]);
+        assert_eq!(Spec::from_static(&d).compare, None);
+        d.depth = true;
+        let op = vk::CompareOp::LESS_OR_EQUAL.as_raw();
+        assert_eq!(Spec::from_static(&d).compare, Some(op));
     }
 
     #[test]

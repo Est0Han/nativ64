@@ -3981,6 +3981,100 @@ pub(crate) mod stage {
         }
     }
 
+    const OP_SAMPLE_DREF_EXPLICIT: u32 = 90;
+
+    /// `OpExtInst`s of GLSL.std.450 instruction `n`.
+    fn glsl_ops(w: &[u32], n: u32) -> usize {
+        insts(w)
+            .iter()
+            .filter(|(op, o)| *op == 12 && o[3] == n)
+            .count()
+    }
+
+    #[test]
+    fn image_sample_c_lz_compares_at_level_0() {
+        for sample in [
+            "image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            "image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
+            "image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_sample_c_lz v4, v[1:2], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16",
+            "image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
+        ] {
+            let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            let at = insts(&t.words)
+                .into_iter()
+                .filter(|(op, _)| *op == OP_SAMPLE_DREF_EXPLICIT)
+                .collect::<Vec<_>>();
+            assert_eq!(at.len(), 1, "{sample}");
+            // result type, result, image, coordinate, reference, ImageOperands Lod, level
+            assert_eq!(at[0].1.len(), 7, "{sample}");
+            assert_eq!(at[0].1[5], 2, "{sample}");
+            assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 0, "{sample}");
+            // the constant S# is a comparison sampler
+            assert_eq!(t.samplers.len(), 1, "{sample}");
+            assert!(t.samplers[0].depth, "{sample}");
+            // a16: one dword of two f16 coordinates, each unpacked; d16: the result packed
+            let a16 = sample.ends_with("a16");
+            assert_eq!(glsl_ops(&t.words, 62), if a16 { 2 } else { 0 }, "{sample}");
+            assert_eq!(
+                glsl_ops(&t.words, 58) == 1,
+                sample.ends_with("d16"),
+                "{sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_s_sharp_for_a_sample_and_a_depth_compare_makes_two_samplers() {
+        let both = [
+            SAMPLE_2D,
+            "image_sample_c_lz v4, v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        ];
+        let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &both)), None);
+        assert_eq!(t.samplers.len(), 2);
+        assert_eq!(
+            t.samplers.iter().map(|d| d.depth).collect::<Vec<_>>(),
+            [false, true]
+        );
+    }
+
+    #[test]
+    fn image_sample_c_lz_with_several_channels_or_a_3d_image_is_refused() {
+        for (sample, what) in [
+            (
+                "image_sample_c_lz v[4:5], v[1:3], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+                "dmask 0x3",
+            ),
+            (
+                "image_sample_c_lz v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+                "dimension 2",
+            ),
+        ] {
+            let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])));
+            assert!(op.contains(what), "{sample}: {op}");
+        }
+    }
+
+    #[test]
+    fn a16_coordinates_and_d16_results_of_explicit_samples() {
+        // (line, f16 address dwords unpacked, packed result dwords)
+        for (sample, unpacks, packs) in [
+            ("image_sample_lz v[4:7], v2, s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16", 2, 0),
+            ("image_sample_lz v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE a16", 3, 0),
+            ("image_sample_lz v[4:5], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D d16", 0, 2),
+            ("image_sample_lz v[4:5], v2, s[0:7], s[12:15] dmask:0x7 dim:SQ_RSRC_IMG_2D a16 d16", 2, 2),
+            // x, y | slice, level
+            ("image_sample_l v[4:7], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16", 4, 0),
+            // the gradients keep a dword each
+            ("image_sample_d v[4:7], v[2:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16", 2, 0),
+        ] {
+            let w = translate(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            assert_eq!(count_op(&w, OP_SAMPLE_EXPLICIT), 1, "{sample}");
+            assert_eq!(glsl_ops(&w, 62), unpacks, "{sample}");
+            assert_eq!(glsl_ops(&w, 58), packs, "{sample}");
+        }
+    }
+
     #[test]
     fn a_loaded_sampler_indexes_the_sampler_array() {
         let lines = ps_after(
@@ -4142,8 +4236,8 @@ pub(crate) mod stage {
                 "image_sample_b",
             ),
             (
-                "image_sample v[4:5], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D d16",
-                "d16",
+                "image_sample v[4:8], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe",
+                "tfe",
             ),
         ] {
             let pre = [
