@@ -1007,8 +1007,8 @@ classification, reuse, alignment and refusals; optional device vectors use the e
 | `Memory` | address loaded from memory or root constants | raw BDA at the computed address |
 
 The layout and used tables say which root slot each user SGPR range is and how many dwords a
-descriptor has. A numeric read additionally needs a proven descriptor operand kind and a
-proof of which bits it consumes; the registry index is never a native address or number.
+descriptor has. A numeric read additionally needs a supported descriptor interpretation and
+a proof of which bits it consumes; the registry index is never a native address or number.
 
 **Remaining descriptor refusals.** These two failures are distinct and remain refused:
 
@@ -1042,12 +1042,23 @@ proof of which bits it consumes; the registry index is never a native address or
 | Image, eight-word load | 1: 30..31 and 2: 0..13 (`WIDTH`), 2: 14..29 (`HEIGHT`) | original resource dimensions minus one |
 | Image, eight-word load | 3: 12..15, 16..19, 28..31 | view base/last mip and image type |
 
-A buffer or image use must trace back to the load; four words alone also fit a sampler.
+Buffer stride and destination-selector reads require a buffer use tracing back to a
+four-word load, since four words also fit a sampler. A standalone bound-range query
+retains the existing `num_records` path: it checks for a buffer view, computes the count
+from its bound size and stride, and returns zero for other view kinds. A known sampler
+operand remains incompatible with a buffer count read.
+An eight-word table load retains the existing T# metadata path for a size-only query:
+extracting dimensions or mip levels does not require an image instruction consuming that
+same load. `texture_words` checks the view-record kind at run time, selecting the three
+reconstructed words for an image and zero for other kinds as before.
+Known incompatible operand roles and unsupported image dimensions still refuse numeric
+reads. This does not classify an image as SRV or UAV or introduce an image binding.
 Image size metadata now covers sampled and unordered views, including placed textures and
 1D/array views; UAV base and last mip are both the selected mip slice. This metadata never
 chooses an SRV/UAV binding: the existing row/provenance checks still do that. Samplers,
-unresolved kinds and unsupported dimensions remain refused. Copies and spills transfer
-operand roles without turning ordinary numeric values into registry indices.
+unresolved stride/selector interpretations and unsupported dimensions remain refused.
+Copies and spills transfer operand roles without turning ordinary numeric values into
+registry indices.
 
 The console size fields are 16 bits, matching the sampled programs' 16-bit width mask and
 height extract and the layout documented by VIctory-mirror
@@ -1095,6 +1106,35 @@ modules validate with `spirv-val`; the fp16 synthetic-exporter total remains 68 
 pairs. The final sample process peaks at 62352 KiB RSS (including validator children),
 measured with `getrusage(RUSAGE_CHILDREN)`; GPU/driver memory and execution remain unmeasured.
 No extra GPU records, persistent cache or uploaded descriptor copy is introduced.
+
+**Standalone size-query compatibility (full corpus).** Comparing program identities on
+`9068a30` and `7fc3e9d` finds 20 lost programs (16 PS, one CS, three VS), alongside
+15 gains (11 mesh, four VS). The net VS gain of one hid three losses. The lost PS query
+T# dimensions/mips without an image operand on the queried load; the CS and three VS
+query V# `NUM_RECORDS` without a buffer operand. The baseline already reconstructed
+these reads through `texture_words` and `num_records`, guarded by the view-record kind.
+Requiring an operand role for these standalone queries unnecessarily removed that path.
+
+Allowing these existing metadata interpretations without an operand role recovers all
+20 losses. Bit-demand checks still reject opaque fields, known incompatible roles still
+refuse, and buffer stride/selectors still require a buffer operand. Synthetic tests cover
+standalone counts, constant/dynamic texture queries, the metadata guards and opaque-field
+refusals. There is no allocation or persistent metadata change.
+
+All 19,101 local `.dxbc` files were processed sequentially under `nice -n 19`, at most
+600 files per batch, with a 32-lane host subgroup. The three binaries use the same stage
+translation pipeline; every successful module passes `spirv-val --target-env vulkan1.2`.
+The fixed program set contains every success of both comparison versions:
+
+| Stage | Main `9068a30` | `7fc3e9d` | Fixed |
+|---|---:|---:|---:|
+| CS | 724 | 723 | 724 |
+| Mesh | 5866 | 5877 | 5877 |
+| PS | 3847 | 3831 | 3847 |
+| VS | 1113 | 1114 | 1117 |
+| Total | 11550 | 11545 | 11565 |
+
+These are standalone translation/validation counts; device execution was not run.
 
 **View table.** At submit the backend appends, for each registry entry not yet materialized,
 a 32-byte record `{u32 kind, u32 format, u64 address, u32 size or width/height, u32

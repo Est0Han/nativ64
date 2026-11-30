@@ -5200,6 +5200,25 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_size_only_buffer_query_reads_the_guarded_bound_range() {
+        // A buffer length query has no memory instruction consuming its V#.
+        let program = |used: &[&'static str]| {
+            let mut lines = vec!["s_mov_b32 s9, 0", "s_load_dwordx4 s[0:3], s[8:9], 0x0"];
+            lines.extend_from_slice(used);
+            lines.push("exp pos0, v4, v4, v4, v4 done");
+            vs_with(&lines, one_table)
+        };
+        let query = translate_full(
+            &program(&["s_lshr_b32 s10, s2, 4", "v_mov_b32 v4, s10"]),
+            None,
+        );
+        let unused = translate_full(&program(&["v_mov_b32 v4, 0"]), None);
+        // num_records reads kind, size and stride, then rounds up size / stride.
+        assert!(count_op(&query.words, 61) >= count_op(&unused.words, 61) + 3);
+        assert!(count_op(&query.words, 134) >= 1); // OpUDiv
+    }
+
+    #[test]
     fn size_words_of_a_loaded_texture_come_from_its_view_record() {
         let program = |used: &[&'static str]| {
             let mut then = vec!["s_mov_b32 s9, 0", "s_load_dwordx8 s[0:7], s[8:9], 0x0"];
@@ -5242,6 +5261,49 @@ pub(crate) mod stage {
         ]));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
+    fn a_size_only_texture_query_reads_guarded_view_metadata() {
+        // No image instruction consumes this T#: GetDimensions can stand alone.
+        let program = |used: &[&'static str], dynamic: bool| {
+            let mut pre = vec!["s_mov_b32 s9, 0"];
+            if dynamic {
+                pre.extend(["s_lshl_b32 s10, s8, 5", "s_add_u32 s8, s8, s10"]);
+            }
+            pre.push("s_load_dwordx8 s[0:7], s[8:9], 0x20");
+            ps_tables(&ps_after(&pre, used))
+        };
+        for dynamic in [false, true] {
+            let query = translate_full(
+                &program(
+                    &[
+                        "s_lshr_b32 s10, s1, 30",
+                        "s_lshl_b32 s11, s2, 2",
+                        "s_bfe_u32 s12, s3, 0x4000c",
+                        "v_mov_b32 v4, s10",
+                        "v_mov_b32 v5, s11",
+                        "v_mov_b32 v6, s12",
+                    ],
+                    dynamic,
+                ),
+                None,
+            );
+            let unused = translate_full(&program(&[], dynamic), None);
+            // Image-kind guard plus words 1..3; no sampled/storage image binding.
+            assert!(count_op(&query.words, 61) >= count_op(&unused.words, 61) + 4);
+            assert_eq!(count_op(&query.words, 25), 0); // OpTypeImage
+            assert!(count_op(&query.words, 169) >= count_op(&unused.words, 169) + 3);
+        }
+        for used in [
+            "s_mov_b32 s10, s0",
+            "s_bfe_u32 s10, s1, 0x90014",
+            "s_and_b32 s10, s3, 0xfff",
+            "s_and_b32 s10, s4, 0x1fff",
+        ] {
+            let (_, op) = refused(&program(&[used, "v_mov_b32 v4, s10"], true));
+            assert!(op.contains("used as numbers"), "{op}");
+        }
     }
 
     #[test]
@@ -5364,13 +5426,13 @@ pub(crate) mod stage {
             &[
                 "s_mov_b32 s9, 0",
                 "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-                "s_lshr_b32 s10, s2, 4",
+                "s_bfe_u32 s10, s1, 0xe0010",
                 "v_mov_b32 v4, s10",
                 "exp pos0, v4, v4, v4, v4 done",
             ],
             one_table,
         ));
-        assert!(op.contains("word 2 (NUM_RECORDS)"), "{op}");
+        assert!(op.contains("word 1 (STRIDE)"), "{op}");
         assert!(op.contains("descriptor kind not proven"), "{op}");
         // A numeric word cannot replace the opaque index of a descriptor operand.
         let (_, op) = refused(&vs_with(

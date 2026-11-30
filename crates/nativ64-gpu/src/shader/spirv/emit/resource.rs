@@ -362,16 +362,19 @@ fn descriptor_roles(
 /// Bits backed by the view record, not by the opaque heap tag/index. Layout facts:
 /// VIctory-mirror `emit/mod.rs` documents the console's 16-bit image dimensions;
 /// xcl-mirror `gpu/desc.rs` describes the V# stride and generic GFX10 T# fields.
-/// Numeric image reads require an image operand use. A four-word load needs a
-/// proven buffer use, since the same load width also fits a sampler.
+/// Eight-word table loads use the T# metadata path even for size-only queries,
+/// which need no image operand. The metadata reader checks the view's image kind.
+/// Bound-range counts likewise retain their guarded metadata path without a buffer
+/// operand. An incompatible operand role still refuses the read. Buffer stride and
+/// selectors require a proven buffer use, since a four-word load also fits a sampler.
 fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
     match (width, word, role) {
-        (8, 1, 2) => 0xc000_0000, // WIDTH low two bits
-        (8, 2, 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
-        (8, 3, 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
-        (4, 1, 1) => 0x3fff_0000, // STRIDE
-        (4, 2, 1) => u32::MAX,    // NUM_RECORDS
-        (4, 3, 1) => 0x0000_0fff, // DST_SEL
+        (8, 1, 0 | 2) => 0xc000_0000, // WIDTH low two bits
+        (8, 2, 0 | 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
+        (8, 3, 0 | 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
+        (4, 1, 1) => 0x3fff_0000,     // STRIDE
+        (4, 2, 0 | 1) => u32::MAX,    // NUM_RECORDS
+        (4, 3, 1) => 0x0000_0fff,     // DST_SEL
         _ => 0,
     }
 }
