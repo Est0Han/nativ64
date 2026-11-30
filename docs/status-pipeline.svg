@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="858" viewBox="0 0 800 858" role="img" aria-label="nativ64 pipeline status">
+<title>nativ64 pipeline status</title>
+<style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif}.bg{fill:#ffffff}.box{fill:#f6f8fa;stroke:#d0d7de}.fg{fill:#1f2328}.mute{fill:#59636e}.track{fill:#d8dee4}.fill{fill:#1a7f37}.arrow{fill:#8c959f}@media (prefers-color-scheme:dark){.bg{fill:#161b22}.box{fill:#0d1117;stroke:#30363d}.fg{fill:#e6edf3}.mute{fill:#9198a1}.track{fill:#30363d}.fill{fill:#3fb950}.arrow{fill:#6e7681}}</style>
+<rect width="800" height="858" rx="12" class="bg"/>
+<text x="24" y="40" class="fg" font-size="20" font-weight="700">nativ64 pipeline status</text>
+<rect x="24" y="64" width="752" height="70" rx="8" class="box"/>
+<text x="40" y="90" class="fg" font-size="15" font-weight="700">Game code</text>
+<text x="40" y="118" class="fg" font-size="13">Runs natively on Linux x86-64 (PE loader, SEH, threads)</text>
+<path d="M393.0 140H407.0L400.0 151Z" class="arrow"/>
+<rect x="24" y="158" width="752" height="104" rx="8" class="box"/>
+<text x="40" y="184" class="fg" font-size="15" font-weight="700">Host APIs</text>
+<text x="40" y="220" class="fg" font-size="13">functions implemented</text>
+<text x="760" y="220" class="mute" font-size="12" text-anchor="end">476 / 697   <tspan class="fg" font-weight="700">68.3%</tspan></text>
+<rect x="40" y="227" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="227" width="491.7" height="8" rx="4" class="fill"/>
+<text x="40" y="248" class="mute" font-size="12">Snapshot of ddbb2f7 (historical)</text>
+<path d="M393.0 268H407.0L400.0 279Z" class="arrow"/>
+<rect x="24" y="286" width="752" height="70" rx="8" class="box"/>
+<text x="40" y="312" class="fg" font-size="15" font-weight="700">Direct3D 12 to Vulkan 1.3</text>
+<text x="40" y="340" class="fg" font-size="13">Own backend, no translation layer</text>
+<path d="M393.0 362H407.0L400.0 373Z" class="arrow"/>
+<rect x="24" y="380" width="752" height="224" rx="8" class="box"/>
+<text x="40" y="406" class="fg" font-size="15" font-weight="700">Shaders (RDNA2 to SPIR-V, validated by spirv-val)</text>
+<text x="40" y="442" class="fg" font-size="13">compute</text>
+<text x="760" y="442" class="mute" font-size="12" text-anchor="end">745 / 2,718   <tspan class="fg" font-weight="700">27.4%</tspan></text>
+<rect x="40" y="449" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="449" width="197.4" height="8" rx="4" class="fill"/>
+<text x="40" y="476" class="fg" font-size="13">mesh</text>
+<text x="760" y="476" class="mute" font-size="12" text-anchor="end">5,866 / 6,681   <tspan class="fg" font-weight="700">87.8%</tspan></text>
+<rect x="40" y="483" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="483" width="632.2" height="8" rx="4" class="fill"/>
+<text x="40" y="510" class="fg" font-size="13">pixel</text>
+<text x="760" y="510" class="mute" font-size="12" text-anchor="end">3,847 / 8,517   <tspan class="fg" font-weight="700">45.2%</tspan></text>
+<rect x="40" y="517" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="517" width="325.2" height="8" rx="4" class="fill"/>
+<text x="40" y="544" class="fg" font-size="13">vertex</text>
+<text x="760" y="544" class="mute" font-size="12" text-anchor="end">1,113 / 1,150   <tspan class="fg" font-weight="700">96.8%</tspan></text>
+<rect x="40" y="551" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="551" width="696.8" height="8" rx="4" class="fill"/>
+<text x="40" y="584" class="fg" font-size="13" font-weight="700">all programs</text>
+<text x="760" y="584" class="mute" font-size="12" text-anchor="end">11,571 / 19,066   <tspan class="fg" font-weight="700">60.7%</tspan></text>
+<rect x="40" y="591" width="720" height="8" rx="4" class="track"/>
+<rect x="40" y="591" width="437.0" height="8" rx="4" class="fill"/>
+<path d="M393.0 610H407.0L400.0 621Z" class="arrow"/>
+<rect x="24" y="628" width="752" height="92" rx="8" class="box"/>
+<text x="40" y="654" class="fg" font-size="15" font-weight="700">Rendering verified against a reference</text>
+<text x="40" y="682" class="fg" font-size="13">Not measured yet</text>
+<text x="40" y="706" class="mute" font-size="12">spirv-val validity is not proof of correct rendering</text>
+<path d="M393.0 726H407.0L400.0 737Z" class="arrow"/>
+<rect x="24" y="744" width="752" height="70" rx="8" class="box"/>
+<text x="40" y="770" class="fg" font-size="15" font-weight="700">On screen</text>
+<text x="40" y="798" class="fg" font-size="13">Setup and legal screens, intro video, first 3D scene reached (renders black)</text>
+<text x="24" y="840" class="mute" font-size="11">2026-11-30 · revision 218d798 · figures: docs/status.json</text>
+</svg>

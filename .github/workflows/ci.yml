@@ -34,6 +34,7 @@ jobs:
         env:
           NATIV64_GPU: llvmpipe
       - run: python -I -m py_compile tools/*.py
+      - run: python -I -m unittest discover -s tools -p "test_*.py"
   tsan:
     runs-on: ubuntu-latest
     steps:
