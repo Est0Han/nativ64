@@ -163,9 +163,35 @@ pub(super) fn report(frame: u64, frames: u64) {
     }
     let m = crate::xmem::take_map_stats();
     line += &format!(
-        " map_calls={} map_pages={} map_runs={} map_consecutive={}",
-        m.calls, m.pages, m.runs, m.consecutive
+        " map_calls={} map_pages={} map_runs={} map_consecutive={} map_after={} map_continues={} \
+         alloc_1={} alloc_2_15={} alloc_16_255={} alloc_256={}",
+        m.calls,
+        m.pages,
+        m.runs,
+        m.consecutive,
+        m.after,
+        m.continues,
+        m.allocs[0],
+        m.allocs[1],
+        m.allocs[2],
+        m.allocs[3]
     );
+    eprintln!("{line}");
+    // pool ranges the GPU translated: all/contiguous in slot space
+    let a = crate::xmem::take_access_stats();
+    let mut line = format!("nativ64-profile: frame {frame} pool access:");
+    for (name, r) in [("sized", a.sized), ("open", a.open)] {
+        line += &format!(
+            " {name}={}/{} {name}_kb={}/{} {name}_distinct={}/{}",
+            r.accesses,
+            r.contiguous,
+            r.bytes >> 10,
+            r.contiguous_bytes >> 10,
+            r.distinct,
+            r.distinct_contiguous
+        );
+    }
+    line += &format!(" mixed={}", a.mixed);
     eprintln!("{line}");
 }
 

@@ -157,12 +157,137 @@ pub struct MapStats {
     pub pages: u64,
     pub runs: u64,
     pub consecutive: u64,
+    /// Calls whose address follows a page that views the pool, and those among them whose
+    /// first slot follows that page's slot inside one chunk (contiguity across calls).
+    pub after: u64,
+    pub continues: u64,
+    /// `XMemAllocatePhysicalPages` calls by page count: 1, 2 to 15, 16 to 255, more.
+    pub allocs: [u64; 4],
+}
+
+/// Slots of one chunk of the planned chunked import (256 MiB): a device range cannot cross it.
+const CHUNK_SLOTS: usize = 4096;
+
+/// What the GPU asked of pool memory since the last `take_access_stats`: ranges, and those
+/// whose pages view consecutive slots of one chunk.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct AccessStats {
+    /// Ranges of a known length (view records, vertex and index buffers).
+    pub sized: RangeStats,
+    /// Pointers of unknown length (root block): judged over the mapped pool pages from the
+    /// address to the end of its 256 KiB window, what an import covers today.
+    pub open: RangeStats,
+    /// Ranges starting in the pool with a page that does not view it.
+    pub mixed: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct RangeStats {
+    pub accesses: u64,
+    pub contiguous: u64,
+    pub bytes: u64,
+    pub contiguous_bytes: u64,
+    /// Distinct `(address, length)` ranges, and the contiguous ones among them.
+    pub distinct: u64,
+    pub distinct_contiguous: u64,
+}
+
+#[derive(Default)]
+struct Accesses {
+    stats: AccessStats,
+    seen: std::collections::HashSet<(usize, usize)>,
+}
+
+fn accesses() -> &'static Mutex<Accesses> {
+    static A: OnceLock<Mutex<Accesses>> = OnceLock::new();
+    A.get_or_init(Default::default)
+}
+
+/// Whether the pool pages of `at..end` view consecutive slots of one chunk; None when one of
+/// them does not view the pool.
+fn slot_contiguous(
+    views: &std::collections::HashMap<usize, usize>,
+    at: usize,
+    end: usize,
+) -> Option<bool> {
+    let first = at & !(PHYSICAL_PAGE - 1);
+    let base = *views.get(&first)?;
+    let mut contiguous = true;
+    for (i, a) in (first..end).step_by(PHYSICAL_PAGE).enumerate() {
+        let s = *views.get(&a)?;
+        contiguous &= s == base + i && s / CHUNK_SLOTS == base / CHUNK_SLOTS;
+    }
+    Some(contiguous)
+}
+
+/// Profile counter (`NATIV64_PROFILE`): the GPU translates `len` bytes at `at`; a `len` of 1
+/// is a pointer of unknown length. Ranges that do not start in the pool are ignored.
+pub fn note_gpu_access(at: usize, len: usize) {
+    const WINDOW: usize = 256 << 10;
+    let open = len <= 1;
+    let (end, found) = {
+        let p = pool().lock().unwrap_or_else(|e| e.into_inner());
+        let first = at & !(PHYSICAL_PAGE - 1);
+        if !p.views.contains_key(&first) {
+            return;
+        }
+        let end = if open {
+            let window_end = (at & !(WINDOW - 1)) + WINDOW;
+            (first..window_end)
+                .step_by(PHYSICAL_PAGE)
+                .find(|a| !p.views.contains_key(a))
+                .unwrap_or(window_end)
+        } else {
+            at.saturating_add(len)
+        };
+        (end, slot_contiguous(&p.views, at, end))
+    };
+    let mut a = accesses().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(contiguous) = found else {
+        a.stats.mixed += 1;
+        return;
+    };
+    let new = a.seen.insert((at, if open { 1 } else { len }));
+    let r = if open {
+        &mut a.stats.open
+    } else {
+        &mut a.stats.sized
+    };
+    let bytes = (end - at) as u64;
+    r.accesses += 1;
+    r.bytes += bytes;
+    r.distinct += u64::from(new);
+    if contiguous {
+        r.contiguous += 1;
+        r.contiguous_bytes += bytes;
+        r.distinct_contiguous += u64::from(new);
+    }
+}
+
+/// The access counters since the last call, reset.
+pub fn take_access_stats() -> AccessStats {
+    let mut a = accesses().lock().unwrap_or_else(|e| e.into_inner());
+    a.seen.clear();
+    std::mem::take(&mut a.stats)
 }
 
 static MAP_CALLS: AtomicU64 = AtomicU64::new(0);
 static MAP_PAGES: AtomicU64 = AtomicU64::new(0);
 static MAP_RUNS: AtomicU64 = AtomicU64::new(0);
 static MAP_CONSECUTIVE: AtomicU64 = AtomicU64::new(0);
+static MAP_AFTER: AtomicU64 = AtomicU64::new(0);
+static MAP_CONTINUES: AtomicU64 = AtomicU64::new(0);
+static ALLOCS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The bucket of `MapStats::allocs` for an allocation of `n` pages.
+fn alloc_bucket(n: usize) -> usize {
+    match n {
+        0..=1 => 0,
+        2..=15 => 1,
+        16..=255 => 2,
+        _ => 3,
+    }
+}
 
 /// The counters since the last call, reset.
 pub fn take_map_stats() -> MapStats {
@@ -171,6 +296,9 @@ pub fn take_map_stats() -> MapStats {
         pages: MAP_PAGES.swap(0, Ordering::Relaxed),
         runs: MAP_RUNS.swap(0, Ordering::Relaxed),
         consecutive: MAP_CONSECUTIVE.swap(0, Ordering::Relaxed),
+        after: MAP_AFTER.swap(0, Ordering::Relaxed),
+        continues: MAP_CONTINUES.swap(0, Ordering::Relaxed),
+        allocs: std::array::from_fn(|i| ALLOCS[i].swap(0, Ordering::Relaxed)),
     }
 }
 
@@ -219,6 +347,12 @@ fn map_physical(address: *mut c_void, n: usize, pages: *const usize) -> bool {
     MAP_RUNS.fetch_add(runs, Ordering::Relaxed);
     if runs == 1 {
         MAP_CONSECUTIVE.fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(&before) = p.views.get(&base.wrapping_sub(PHYSICAL_PAGE)) {
+        MAP_AFTER.fetch_add(1, Ordering::Relaxed);
+        if slots[0] == before + 1 && slots[0] / CHUNK_SLOTS == before / CHUNK_SLOTS {
+            MAP_CONTINUES.fetch_add(1, Ordering::Relaxed);
+        }
     }
     for (i, &s) in slots.iter().enumerate() {
         add_view(&mut p, base + i * PHYSICAL_PAGE, s);
@@ -552,6 +686,7 @@ fn take_physical_pages(n: usize) -> Option<Vec<usize>> {
         });
     }
     p.in_use += n;
+    ALLOCS[alloc_bucket(n)].fetch_add(1, Ordering::Relaxed);
     p.live.extend(pages.iter().copied());
     Some(pages)
 }
@@ -1124,6 +1259,26 @@ mod tests {
         assert_eq!(slot_runs(&[5, 6, 7]), 1);
         assert_eq!(slot_runs(&[5, 7, 8, 3]), 3);
         assert_eq!(slot_runs(&[6, 5]), 2);
+    }
+
+    #[test]
+    fn slot_contiguity_needs_consecutive_slots_of_one_chunk() {
+        let page = PHYSICAL_PAGE;
+        let views: std::collections::HashMap<usize, usize> = [
+            (0, 7),
+            (1, 8),
+            (2, 3),
+            (3, CHUNK_SLOTS - 1),
+            (4, CHUNK_SLOTS),
+        ]
+        .map(|(i, s)| (i * page, s))
+        .into();
+        assert_eq!(slot_contiguous(&views, 4, 2 * page), Some(true));
+        assert_eq!(slot_contiguous(&views, 0, 2 * page + 1), Some(false));
+        // consecutive slots, but in two chunks
+        assert_eq!(slot_contiguous(&views, 3 * page, 5 * page), Some(false));
+        assert_eq!(slot_contiguous(&views, 4 * page, 6 * page), None);
+        assert_eq!([1, 2, 16, 256].map(alloc_bucket), [0, 1, 2, 3]);
     }
 
     #[test]

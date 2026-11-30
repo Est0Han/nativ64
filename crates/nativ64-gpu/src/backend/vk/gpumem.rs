@@ -326,6 +326,9 @@ impl<'g> GpuMemory<'g> {
     /// of what is imported.
     pub fn translate(&mut self, va: u64, len: u64) -> Option<Mapped> {
         let (at, end) = bounds(va, len)?;
+        if profile::enabled() {
+            crate::xmem::note_gpu_access(at, end - at);
+        }
         if let Some(m) = self.hit(at, end) {
             return Some(m);
         }
