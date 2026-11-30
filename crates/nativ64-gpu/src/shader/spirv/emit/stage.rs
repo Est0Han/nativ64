@@ -317,6 +317,145 @@ impl<'a> Tr<'a> {
         r
     }
 
+    /// AMD RDNA2 ISA §12.13.1: all three non-quad modes retain the group of 32.
+    /// Run the shuffle in converged flow, zero disabled sources, and preserve disabled
+    /// destinations through the normal instruction guard. Never shuffle an absent lane.
+    pub(super) fn ds_swizzle(
+        &mut self,
+        x: u32,
+        offset: u16,
+        active: Option<u32>,
+        exchange: bool,
+    ) -> R<u32> {
+        let id = if exchange {
+            let tu = self.g.t_u32();
+            match self.stage {
+                Some(_) => self.load_builtin(BuiltIn::LocalInvocationIndex, tu),
+                None => self.local_index(),
+            }
+        } else {
+            self.subgroup_id()
+        };
+        let mask31 = self.g.k(31);
+        let lane = self.g.ibin(IBin::And, id, mask31);
+        let off = u32::from(offset);
+        let source = if off >= 0xe000 {
+            let reverse = self.g.iun(super::IUn::BitRev, lane);
+            let shift = self.g.k(27 + (off & 31).count_ones());
+            // A shift by 32 is undefined in SPIR-V. The all-bits mask is the identity.
+            if off & 31 == 31 {
+                lane
+            } else {
+                let reverse = self.g.ibin(IBin::Shr, reverse, shift);
+                let mask = self.g.k(off & 31);
+                let keep = self.g.ibin(IBin::And, lane, mask);
+                self.g.ibin(IBin::Or, reverse, keep)
+            }
+        } else if off >= 0xc000 {
+            let amount = (off >> 5) & 31;
+            let amount = if off & 0x400 != 0 {
+                32 - amount
+            } else {
+                amount
+            };
+            let amount = self.g.k(amount);
+            let rotated = self.g.ibin(IBin::Add, lane, amount);
+            let keep_mask = self.g.k(off & 31);
+            let move_mask = self.g.k(31 & !off);
+            let keep = self.g.ibin(IBin::And, lane, keep_mask);
+            let moved = self.g.ibin(IBin::And, rotated, move_mask);
+            self.g.ibin(IBin::Or, keep, moved)
+        } else if off & 0x8000 != 0 {
+            let three = self.g.k(3);
+            let one = self.g.k(1);
+            let quad_lane = self.g.ibin(IBin::And, lane, three);
+            let shift = self.g.ibin(IBin::Shl, quad_lane, one);
+            let packed = self.g.k(off & 255);
+            let selection = self.g.ibin(IBin::Shr, packed, shift);
+            let selection = self.g.ibin(IBin::And, selection, three);
+            let upper = self.g.k(28);
+            let quad = self.g.ibin(IBin::And, lane, upper);
+            self.g.ibin(IBin::Or, quad, selection)
+        } else {
+            let and = self.g.k(off & 31);
+            let or = self.g.k((off >> 5) & 31);
+            let xor = self.g.k((off >> 10) & 31);
+            let v = self.g.ibin(IBin::And, lane, and);
+            let v = self.g.ibin(IBin::Or, v, or);
+            self.g.ibin(IBin::Xor, v, xor)
+        };
+        let upper_mask = self.g.k(!31);
+        let group = self.g.ibin(IBin::And, id, upper_mask);
+        let target = self.g.ibin(IBin::Or, group, source);
+        if exchange {
+            return self.exchange_swizzle(x, id, target, active);
+        }
+        let running = self.g.kb(true);
+        let present = self.g.ballot(running);
+        let tb = self.g.t_bool();
+        let scope = self.g.k(3);
+        let valid = self.g.op(
+            Op::GroupNonUniformBallotBitExtract,
+            tb,
+            &[scope, present, target],
+        );
+        let safe = self.g.select(valid, target, id);
+        let zero = self.g.k(0);
+        let x = match active {
+            Some(pred) => self.g.select(pred, x, zero),
+            None => x,
+        };
+        let result = self.g.shuffle(x, safe);
+        Ok(self.g.select(valid, result, zero))
+    }
+
+    /// One dword per local invocation, bounded by the workgroup size and reused only
+    /// after every reader retires. No subgroup lane ordering is assumed.
+    fn exchange_swizzle(&mut self, x: u32, index: u32, target: u32, active: Option<u32>) -> R<u32> {
+        let lanes = match self.stage.as_ref().map(|s| s.io) {
+            Some(StageIo::Compute(c)) => c.group.iter().product(),
+            Some(StageIo::Mesh(m)) => m.group_lanes,
+            Some(_) => return bad("a DS console-lane exchange outside compute or mesh"),
+            None => self.wave_lanes.ok_or_else(|| {
+                SpirvError::Malformed("a DS console-lane exchange in a probe of one lane".into())
+            })?,
+        };
+        let tu = self.g.t_u32();
+        let size = self.g.k(lanes);
+        let array = match self.swizzle_exchange {
+            Some(v) => v,
+            None => {
+                let arr = self.g.m.global(Op::TypeArray, None, &[tu, size]);
+                let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
+                let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
+                self.g.m.name(v, "ds_swizzle_sources");
+                match self.stage.as_mut() {
+                    Some(s) => s.vars.push(v),
+                    None => self.extra_iface.push(v),
+                }
+                self.swizzle_exchange = Some(v);
+                v
+            }
+        };
+        let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
+        let at = self.g.op(Op::AccessChain, ptr, &[array, index]);
+        let zero = self.g.k(0);
+        let x = match active {
+            Some(pred) => self.g.select(pred, x, zero),
+            None => x,
+        };
+        self.g.store(at, x);
+        let (wg, sem) = (self.g.k(2), self.g.k(0x108));
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        let present = self.g.icmp(super::ICmp::ULt, target, size);
+        let safe = self.g.select(present, target, index);
+        let source = self.g.op(Op::AccessChain, ptr, &[array, safe]);
+        let value = self.g.load(tu, source);
+        let value = self.g.select(present, value, zero);
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        Ok(value)
+    }
+
     /// DPP16 row_shr reads lane r-N of each row; choose an active in-range shuffle
     /// index even at the boundary, then apply BOUND_CTRL to that destination.
     pub(super) fn row_shift(&mut self, x: u32, old: u32, amount: u8, zero: bool) -> R<u32> {

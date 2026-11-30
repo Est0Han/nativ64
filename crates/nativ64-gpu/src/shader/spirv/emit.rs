@@ -619,6 +619,8 @@ struct Tr<'a> {
     exchange_vars: Option<[u32; 2]>,
     /// Two dwords per console wave, reused after the exchange retirement barrier.
     mask_exchange: Option<u32>,
+    /// One source dword per workgroup invocation for DS console-lane addressing.
+    swizzle_exchange: Option<u32>,
     /// `SubgroupLocalInvocationId`, created on first use, and the interface variables the
     /// emitter itself adds.
     sg_id: Option<u32>,
@@ -825,6 +827,7 @@ fn build<'a>(
         leaves,
         exchange_vars: None,
         mask_exchange: None,
+        swizzle_exchange: None,
         sg_id: None,
         local_id: None,
         wave_lanes: lanes,
@@ -1177,7 +1180,13 @@ impl Tr<'_> {
                 let Some(&Opd::V(x)) = srcs.first().and_then(|s| s.first()) else {
                     return bad("a quad operation on something that is not a dword");
                 };
-                let r = Opd::V(self.quad_perm(x, sel));
+                let value = if i.instr.name() == "ds_swizzle_b32" {
+                    let active = self.exec_pred(b, k, i)?;
+                    self.ds_swizzle(x, i.instr.mem.offset as u16, active, false)?
+                } else {
+                    self.quad_perm(x, sel)
+                };
+                let r = Opd::V(value);
                 if i.instr.dpp.is_some() {
                     // the table runs the instruction on the permuted source
                     srcs[0][0] = r;
@@ -1191,6 +1200,18 @@ impl Tr<'_> {
                 _ => None,
             };
             match lane_use {
+                Some(LaneUse::Swizzle { offset }) => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a DS swizzle of something that is not a dword");
+                    };
+                    let active = self.exec_pred(b, k, i)?;
+                    wave = Wave::Result(Opd::V(self.ds_swizzle(
+                        x,
+                        offset,
+                        active,
+                        self.s.exchange.contains(&i.instr.at),
+                    )?));
+                }
                 Some(LaneUse::RowShift { amount, zero }) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a DPP row shift of something that is not a dword");

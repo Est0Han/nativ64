@@ -754,6 +754,8 @@ pub fn host_composes_waves(rec: &Record) -> bool {
 /// every such operation can be exchanged between the halves; the result is then the offsets to
 /// exchange (`Structured::exchange`), empty otherwise. Else a narrower subgroup misses lanes;
 /// a wider one mixes independent console waves. Stage entry points use `refuse_stage_wave`.
+/// Numeric mask data and non-quad DS addressing additionally require a converged
+/// workgroup exchange in compute/mesh, including when subgroup and wave widths match.
 pub fn refuse_wave(
     func: &ir::Func,
     st: &structure::Structured,
@@ -772,6 +774,18 @@ pub fn refuse_wave(
             op: format!(
                 "a DPP row shift needs subgroups of at least 16 lanes, got {subgroup_size}"
             ),
+        }));
+    }
+    if subgroup_size < 32
+        && st
+            .masks
+            .lanes
+            .values()
+            .any(|u| matches!(u, structure::LaneUse::Swizzle { .. }))
+    {
+        return Err(SpirvError::Unsupported(spirv::Unsupported {
+            chunk: 7,
+            op: format!("ds_swizzle_b32 across quads needs subgroups of at least 32 lanes, got {subgroup_size}"),
         }));
     }
     let console = if host_composed {

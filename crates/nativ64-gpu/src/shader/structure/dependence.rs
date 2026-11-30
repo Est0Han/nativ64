@@ -69,7 +69,8 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::SlotWrite { .. }
         | LaneUse::SlotRead { .. }
         | LaneUse::LaneIndex { .. }
-        | LaneUse::Quad { .. } => None,
+        | LaneUse::Quad { .. }
+        | LaneUse::Swizzle { .. } => None,
         // only feeds the section's results, which are classified below
         LaneUse::WaveSkip => None,
         LaneUse::MaskWord { .. } => Some("a mask dword copied to a VGPR"),
@@ -276,7 +277,7 @@ pub fn wave_dependence(f: &Func, s: &Structured) -> Option<WaveDependence> {
     dependences(f, s, None).next().map(|(d, _)| d)
 }
 
-/// Numeric mask words/indices use console lane order.
+/// Numeric mask words/indices and non-quad DS addressing use console lane order.
 /// Even equal subgroup widths do not prove Vulkan's local-index-to-subgroup mapping.
 /// Compute and mesh therefore exchange these values in converged workgroup flow.
 pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, WaveDependence> {
@@ -286,7 +287,7 @@ pub fn console_exchanges(f: &Func, s: &Structured) -> Result<HashSet<usize>, Wav
         for i in &blk.insts {
             if matches!(
                 s.masks.lanes.get(&i.instr.at),
-                Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. })
+                Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. } | LaneUse::Swizzle { .. })
             ) {
                 if !flow[b] {
                     return Err(WaveDependence {

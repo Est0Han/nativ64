@@ -39,6 +39,8 @@ pub enum LaneUse {
     /// `ds_swizzle_b32` in quad mode, or a DPP `quad_perm` / `dpp8` that stays in the quad of
     /// 4 lanes: lane `k` of each quad reads the source of lane `sel[k]`.
     Quad { sel: [u8; 4] },
+    /// A DS swizzle within each group of 32 (bitmask, rotate or FFT mode).
+    Swizzle { offset: u16 },
     /// `s_bcnt1_i32` of a lane mask: the number of invocations (of the host's active set)
     /// whose bit is set.
     BallotCount,
@@ -198,6 +200,14 @@ fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.
 pub(super) fn mask_use_refusal(f: &Func, m: &Masks, i: &Inst) -> Option<String> {
     let name = i.instr.name();
+    if name == "ds_swizzle_b32" {
+        let reason = if i.instr.mem.gds {
+            "GDS mode is not supported"
+        } else {
+            "source lanes under per-lane control flow are not proved"
+        };
+        return Some(format!("{name} ({reason})"));
+    }
     if i.instr.dpp.is_some() || !i.srcs.iter().flatten().any(|s| m.is_mask_src(s)) {
         return None;
     }
@@ -236,6 +246,9 @@ fn quad_sel(i: &crate::shader::gfx10::Instr) -> Option<[u8; 4]> {
     let pick = |ctrl: u32| [0, 1, 2, 3].map(|k| (ctrl >> (2 * k) & 3) as u8);
     if i.name() == "ds_swizzle_b32" {
         let off = i.mem.offset as u32 & 0xffff;
+        if i.mem.gds || off >= 0xc000 {
+            return None;
+        }
         if off & 0x8000 != 0 {
             return Some(pick(off));
         }
@@ -691,6 +704,11 @@ pub(super) fn lane_use(
     if let Some(sel) = quad_sel(i) {
         return Some(LaneUse::Quad { sel });
     }
+    if n == "ds_swizzle_b32" {
+        return (!i.mem.gds).then_some(LaneUse::Swizzle {
+            offset: i.mem.offset as u16,
+        });
+    }
     if let Some(d) = i.dpp {
         let whole = |s: Src| match s {
             Src::Const(c) => c == u32::MAX,
@@ -880,8 +898,12 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
             if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
                 if matches!(
                     u,
-                    LaneUse::RowShift { .. } | LaneUse::MaskFirst | LaneUse::MaskWord { .. }
-                ) {
+                    LaneUse::RowShift { .. }
+                        | LaneUse::MaskFirst
+                        | LaneUse::MaskWord { .. }
+                        | LaneUse::Swizzle { .. }
+                ) || (inst.instr.name() == "ds_swizzle_b32" && matches!(u, LaneUse::Quad { .. }))
+                {
                     let (divergent, looping) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
                     if divergent.contains(&b) || looping.contains(&b) {

@@ -944,6 +944,32 @@ c10381be	s_mov_b32 s1, -1
 021485be	[w64] s_ff1_i32_b64 s5, s[2:3]
 6a02027e	[w64] v_mov_b32 v1, vcc_lo
 6b02027e	[w64] v_mov_b32 v1, vcc_hi
+1f40d4d800000001	ds_swizzle_b32 v1, v0 offset:16415
+1f40d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:16415
+1000d4d800000001	ds_swizzle_b32 v1, v0 offset:16
+1000d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:16
+c003d4d800000001	ds_swizzle_b32 v1, v0 offset:960
+c003d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:960
+20c0d4d800000001	ds_swizzle_b32 v1, v0 offset:49184
+20c0d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:49184
+20c4d4d800000001	ds_swizzle_b32 v1, v0 offset:50208
+20c4d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:50208
+21c0d4d800000001	ds_swizzle_b32 v1, v0 offset:49185
+21c0d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:49185
+21c4d4d800000001	ds_swizzle_b32 v1, v0 offset:50209
+21c4d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:50209
+21d8d4d800000001	ds_swizzle_b32 v1, v0 offset:55329
+21d8d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:55329
+00e0d4d800000001	ds_swizzle_b32 v1, v0 offset:57344
+00e0d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:57344
+10e0d4d800000001	ds_swizzle_b32 v1, v0 offset:57360
+10e0d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:57360
+1fe0d4d800000001	ds_swizzle_b32 v1, v0 offset:57375
+1fe0d4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:57375
+f0ffd4d800000001	ds_swizzle_b32 v1, v0 offset:65520
+f0ffd4d800000001	[w64] ds_swizzle_b32 v1, v0 offset:65520
+020085bf	s_cbranch_scc1 2
+6b02067e	[w64] v_mov_b32 v3, vcc_hi
 080906bf	s_cmp_eq_u32 s8, s9
 c1808285	[w64] s_cselect_b64 s[2:3], -1, 0
 800382be	s_mov_b32 s2, 0

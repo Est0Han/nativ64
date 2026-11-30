@@ -793,6 +793,25 @@ retirement of readers. Storage is bounded at `8 * ceil(workgroup_lanes / wave_wi
 reused between mask exchanges; there is no CPU allocation or upload. This is a static
 storage bound, not a GPU memory measurement. Device execution remains to be checked.
 
+**DS swizzles.** Offsets below `0x8000` apply the encoded five-bit AND, OR and XOR
+masks inside each group of 32. `0x8000..0xbfff` permutes quads. `0xc000..0xdfff`
+rotates inside each group of 32, preserving the bits selected by offset[4:0]; direction
+is bit 10 and amount is bits 9:5. `0xe000..0xffff` is FFT mode. Higher unused bits in
+these modes do not select a quad permutation (AMD RDNA2 ISA, §12.13.1). Rotations
+follow the pseudocode rather than the contradictory mask=1 worked examples, supported
+by [published RDNA2 measurements](https://github.com/Marvisak/VIctory/pull/606#issuecomment-7123795961)
+(facts only, no reference implementation copied).
+
+New non-quad swizzles require subgroups of at least 32 and converged per-lane flow.
+Graphics use subgroup shuffles; disabled or absent sources yield zero and EXEC-disabled
+destinations keep their previous value. Compute/mesh use local-index addressing and
+a workgroup exchange in a block every invocation runs once, including at equal widths.
+Its reusable array holds one source dword per invocation (`4 * workgroup_lanes` bytes,
+at most 4096 bytes), with a barrier after stores and after readers retire. These are
+static storage bounds; no GPU memory or performance measurement was made. GDS and
+unproved control flow remain specific refusals. Tests use synthetic instruction lists,
+ISA examples and numeric offsets assembled by LLVM, never shader data.
+
 A wave32 program is under the same rule on subgroups below 32 (lavapipe 8, some Intel
 stages). The probe modules of the tests (`translate`, `translate_wave`) are not subject to it.
 
