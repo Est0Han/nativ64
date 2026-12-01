@@ -315,12 +315,21 @@ impl PassMap {
     }
 }
 
-/// Whether the page at `page` is mapped. A descriptor heap is not always title memory, so the
-/// memory table of the title cannot tell.
-fn mapped(page: u64) -> bool {
-    let mut v = 0u8;
-    // SAFETY: `mincore` only reports on the page, whatever its address.
-    unsafe { libc::mincore(page as *mut libc::c_void, 1, &mut v) == 0 }
+/// Whether the page at `page` can be read. A descriptor heap is not always title memory, so
+/// the memory table of the title cannot tell, and a reserved page is mapped without access:
+/// the kernel copies one byte and fails instead of faulting.
+fn readable(page: u64) -> bool {
+    let mut byte = 0u8;
+    let local = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    let remote = libc::iovec {
+        iov_base: page as *mut libc::c_void,
+        iov_len: 1,
+    };
+    // SAFETY: the kernel writes at most the one byte of `byte` and only checks `remote`.
+    unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) == 1 }
 }
 
 fn is_work(c: &Command) -> bool {
@@ -437,7 +446,7 @@ impl VkBackend<'_> {
         // Descriptors are 32 bytes at a 32 byte alignment: none straddles a page.
         let mut read = |at: u64| {
             let page = at & !4095;
-            let ok = *pages.entry(page).or_insert_with(|| mapped(page));
+            let ok = *pages.entry(page).or_insert_with(|| readable(page));
             ok.then(|| view(at)).flatten()
         };
         match &pd.root {
@@ -1230,10 +1239,18 @@ mod tests {
     }
 
     #[test]
-    fn host_pages_are_mapped_and_wild_ones_are_not() {
+    fn only_readable_pages_are_read() {
         let b = Box::new([0u8; 32]);
-        assert!(mapped(b.as_ptr() as u64 & !4095));
-        assert!(!mapped(0x1000));
+        assert!(readable(b.as_ptr() as u64 & !4095));
+        assert!(!readable(0x1000));
+        // SAFETY: a new anonymous page without access, unmapped before the end.
+        unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            let p = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_NONE, flags, -1, 0);
+            assert_ne!(p, libc::MAP_FAILED);
+            assert!(!readable(p as u64));
+            libc::munmap(p, 4096);
+        }
     }
 
     #[test]
