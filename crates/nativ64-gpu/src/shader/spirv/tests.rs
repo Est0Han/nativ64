@@ -7558,6 +7558,111 @@ pub(crate) mod stage {
         )
     }
 
+    fn buffer_cmpswap_values(compare: u32, ret: bool, bounded: bool) -> ParsedShader {
+        let mut lines: Vec<String> = CS_BUFFER.iter().map(|s| s.to_string()).collect();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0".into(),
+            "v_mov_b32 v2, 0xffffffff".into(),
+            "buffer_store_dword v2, v1, s[12:15], 0 offen".into(),
+            "s_waitcnt vmcnt(0)".into(),
+            "v_mov_b32 v2, 0x7".into(),
+            format!("v_mov_b32 v3, {compare:#x}"),
+            if bounded {
+                "s_mov_b32 s14, 128"
+            } else {
+                "s_mov_b32 s14, -1"
+            }
+            .into(),
+            format!(
+                "buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen{}",
+                if ret { " glc" } else { "" }
+            ),
+            "s_waitcnt vmcnt(0)".into(),
+            "s_mov_b32 s14, -1".into(),
+            "buffer_load_dword v3, v1, s[12:15], 0 offen".into(),
+            "s_waitcnt vmcnt(0)".into(),
+            "buffer_store_dword v2, v1, s[12:15], 0 offen offset:256".into(),
+            "buffer_store_dword v3, v1, s[12:15], 0 offen offset:512".into(),
+        ]);
+        cs_blob(
+            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            &CsSpec::new(4 << 1, [64, 1, 1]),
+        )
+    }
+
+    #[test]
+    fn buffer_atomic_cmpswap_fixtures_validate() {
+        for compare in [0xffff_ffff, 7] {
+            for ret in [false, true] {
+                let t =
+                    io::translate_stage(&buffer_cmpswap_values(compare, ret, false), &[], None, 32)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                validate(&t.words);
+                assert_eq!(count_op(&t.words, 230), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_buffer_atomic_cmpswap_match_and_mismatch() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for compare in [0xffff_ffff, 7] {
+            for ret in [false, true] {
+                let t =
+                    io::translate_stage(&buffer_cmpswap_values(compare, ret, false), &[], None, 32)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                validate(&t.words);
+                let (out, _) = g
+                    .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 192)
+                    .unwrap();
+                for lane in 0..64 {
+                    assert_eq!(out[64 + lane], if ret { 0xffff_ffff } else { 7 });
+                    assert_eq!(
+                        out[128 + lane],
+                        if compare == 0xffff_ffff {
+                            7
+                        } else {
+                            0xffff_ffff
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_buffer_atomic_cmpswap_out_of_range() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for compare in [0xffff_ffff, 7] {
+            for ret in [false, true] {
+                let t =
+                    io::translate_stage(&buffer_cmpswap_values(compare, ret, true), &[], None, 32)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                validate(&t.words);
+                let (out, _) = g
+                    .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 192)
+                    .unwrap();
+                for lane in 0..64 {
+                    let valid = lane < 32;
+                    let old = if valid { 0xffff_ffff } else { 0 };
+                    let expected = if valid && compare == 0xffff_ffff {
+                        7
+                    } else {
+                        0xffff_ffff
+                    };
+                    assert_eq!(
+                        out[64 + lane],
+                        if ret { old } else { 7 },
+                        "return lane {lane}"
+                    );
+                    assert_eq!(out[128 + lane], expected, "memory lane {lane}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn buffer_atomic_umin_numeric_fixtures_validate() {
         for (initial, data) in [(0xffff_ffff, 7), (7, 0xffff_ffff)] {

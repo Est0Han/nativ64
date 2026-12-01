@@ -1305,3 +1305,7 @@ f9ff89bf	s_cbranch_execnz 65529
 080150f101046000	image_gather4_l_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
 92040cb0	s_movk_i32 s12, 0x492
 92840cb0	s_movk_i32 s12, 0x8492
+c102067e	v_mov_b32 v3, 0xffffffff
+8702067e	v_mov_b32 v3, 0x7
+0010c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen
+0050c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen glc
