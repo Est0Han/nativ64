@@ -953,13 +953,14 @@ fn exec_word_whole(f: &Func, s: Src) -> bool {
 /// `v` is the entry value of an EXEC word, possibly saved to and restored from scalar registers
 /// by moves and `s_*_saveexec` (the shape of a reconverging lane-wise branch). Phis, loops and
 /// every other definition are not followed.
-fn restored_entry_exec(f: &Func, v: Val, depth: u8) -> bool {
+fn restored_entry_exec(f: &Func, v: Val, want: Reg, depth: u8) -> bool {
     if depth == 0 {
         return false;
     }
     let info = f.vals[v.0 as usize];
     match info.def {
-        ValDef::Arg => matches!(info.reg, Reg::ExecLo | Reg::ExecHi),
+        // the entry value of the very half being restored, not of the other one
+        ValDef::Arg => info.reg == want,
         ValDef::Inst { block, index } => {
             let inst = &f.blocks[block].insts[index];
             let n = inst.instr.name();
@@ -969,7 +970,7 @@ fn restored_entry_exec(f: &Func, v: Val, depth: u8) -> bool {
             let is_exec = |r: Reg| matches!(r, Reg::ExecLo | Reg::ExecHi);
             if matches!(n, "s_mov_b32" | "s_mov_b64") {
                 return match inst.srcs.first().and_then(|w| w.get(k)) {
-                    Some(Src::Val(u)) => restored_entry_exec(f, *u, depth - 1),
+                    Some(Src::Val(u)) => restored_entry_exec(f, *u, want, depth - 1),
                     _ => false,
                 };
             }
@@ -977,7 +978,7 @@ fn restored_entry_exec(f: &Func, v: Val, depth: u8) -> bool {
             if n.contains("saveexec") && !is_exec(inst.dsts[k].0) {
                 let words: Vec<_> = inst.imps.iter().filter(|(r, _)| is_exec(*r)).collect();
                 return match words.get(k) {
-                    Some((_, Src::Val(u))) => restored_entry_exec(f, *u, depth - 1),
+                    Some((_, Src::Val(u))) => restored_entry_exec(f, *u, want, depth - 1),
                     _ => false,
                 };
             }
@@ -996,9 +997,9 @@ fn exec_whole(f: &Func, inst: &Inst) -> bool {
         .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
         .collect();
     exec.len() == if f.wave32 { 1 } else { 2 }
-        && exec.iter().all(|(_, s)| match *s {
+        && exec.iter().all(|(r, s)| match *s {
             Src::Const(c) => c == u32::MAX,
-            Src::Val(v) => restored_entry_exec(f, v, 8),
+            Src::Val(v) => restored_entry_exec(f, v, *r, 8),
             _ => false,
         })
 }
