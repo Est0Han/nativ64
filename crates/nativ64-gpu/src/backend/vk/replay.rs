@@ -2855,6 +2855,65 @@ pub(super) mod tests {
         assert!(plain[..32].iter().all(|&v| v == 0xcd), "{:?}", &plain[..32]);
     }
 
+    /// A texture copy the CPU finishes, then a buffer copy over the middle of its row: the
+    /// row keeps the later bytes there and gets the texture's on both sides.
+    #[test]
+    fn a_later_write_over_part_of_a_readback_row_keeps_the_rest() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let mut plain = vec![0xcdu8; 1024];
+        let host = buffer(&mut plain);
+        let mut other = vec![0x11u8; 64];
+        let source = buffer(&mut other);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(colour),
+                view: crate::d3d12::descriptor::render_target_view(rtv(colour)),
+                color: [1.0, 0.0, 1.0, 0.0],
+                rects: vec![],
+            },
+            Command::CopyTextureRegion {
+                dst: CopyLocation::Footprint {
+                    resource: host,
+                    offset: 0,
+                    format: 28,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                x: 0,
+                y: 0,
+                z: 0,
+                src: CopyLocation::Subresource {
+                    resource: colour,
+                    index: 0,
+                },
+                source_box: Some([0, 0, 0, 8, 1, 1]),
+                flags: 0,
+            },
+            Command::CopyBufferRegion {
+                dst: host,
+                dst_offset: 8,
+                src: source,
+                src_offset: 0,
+                len: 16,
+            },
+        ]]);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        let texels = [255, 0, 255, 0].repeat(2);
+        assert_eq!(plain[..8], texels);
+        assert!(
+            plain[8..24].iter().all(|&v| v == 0x11),
+            "{:?}",
+            &plain[..32]
+        );
+        assert_eq!(plain[24..32], texels);
+        assert!(plain[32..].iter().all(|&v| v == 0xcd));
+    }
+
     /// Two textures copied side by side into one footprint of title memory: the GPU copies the
     /// colour one, the CPU finishes the R9G9B9E5 one after the submission. The GPU copy writes
     /// its rows only, so every row of the other is written out.

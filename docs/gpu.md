@@ -383,9 +383,11 @@ image holds (the 2-byte console depth held in 32-bit float is refused). Packed R
 a half float image, and ranges that cannot be imported at Vulkan's alignment, go through a
 staging buffer the CPU writes out after the submission: later commands of that submission
 still read the old bytes (a `CopyBufferRegion` reading that range logs it once), but a later
-GPU or CPU write to the same bytes (buffer copy, fill, value write) wins: the rows it covers
-are not written out. The GPU writes go to `gpu_written`, so textures over them are looked at
-again. The pass map, which runs on the GPU thread, counts as a stall only while a title waits.
+GPU or CPU write to the same bytes (buffer copy, fill, value write) wins: the bytes it covers
+are not written out, the rest of their rows is. A copy to a footprint counts as written row
+by row, its pitch gaps left to what lies beside it. The GPU writes go to `gpu_written`, so
+textures over them are looked at again. The pass map, which runs on the GPU thread, counts as
+a stall only while a title waits.
 
 UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
 (`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal

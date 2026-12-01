@@ -304,33 +304,49 @@ impl VkBackend<'_> {
             // SAFETY: mapped above.
             unsafe { d.unmap_memory(p.memory) };
             let out = p.out() as usize;
+            let later = &written[p.later.min(written.len())..];
+            let mut packed = vec![0; if p.pack { out } else { 0 }];
             for (i, row) in read.chunks_exact(p.row as usize).enumerate() {
                 let (slice, line) = (i as u64 / p.rows, i as u64 % p.rows);
-                let to = p.address + slice * p.slice_pitch + line * p.row_pitch;
-                // a GPU write after this copy in the stream wins: keep its bytes
-                let end = to as usize + out;
-                if written[p.later.min(written.len())..]
-                    .iter()
-                    .any(|w| w.pieces(to as usize, end).next().is_some())
-                {
-                    continue;
-                }
-                // SAFETY: `copy_to_buffer` checked that every destination row lies in the
-                // buffer, which is title memory.
-                let to = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, out) };
-                if p.pack {
-                    rgb9e5::compress(row, to);
+                let to = (p.address + slice * p.slice_pitch + line * p.row_pitch) as usize;
+                let bytes = if p.pack {
+                    rgb9e5::compress(row, &mut packed);
+                    &packed[..]
                 } else {
-                    to.copy_from_slice(row);
+                    row
+                };
+                // a write after this copy in the stream wins: keep its bytes, write the rest
+                for (a, b) in uncovered(to, to + out, later) {
+                    // SAFETY: `copy_to_buffer` checked that every destination row lies in the
+                    // buffer, which is title memory.
+                    let at = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, b - a) };
+                    at.copy_from_slice(&bytes[a - to..b - to]);
                 }
             }
         }
     }
 }
 
+/// The pieces of `[from, to)` none of `writes` covers, in address order.
+fn uncovered(from: usize, to: usize, writes: &[Written]) -> Vec<(usize, usize)> {
+    let mut covered: Vec<_> = writes.iter().flat_map(|w| w.pieces(from, to)).collect();
+    covered.sort_unstable();
+    let (mut pieces, mut at) = (Vec::new(), from);
+    for (a, b) in covered {
+        if at < a {
+            pieces.push((at, a));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        pieces.push((at, to));
+    }
+    pieces
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Pending, Written};
+    use super::{uncovered, Pending, Written};
     use ash::vk;
 
     fn pending(pack: bool) -> Pending {
@@ -380,5 +396,30 @@ mod tests {
             r.pieces(0x1008, 0x1100).collect::<Vec<_>>(),
             [(0x1008, 0x1010)]
         );
+    }
+
+    #[test]
+    fn a_partly_covered_row_keeps_its_uncovered_pieces() {
+        let range = Written::range;
+        assert_eq!(uncovered(0x100, 0x120, &[]), [(0x100, 0x120)]);
+        assert_eq!(
+            uncovered(0x100, 0x120, &[range(0x108, 16)]),
+            [(0x100, 0x108), (0x118, 0x120)]
+        );
+        // overlapping and out of order writes, one past the row
+        let writes = [range(0x110, 0x20), range(0x0f0, 0x14), range(0x10c, 2)];
+        assert_eq!(
+            uncovered(0x100, 0x120, &writes),
+            [(0x104, 0x10c), (0x10e, 0x110)]
+        );
+        assert_eq!(uncovered(0x100, 0x120, &[range(0x0f0, 0x40)]), []);
+        // a footprint write crossing the row in a gap between its runs leaves it whole
+        let footprint = Written {
+            address: 0x020,
+            len: 0x20,
+            pitch: 0x100,
+            rows: 4,
+        };
+        assert_eq!(uncovered(0x100, 0x120, &[footprint]), [(0x100, 0x120)]);
     }
 }
