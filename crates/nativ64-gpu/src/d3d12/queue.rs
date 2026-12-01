@@ -164,7 +164,10 @@ fn page_failure(slot: usize, what: std::fmt::Arguments) {
 ///
 /// `pool` is a `RegisterPagePoolX` handle or the pool's address (the first call logs it raw).
 ///
-/// shortcut: done at once, not after the queue's earlier work (nothing is in flight).
+/// Queue-ordered: the work submitted before it is replayed first (the GPU thread is drained),
+/// then the pages are mapped on the calling thread.
+///
+/// shortcut: work other threads submit meanwhile may replay before the remap, not after it.
 unsafe extern "win64" fn copy_page_mappings_batch_x(
     _this: *mut c_void,
     count: u32,
@@ -263,9 +266,11 @@ unsafe extern "win64" fn present_x(
     present::present_x(plane_count, planes, params, lists, commands)
 }
 
-/// Slot 17, `Wait(fence, value)`: all signals have already run, so nothing can be pending.
+/// Slot 17, `Wait(fence, value)`: one FIFO serves every queue, in submission order, so a signal
+/// submitted before the wait has completed (with the work before it) before the work after it
+/// runs: the wait is already satisfied by that order.
 ///
-/// shortcut: a fence value no signal reached yet does not block the queue.
+/// shortcut: a fence value no signal has been submitted for yet does not block the queue.
 unsafe extern "win64" fn wait(_this: *mut c_void, fence: *mut c_void, _value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
