@@ -1335,3 +1335,8 @@ cf0800f804050405	exp pos0, v4, v5, v4, v5 done
 070383be	s_mov_b32 s3, s7
 000320f4100000fa	s_buffer_load_dword s12, s[0:3], 0x10
 0c02087e	v_mov_b32 v4, s12
+08840080	s_add_u32 s0, s8, 4
+08840480	s_add_u32 s4, s8, 4
+04ff0a8700e0ffff	s_and_b32 s10, s4, 0xffffe000
+008007bf	s_cmp_lg_u32 s0, 0
+81800a85	s_cselect_b32 s10, 1, 0

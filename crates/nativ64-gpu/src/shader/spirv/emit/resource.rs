@@ -560,6 +560,19 @@ fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
     }
 }
 
+/// Opaque descriptor bits a shader still observes although no view record rebuilds them:
+/// T# word 4 DEPTH (GFX10 bits 12:0) is what a size query returns as the array size or the
+/// 3D depth. A join that cuts the descriptor's other words keeps the demand on these, so
+/// reading them as numbers is refused as before. Word 0 is BASE_ADDRESS (or the sampler's
+/// clamp and filter state): no query returns it; its one observable use, a null-descriptor
+/// test, compares it with a constant, which the join keeps whole (see `numeric_demand`).
+fn observable_fields(width: usize, word: usize, role: u32) -> u32 {
+    match (width, word, role) {
+        (8, 4, 2) => 0x0000_1fff, // DEPTH
+        _ => 0,
+    }
+}
+
 fn numeric_field_name(width: usize, word: usize, mask: u32, role: u32) -> &'static str {
     if role == 4 {
         return match word {
@@ -653,6 +666,7 @@ fn numeric_demand(
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
     image_words: &HashMap<Val, u32>,
+    constants: &HashSet<Val>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
     loop {
@@ -666,12 +680,19 @@ fn numeric_demand(
                 // join is the computed one. No shader can observe the base address, the
                 // array base or the filter and clamp state of a view, so the opaque bits of
                 // the descriptor edge are never read as numbers (the source's value there
-                // is undefined); only the bits a view record reconstructs keep their demand.
-                let mixed = p.args.iter().any(|(_, s)| {
-                    matches!(s, Src::Val(v) if image_words.contains_key(v))
-                }) && p.args.iter().any(|(_, s)| {
-                    !matches!(s, Src::Val(v) if image_words.contains_key(v) || *v == p.dst)
-                });
+                // is undefined); only the bits a view record reconstructs, or a query
+                // observes, keep their demand. A constant on the other edge is no computed
+                // value: phi(word, 0) tested against zero is a null-descriptor test, which
+                // reads the descriptor itself, so such a join keeps its whole demand.
+                let mixed = p
+                    .args
+                    .iter()
+                    .any(|(_, s)| matches!(s, Src::Val(v) if image_words.contains_key(v)))
+                    && p.args.iter().any(|(_, s)| {
+                        matches!(s, Src::Val(v) if !image_words.contains_key(v)
+                        && *v != p.dst
+                        && !constants.contains(v))
+                    });
                 next.extend(p.args.iter().map(|(_, s)| match s {
                     Src::Val(v) if mixed => {
                         (*s, mask & image_words.get(v).copied().unwrap_or(u32::MAX))
@@ -885,7 +906,9 @@ pub(in crate::shader::spirv) fn analyze(
         let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
         if role == 2 || role == 4 {
             for (word, (_, v)) in i.dsts.iter().enumerate() {
-                image_words.insert(*v, numeric_fields(i.dsts.len(), word, role));
+                let fields = numeric_fields(i.dsts.len(), word, role)
+                    | observable_fields(i.dsts.len(), word, role);
+                image_words.insert(*v, fields);
             }
         }
     }
@@ -914,6 +937,28 @@ pub(in crate::shader::spirv) fn analyze(
             break;
         }
     }
+    // Values that are copies and joins of constants only: not a value the code computed.
+    let mut constants: HashSet<Val> = HashSet::default();
+    loop {
+        let before = constants.len();
+        for (dst, srcs) in &flow {
+            if constants.contains(dst) {
+                continue;
+            }
+            let all = srcs.iter().all(|s| match s {
+                Src::Val(v) if v == dst => true,
+                Src::Val(v) => constants.contains(v),
+                Src::Const(_) => true,
+                _ => false,
+            });
+            if all && srcs.iter().any(|s| !matches!(s, Src::Val(v) if v == dst)) {
+                constants.insert(*dst);
+            }
+        }
+        if constants.len() == before {
+            break;
+        }
+    }
     // Numeric demand follows copies, phis and scalar spills even when they also carry
     // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
     // symbolic identity, so a mixed phi must not silently become a built descriptor.
@@ -924,7 +969,15 @@ pub(in crate::shader::spirv) fn analyze(
     let mut seeds = a.loaded.clone();
     let demand = loop {
         a.loaded = index_closure(&seeds, &flow);
-        let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads, &image_words);
+        let demand = numeric_demand(
+            f,
+            &a.loaded,
+            lanes,
+            &slot_writes,
+            &slot_reads,
+            &image_words,
+            &constants,
+        );
         let mut grew = false;
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {

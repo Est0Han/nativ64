@@ -5734,26 +5734,45 @@ pub(crate) mod stage {
         // The descriptor's registers join a value the code computed on the other path, and
         // the number read after the join is that value: the base address of the view is not
         // observable, so its edge needs no reconstruction.
-        let join = |after: &[&'static str]| {
+        let join = |other: &'static str, after: &[&'static str]| {
             let mut then = vec![
                 SAMPLE_2D,
                 "s_mov_b32 s10, s8",
                 "s_cmp_eq_u32 s10, 0",
                 "s_cbranch_scc0 1",
-                "s_mov_b32 s0, 0",
+                other,
             ];
             then.extend_from_slice(after);
             ps_after(&TEX_CONST_SAMPLER, &then)
         };
-        let t = translate_full(
-            &ps_tables(&join(&["s_mov_b32 s10, s0", "v_mov_b32 v4, s10"])),
-            None,
-        );
+        let word0 = ["s_mov_b32 s10, s0", "v_mov_b32 v4, s10"];
+        let t = translate_full(&ps_tables(&join("s_add_u32 s0, s8, 4", &word0)), None);
         assert!(!t.memory_addresses);
         // the joined register is no index: sampling with it is still refused
-        let (chunk, op) = refused(&ps_tables(&join(&[SAMPLE_2D])));
+        let (chunk, op) = refused(&ps_tables(&join("s_add_u32 s0, s8, 4", &[SAMPLE_2D])));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
+        // A constant on the other edge is no computed value: phi(word 0, 0) compared with
+        // zero is a null-descriptor test of the view, which keeps its whole demand.
+        let null_test = [
+            "s_cmp_lg_u32 s0, 0",
+            "s_cselect_b32 s10, 1, 0",
+            "v_mov_b32 v4, s10",
+        ];
+        for after in [&word0[..], &null_test[..]] {
+            let (chunk, op) = refused(&ps_tables(&join("s_mov_b32 s0, 0", after)));
+            assert_eq!(chunk, 9);
+            assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
+        }
+        // T# word 4 DEPTH is what a size query returns (array size, 3D depth): its bits keep
+        // their demand through the join, the word's other opaque bits do not.
+        let depth = ["s_and_b32 s10, s4, 0x1fff", "v_mov_b32 v4, s10"];
+        let (chunk, op) = refused(&ps_tables(&join("s_add_u32 s4, s8, 4", &depth)));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("word 4 (DEPTH or BASE_ARRAY)"), "{op}");
+        let rest = ["s_and_b32 s10, s4, 0xffffe000", "v_mov_b32 v4, s10"];
+        let t = translate_full(&ps_tables(&join("s_add_u32 s4, s8, 4", &rest)), None);
+        assert!(!t.memory_addresses);
     }
 
     #[test]
