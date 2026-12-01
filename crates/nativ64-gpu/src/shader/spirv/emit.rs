@@ -97,6 +97,9 @@ pub struct Gen {
     wave: bool,
     /// An interpolated half is converted under an explicit entry-point RTE mode.
     half_rte: bool,
+    /// Private invocation state, updated along the program's actual scalar control flow.
+    mode: Option<u32>,
+    initial_mode: u32,
 }
 
 impl Gen {
@@ -117,6 +120,8 @@ impl Gen {
             glsl,
             wave: false,
             half_rte: false,
+            mode: None,
+            initial_mode: crate::shader::native::DEFAULT_MODE,
         }
     }
 
@@ -134,6 +139,19 @@ impl Gen {
         let packed = self.op(Op::CompositeConstruct, pair, &[rounded, zero]);
         let u = self.t_u32();
         self.op(Op::Bitcast, u, &[packed])
+    }
+
+    fn mode_var(&mut self) -> u32 {
+        if let Some(var) = self.mode {
+            return var;
+        }
+        let u = self.t_u32();
+        let ptr = self.t_ptr(StorageClass::Private, u);
+        let initial = self.k(self.initial_mode);
+        let var = self.m.global_var(ptr, StorageClass::Private, Some(initial));
+        self.m.name(var, "fp_mode");
+        self.mode = Some(var);
+        var
     }
 
     fn t_void(&mut self) -> u32 {
@@ -355,6 +373,28 @@ impl Gen {
 }
 
 impl Backend for Gen {
+    fn mode(&mut self) -> u32 {
+        let var = self.mode_var();
+        let u = self.t_u32();
+        self.op(Op::Load, u, &[var])
+    }
+    fn set_mode(&mut self, mode: u32) {
+        let var = self.mode_var();
+        self.store(var, mode);
+    }
+    fn precise(&mut self, op: FBin, a: u32, b: u32) -> u32 {
+        let (a, b) = (self.as_f32(a), self.as_f32(b));
+        let f = self.t_f32();
+        let op = match op {
+            FBin::Add => Op::FAdd,
+            FBin::Sub => Op::FSub,
+            FBin::Mul => Op::FMul,
+        };
+        let r = self.op(op, f, &[a, b]);
+        self.m.decorate(r, Decoration::NoContraction, &[]);
+        self.as_bits(r)
+    }
+
     type V = u32;
     type B = u32;
 
@@ -738,6 +778,7 @@ fn build<'a>(
     host: Host,
 ) -> Result<Built, SpirvError> {
     let mut g = Gen::new();
+    g.initial_mode = f.mode;
     let (tu, tb) = (g.t_u32(), g.t_bool());
     let pu = g.t_ptr(StorageClass::Private, tu);
     let pb = g.t_ptr(StorageClass::Private, tb);
@@ -913,10 +954,16 @@ fn build<'a>(
             samplers = st.res.samplers.clone();
             flags = st.res.flags();
             let model = st.model();
+            if let Some(mode) = t.g.mode {
+                iface.push(mode);
+            }
             t.g.m.entry_point(model, main, "main", &iface);
             st.exec_modes(&mut t.g.m, main);
         }
         None => {
+            if let Some(mode) = t.g.mode {
+                iface.push(mode);
+            }
             t.g.m
                 .entry_point(ExecutionModel::GLCompute, main, "main", &iface);
             let size = [lanes.unwrap_or(1), 1, 1];

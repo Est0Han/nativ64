@@ -1427,6 +1427,7 @@ mod linked_stats_tests {
                 code_offset: 0,
                 code_size: payload.len() as u64,
                 flags: 0,
+                mode: shader::native::DEFAULT_MODE,
                 lds_bytes: 0,
                 vgprs: 4,
                 sgprs: 12,

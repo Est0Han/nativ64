@@ -1206,3 +1206,62 @@ ff038ebe80000000	s_mov_b32 s14, 128
 04048abe	[w64] s_mov_b64 s[10:11], s[4:5]
 080484be	[w64] s_mov_b64 s[4:5], s[8:9]
 0a0488be	[w64] s_mov_b64 s[8:9], s[10:11]
+00030664	v_add_f16 v3, v0, v1
+00030666	v_sub_f16 v3, v0, v1
+00030668	v_subrev_f16 v3, v0, v1
+0003066a	v_mul_f16 v3, v0, v1
+0003066c	v_fmac_f16 v3, v0, v1
+00030678	v_pk_fmac_f16 v3, v0, v1
+0003066e003c0000	v_fmamk_f16 v3, v0, 0x3c00, v1
+00030670003c0000	v_fmaak_f16 v3, v0, v1, 0x3c00
+03004bd700030a04	v_fma_f16 v3, v0, v1, v2
+03684bd700030a04	v_fma_f16 v3, v0, v1, v2 op_sel:[1,0,1,1]
+03814bd700030aa4	v_fma_f16 v3, -|v0|, v1, -v2 clamp
+03004bd70003e203	v_fma_f16 v3, v0, v1, 0.15915494
+03400ecc00030a1c	v_pk_fma_f16 v3, v0, v1, v2
+03aa0ecc00030ab4	v_pk_fma_f16 v3, v0, v1, v2 op_sel:[1,0,1] op_sel_hi:[0,1,0] neg_lo:[1,0,1] neg_hi:[0,1,0] clamp
+038135d500030222	v_mul_f16_e64 v3, -|v0|, v1 clamp
+f902066400150504	v_add_f16_sdwa v3, v0, v1 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:WORD_1 src1_sel:WORD_0
+f902066400040405	v_add_f16_sdwa v3, v0, v1 dst_sel:WORD_0 dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:WORD_1
+f9020664000c0404	v_add_f16_sdwa v3, v0, v1 dst_sel:WORD_0 dst_unused:UNUSED_SEXT src0_sel:WORD_0 src1_sel:WORD_0
+00030674	v_min_f16 v3, v0, v1
+00030672	v_max_f16 v3, v0, v1
+030051d700030a04	v_min3_f16 v3, v0, v1, v2
+030054d700030a04	v_max3_f16 v3, v0, v1, v2
+030057d700030a04	v_med3_f16 v3, v0, v1, v2
+00030676	v_ldexp_f16 v3, v0, v1
+00b7067e	v_floor_f16 v3, v0
+00b9067e	v_ceil_f16 v3, v0
+00bb067e	v_trunc_f16 v3, v0
+00bd067e	v_rndne_f16 v3, v0
+00bf067e	v_fract_f16 v3, v0
+0c00a4bf	s_round_mode 0xc
+0400a4bf	s_round_mode 4
+0800a4bf	s_round_mode 8
+0000a4bf	s_round_mode 0
+0000a5bf	s_denorm_mode 0
+0400a5bf	s_denorm_mode 4
+0800a5bf	s_denorm_mode 8
+0c00a5bf	s_denorm_mode 12
+810880b9	s_setreg_b32 hwreg(HW_REG_MODE, 2, 2), s0
+810980ba00000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 6, 2), 0
+010a80ba00000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 2), 0
+030035d50003020a	v_mul_f16_e64 v3, v0, v1 mul:2
+030035d50003021a	v_mul_f16_e64 v3, v0, v1 div:2
+00a9067e	v_rcp_f16 v3, v0
+00ab067e	v_sqrt_f16 v3, v0
+00ad067e	v_rsq_f16 v3, v0
+00af067e	v_log_f16 v3, v0
+00b1067e	v_exp_f16 v3, v0
+ff02007e003c003c	v_mov_b32 v0, 0x3c003c00
+ff02027e003c003c	v_mov_b32 v1, 0x3c003c00
+ff02047e003c003c	v_mov_b32 v2, 0x3c003c00
+00a1067e	v_cvt_f16_u16 v3, v0
+00a3067e	v_cvt_f16_i16 v3, v0
+00b3067e	v_frexp_mant_f16 v3, v0
+00b5067e	v_frexp_exp_i16_f16 v3, v0
+cf0800f803030303	exp pos0, v3, v3, v3, v3 done
+010a80ba03000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 2), 3
+ff060636ff7f0000	v_and_b32 v3, 0x7fff, v3
+00c1067e	v_sin_f16 v3, v0
+00c3067e	v_cos_f16 v3, v0

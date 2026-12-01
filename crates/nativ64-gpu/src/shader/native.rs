@@ -218,6 +218,9 @@ pub enum StageData {
     Mesh(MeshData),
 }
 
+/// Console compiler default: RNE, f32 flush, f16/f64 preserve, DX10 clamp, IEEE off.
+pub const DEFAULT_MODE: u32 = 0x1c0;
+
 /// A decoded stage record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -226,6 +229,8 @@ pub struct Record {
     pub code_offset: u64,
     pub code_size: u64,
     pub flags: u32,
+    /// Initial hardware MODE (FSPX RSRC1 or the console compiler default).
+    pub mode: u32,
     pub lds_bytes: u32,
     pub vgprs: u32,
     pub sgprs: u32,
@@ -530,6 +535,7 @@ impl NativeProgram {
             code_offset: (code_at + skip) as u64,
             code_size: (code_len - skip) as u64,
             flags: if wave32 { 0x20 } else { 0 },
+            mode: (rsrc1 >> 12 & 0xff) | (rsrc1 >> 13 & 0x100) | (rsrc1 >> 14 & 0x200),
             lds_bytes: (rsrc2 >> 15 & 0x1ff) * 512,
             vgprs: ((rsrc1 & 0x3f) + 1) * granule,
             sgprs: ((rsrc1 >> 6 & 0xf) + 1) * 8,
@@ -634,6 +640,7 @@ fn decode_record(p: &[u8], at: u64, stage: Stage) -> Result<Record, ShaderError>
         code_offset,
         code_size,
         flags: w(0x14)?,
+        mode: DEFAULT_MODE,
         lds_bytes: w(0x4c)?,
         vgprs: regs & 0x3ff,
         sgprs: (regs >> 20) & 0xff,
@@ -1051,6 +1058,16 @@ pub(super) mod tests {
         let cs = NativeProgram::from_fspx(&w64).unwrap().cs.unwrap();
         assert!(!cs.wave32());
         assert_eq!((cs.vgprs, cs.lds_bytes), (16, 0));
+    }
+
+    #[test]
+    fn fspx_retains_the_initial_float_mode_in_all_fields() {
+        for mode in [0, 0x1c0, 0x3c0, 0x14c, 0x288, 0x144] {
+            let rsrc1 = ((mode & 0xff) << 12) | ((mode & 0x100) << 13) | ((mode & 0x200) << 14);
+            let part = fspx(&ENDPGM, [64, 1, 1], false, (rsrc1, 0x9c), &[]);
+            let p = NativeProgram::from_fspx(&part).unwrap();
+            assert_eq!(p.cs.unwrap().mode, mode);
+        }
     }
 
     #[test]

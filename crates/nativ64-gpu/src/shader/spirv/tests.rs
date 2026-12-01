@@ -1,4 +1,5 @@
 mod cooperative;
+mod half;
 
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
@@ -102,6 +103,7 @@ struct LaneSt {
     slots: HashMap<(u16, u8), u32>,
     out: Out,
     lane: u32,
+    mode: u32,
 }
 
 /// What a subgroup instruction made of one lane's inputs.
@@ -194,7 +196,9 @@ fn lane_inst(
         lane: Some(st.lane),
         wave,
     };
-    let res = exec(&mut Cpu, &ctx)?;
+    let mut cpu = Cpu { mode: st.mode };
+    let res = exec(&mut cpu, &ctx)?;
+    st.mode = cpu.mode;
     for ((reg, val), o) in i.dsts.iter().zip(res) {
         st.env.insert(*val, o);
         st.out.insert((*reg, s.masks.is_mask(*val)), as_u32(o));
@@ -249,6 +253,7 @@ fn interp_wave(
             slots: HashMap::new(),
             out: Out::new(),
             lane,
+            mode: f.mode,
         };
         for &(reg, val) in &f.args {
             let o = if s.masks.is_mask(val) {
@@ -3044,7 +3049,7 @@ fn a_probe_has_no_lane_index_in_a_vertex_or_pixel_program() {
         lane: None,
         wave: Wave::None,
     };
-    match exec(&mut Cpu, &ctx) {
+    match exec(&mut Cpu::default(), &ctx) {
         Err(Unsupported { chunk: 7, op }) => assert!(op.contains("lane index"), "{op}"),
         r => panic!("{:?}", r.map(|_| ())),
     }
@@ -8216,6 +8221,49 @@ pub(crate) mod stage {
     const OP_SET_MESH_OUTPUTS: u32 = 5295;
     const OP_FUNCTION_CALL: u32 = 57;
     const PRIMITIVE_PER_TRIANGLE: u32 = 5296;
+
+    #[test]
+    fn half_valu_translates_for_every_stage_without_native_half_features() {
+        let init = [
+            "v_mov_b32 v0, 0x3c003c00",
+            "v_mov_b32 v1, 0x3c003c00",
+            "v_mov_b32 v2, 0x3c003c00",
+        ];
+        for op in [
+            "v_mul_f16 v3, v0, v1",
+            "v_sub_f16 v3, v0, v1",
+            "v_fma_f16 v3, v0, v1, v2",
+            "v_pk_fma_f16 v3, v0, v1, v2",
+        ] {
+            let lines: Vec<_> = init.into_iter().chain([op]).collect();
+            let cs = cs_blob(&lines, &CsSpec::new(0x9c, [64, 1, 1]));
+            let ps_lines: Vec<_> = lines
+                .iter()
+                .copied()
+                .chain(["exp mrt0, v3, v3, v3, v3 done"])
+                .collect();
+            let ps = ps_blob(0, &ps_lines);
+            let vs_lines: Vec<_> = lines
+                .iter()
+                .copied()
+                .chain(["exp pos0, v3, v3, v3, v3 done"])
+                .collect();
+            let vs = blob(true, &prog(&vs_lines), sigs(), sigs(), |p, e| {
+                put32(p, e + 0xc4, 0);
+                put32(p, e + 0x188, 0);
+            });
+            let mut mesh = mesh_lines(&[]);
+            mesh.extend(lines.iter().copied());
+            let mesh = mesh_blob(&mesh, false, |_, _| {});
+            for p in [cs, ps, vs, mesh] {
+                let t = io::translate_stage(&p, &[], None, 32).unwrap();
+                validate(&t.words);
+                assert!(insts(&t.words)
+                    .iter()
+                    .all(|(op, operands)| *op != spirv::Op::TypeFloat as u32 || operands[1] == 32));
+            }
+        }
+    }
 
     #[test]
     fn wave64_exchanges_translate_in_compute_and_mesh_entry_points() {

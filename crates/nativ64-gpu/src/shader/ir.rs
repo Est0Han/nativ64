@@ -176,6 +176,8 @@ impl Block {
 /// A translated program.
 #[derive(Clone, Debug)]
 pub struct Func {
+    /// Initial hardware floating-point MODE, before any scalar mode writes.
+    pub mode: u32,
     pub wave32: bool,
     pub blocks: Vec<Block>,
     pub entry: BlockId,
@@ -215,6 +217,8 @@ impl Func {
 /// EXEC is always one.
 #[derive(Clone, Debug, Default)]
 pub struct EntryRegs {
+    /// Initial MODE; absent for synthetic probes, which use the console default.
+    pub mode: Option<u32>,
     pub sgprs: Vec<Range<u16>>,
     pub vgprs: Vec<Range<u16>>,
     /// A vertex program's attribute VGPRs. When the program opens with the call to the fetch
@@ -286,6 +290,7 @@ impl EntryRegs {
         use super::native::StageData;
         let user = || user_range(rec);
         let mut r = Self::new();
+        r.mode = Some(rec.mode);
         match &rec.data {
             StageData::Vertex(d) => {
                 r = r.with_sgprs(user()).with_vgprs(0..1).with_vgprs(2..4);
@@ -1945,6 +1950,7 @@ impl Builder<'_> {
             }
         }
         let mut f = Func {
+            mode: self.regs.mode.unwrap_or(super::native::DEFAULT_MODE),
             wave32: self.wave32,
             code_data: None,
             blocks,

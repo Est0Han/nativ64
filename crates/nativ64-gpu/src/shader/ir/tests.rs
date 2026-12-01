@@ -905,6 +905,7 @@ fn dead_phi_chains_and_cycles_go_in_one_round() {
         def: ValDef::Phi { block: 1, index },
     }));
     let mut f = Func {
+        mode: crate::shader::native::DEFAULT_MODE,
         wave32: false,
         code_data: None,
         blocks: vec![
