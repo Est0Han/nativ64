@@ -1265,3 +1265,7 @@ cf0800f803030303	exp pos0, v3, v3, v3, v3 done
 ff060636ff7f0000	v_and_b32 v3, 0x7fff, v3
 00c1067e	v_sin_f16 v3, v0
 00c3067e	v_cos_f16 v3, v0
+030032d50003021a	v_add_f16_e64 v3, v0, v1 div:2
+030035d500030212	v_mul_f16_e64 v3, v0, v1 mul:4
+03008ad50001010a	v_cvt_f16_f32_e64 v3, v0 mul:2
+0300d4d50001010a	v_rcp_f16_e64 v3, v0 mul:2

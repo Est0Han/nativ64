@@ -240,21 +240,31 @@ fn half_mode_follows_branches_and_the_program_initial_state() {
     on_gpu(&runner(&p), &p, &[], &input, &out);
 }
 
+/// The console's half output scaling with denormals kept (the default mode) is unknown: refused
+/// in every mode, the translation never guesses it.
+#[test]
+fn half_output_scaling_is_refused() {
+    for asm in [
+        &["v_mul_f16_e64 v3, v0, v1 mul:2"][..],
+        &["v_add_f16_e64 v3, v0, v1 div:2"],
+        &["s_denorm_mode 0", "v_mul_f16_e64 v3, v0, v1 mul:4"],
+        &["v_cvt_f16_f32_e64 v3, v0 mul:2"],
+        &["v_rcp_f16_e64 v3, v0 mul:2"],
+    ] {
+        let f = func(asm);
+        let st = structure(&f).unwrap();
+        match translate(&f, &st) {
+            Err(SpirvError::Unsupported(u)) => {
+                assert_eq!(u.chunk, 6);
+                assert!(u.op.contains("half output scaling"), "{}", u.op);
+            }
+            r => panic!("{asm:?}: {:?}", r.map(|p| p.words.len())),
+        }
+    }
+}
+
 #[test]
 fn half_output_modifiers_and_unary_arithmetic() {
-    check(
-        &["v_mul_f16_e64 v3, v0, v1 mul:2"],
-        &[
-            (&[(V0, 0x4000), (V1, 0x3c00)], &[(V3, 0x4000)]), // denorm preservation ignores OMOD
-        ],
-    );
-    check(
-        &["s_denorm_mode 0", "v_mul_f16_e64 v3, v0, v1 mul:2"],
-        &[
-            (&[(V0, 0x4000), (V1, 0x3c00)], &[(V3, 0x4400)]),
-            (&[(V0, 0x8000), (V1, 0x3c00)], &[(V3, 0)]),
-        ],
-    );
     check(
         &["s_denorm_mode 4", "v_add_f16 v3, v0, v1"],
         &[
@@ -317,14 +327,6 @@ fn half_three_sources_inline_selectors_and_ieee_modifiers() {
     check(
         &["v_fma_f16 v3, v0, v1, 0.15915494"],
         &[(&[(V0, 0), (V1, 0), (V3, 0x1234_abcd)], &[(V3, 0x1234_3118)])],
-    );
-    check(
-        &[
-            "s_denorm_mode 0",
-            "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 2), 3",
-            "v_mul_f16_e64 v3, v0, v1 mul:2",
-        ],
-        &[(&[(V0, 0x4000), (V1, 0x3c00)], &[(V3, 0x4000)])],
     );
     check(
         &[
@@ -552,8 +554,4 @@ fn half_nonfinite_values_are_explicit_and_do_not_need_host_float_controls() {
         let input = [(V0, a), (V1, b), (V2, c), (V3, 0xabcd_1234)];
         check(&[op], &[(&input, &[(V3, 0xabcd_0000 | want)])]);
     }
-    check(
-        &["s_denorm_mode 0", "v_mul_f16_e64 v3, v0, v1 mul:2"],
-        &[(&[(V0, 0x7c00), (V1, 0x3c00)], &[(V3, 0x7c00)])],
-    );
 }

@@ -1190,24 +1190,17 @@ impl<K: Backend> X<'_, K> {
         self.sel(finite, r, nan)
     }
 
-    /// Output scaling is ignored with IEEE or output-denormal preservation enabled.
-    /// Scale the rounded half, then clamp, as specified by RDNA2 6.2.2.
-    fn half_output(&mut self, value: K::V) -> K::V {
-        let mut h = self.half_round(value);
+    /// Rounds a half result, then clamps it (RDNA2 6.2.2). Output scaling is refused: the
+    /// ISA says it is ignored with IEEE mode or output-denormal preservation, but how the
+    /// console treats it in the default mode (half denormals kept) is not established.
+    fn half_output(&mut self, value: K::V) -> R<K::V> {
         if self.mods.omod != 0 {
-            let ieee = self.mode_bit(9);
-            let preserve = self.mode_bit(7);
-            let ignored = self.b.bor(ieee, preserve);
-            let x = self.half_widen(h);
-            let mag = self.and_k(h, 0x7fff);
-            let tiny = self.ick(ICmp::ULt, mag, 0x400);
-            let zero = self.k(0);
-            let x = self.sel(tiny, zero, x);
-            let scale = self.fk([2.0, 4.0, 0.5][usize::from(self.mods.omod) - 1]);
-            let scaled = self.half_product(x, scale);
-            let scaled = self.half_round(scaled);
-            h = self.sel(ignored, h, scaled);
+            return Err(Unsupported {
+                chunk: 6,
+                op: format!("{} with half output scaling", self.name),
+            });
         }
+        let mut h = self.half_round(value);
         if self.mods.clamp {
             let mag = self.and_k(h, 0x7fff);
             let nan = self.ick(ICmp::UGt, mag, 0x7c00);
@@ -1222,7 +1215,7 @@ impl<K: Backend> X<'_, K> {
             let propagate = self.b.band(propagate, nan);
             h = self.sel(propagate, h, clamped);
         }
-        h
+        Ok(h)
     }
 
     fn half_write(&mut self, h: K::V) -> R<Res<K>> {
@@ -1338,7 +1331,7 @@ impl<K: Backend> X<'_, K> {
                 self.and_k(raw, 0xffff)
             };
             let value = self.b.cvt(if signed { Cvt::IToF } else { Cvt::UToF }, raw);
-            let h = self.half_output(value);
+            let h = self.half_output(value)?;
             return self.half_write(h);
         }
         let a = self.half_alu_src(0)?;
@@ -1471,7 +1464,7 @@ impl<K: Backend> X<'_, K> {
         } else {
             r
         };
-        let h = self.half_output(r);
+        let h = self.half_output(r)?;
         self.half_write(h)
     }
 
@@ -1525,7 +1518,7 @@ impl<K: Backend> X<'_, K> {
                 }
                 _ => return Err(self.un()),
             };
-            halves[h] = self.half_output(r);
+            halves[h] = self.half_output(r)?;
         }
         let hi = self.shl_k(halves[1], 16);
         Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
@@ -3395,7 +3388,7 @@ impl<K: Backend> X<'_, K> {
                 let flush = self.b.band(flush, tiny);
                 let sign = self.and_k(a, SIGN);
                 let a = self.sel(flush, sign, a);
-                let h = self.half_output(a);
+                let h = self.half_output(a)?;
                 self.half_write(h)
             }
             "v_cvt_pkrtz_f16_f32" => {
