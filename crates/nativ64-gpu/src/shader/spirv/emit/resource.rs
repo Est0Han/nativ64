@@ -652,6 +652,7 @@ fn numeric_demand(
     lanes: &HashMap<usize, LaneUse>,
     slot_writes: &HashMap<(u16, u8), Vec<Src>>,
     slot_reads: &[(Val, (u16, u8))],
+    image_words: &HashMap<Val, u32>,
 ) -> HashMap<Val, u32> {
     let mut demand: HashMap<Val, u32> = HashMap::default();
     loop {
@@ -660,7 +661,23 @@ fn numeric_demand(
         for blk in &f.blocks {
             for p in &blk.phis {
                 let mask = demand.get(&p.dst).copied().unwrap_or(0);
-                next.extend(p.args.iter().map(|(_, s)| (*s, mask)));
+                // A word of a loaded image or sampler descriptor that joins a value the code
+                // computed is a register the compiler reused: the number read after the
+                // join is the computed one. No shader can observe the base address, the
+                // array base or the filter and clamp state of a view, so the opaque bits of
+                // the descriptor edge are never read as numbers (the source's value there
+                // is undefined); only the bits a view record reconstructs keep their demand.
+                let mixed = p.args.iter().any(|(_, s)| {
+                    matches!(s, Src::Val(v) if image_words.contains_key(v))
+                }) && p.args.iter().any(|(_, s)| {
+                    !matches!(s, Src::Val(v) if image_words.contains_key(v) || *v == p.dst)
+                });
+                next.extend(p.args.iter().map(|(_, s)| match s {
+                    Src::Val(v) if mixed => {
+                        (*s, mask & image_words.get(v).copied().unwrap_or(u32::MAX))
+                    }
+                    _ => (*s, mask),
+                }));
             }
             for i in &blk.insts {
                 if matches!(
@@ -860,6 +877,43 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    // The words of the image and sampler descriptors, and the copies and joins of only such
+    // words, with the bits a view record gives.
+    let mut image_words: HashMap<Val, u32> = HashMap::default();
+    for &(b, k) in a.table_loads.keys() {
+        let i = &f.blocks[b].insts[k];
+        let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
+        if role == 2 || role == 4 {
+            for (word, (_, v)) in i.dsts.iter().enumerate() {
+                image_words.insert(*v, numeric_fields(i.dsts.len(), word, role));
+            }
+        }
+    }
+    loop {
+        let before = image_words.len();
+        for (dst, srcs) in &flow {
+            if image_words.contains_key(dst) {
+                continue;
+            }
+            let mut keep = u32::MAX;
+            let mut any = false;
+            let all = srcs.iter().all(|s| match s {
+                Src::Val(v) if v == dst => true,
+                Src::Val(v) => image_words.get(v).is_some_and(|m| {
+                    keep &= m;
+                    any = true;
+                    true
+                }),
+                _ => false,
+            });
+            if all && any {
+                image_words.insert(*dst, keep);
+            }
+        }
+        if image_words.len() == before {
+            break;
+        }
+    }
     // Numeric demand follows copies, phis and scalar spills even when they also carry
     // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
     // symbolic identity, so a mixed phi must not silently become a built descriptor.
@@ -870,7 +924,7 @@ pub(in crate::shader::spirv) fn analyze(
     let mut seeds = a.loaded.clone();
     let demand = loop {
         a.loaded = index_closure(&seeds, &flow);
-        let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
+        let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads, &image_words);
         let mut grew = false;
         for (b, blk) in f.blocks.iter().enumerate() {
             for (k, i) in blk.insts.iter().enumerate() {

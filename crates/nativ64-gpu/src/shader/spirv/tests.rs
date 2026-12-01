@@ -5730,6 +5730,33 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn an_image_descriptor_register_reused_for_a_number_is_not_a_number_read_of_the_view() {
+        // The descriptor's registers join a value the code computed on the other path, and
+        // the number read after the join is that value: the base address of the view is not
+        // observable, so its edge needs no reconstruction.
+        let join = |after: &[&'static str]| {
+            let mut then = vec![
+                SAMPLE_2D,
+                "s_mov_b32 s10, s8",
+                "s_cmp_eq_u32 s10, 0",
+                "s_cbranch_scc0 1",
+                "s_mov_b32 s0, 0",
+            ];
+            then.extend_from_slice(after);
+            ps_after(&TEX_CONST_SAMPLER, &then)
+        };
+        let t = translate_full(
+            &ps_tables(&join(&["s_mov_b32 s10, s0", "v_mov_b32 v4, s10"])),
+            None,
+        );
+        assert!(!t.memory_addresses);
+        // the joined register is no index: sampling with it is still refused
+        let (chunk, op) = refused(&ps_tables(&join(&[SAMPLE_2D])));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("used as numbers"), "{op}");
+    }
+
+    #[test]
     fn image_descriptor_words_used_as_numbers_are_refused() {
         let (chunk, op) = refused(&ps_tables(&ps_after(
             &TEX_CONST_SAMPLER,
