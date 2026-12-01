@@ -258,6 +258,26 @@ extern "C" fn trampoline(arg: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+/// A host thread that runs guest code (task queue callbacks, device callbacks): like a
+/// `CreateThread` thread it gets its own TEB and static TLS from the thread hooks and the
+/// default guest stack. A plain host thread would share the `gs` base, so the TEB and TLS,
+/// of the thread that spawned it.
+pub fn spawn_guest(name: &str, f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(crate::process::thread_stack_size(0, 0))
+        .spawn(move || {
+            let hooks = crate::process::thread_hooks();
+            let guard = hooks.map_or(std::ptr::null_mut(), |h| (h.attach)());
+            f();
+            if let Some(h) = hooks {
+                (h.detach)(guard);
+            }
+            abandon_owned();
+        })
+        .expect("failed to spawn thread");
+}
+
 /// `CreateThread`. Returns the handle and the thread id, or 0.
 pub fn create_thread(
     stack: usize,

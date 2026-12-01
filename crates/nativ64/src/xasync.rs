@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::com::Guid;
+use crate::handles::spawn_guest;
 use crate::xgameruntime::{new_object, slot_trap, table, Table, AREA_QUEUE, S_OK};
 
 pub type HRESULT = i32;
@@ -131,11 +132,11 @@ impl Port {
         match self.mode {
             Mode::Immediate => task.run(false),
             Mode::ThreadPool => {
-                spawn_named("n64-xtask", move || task.run(false));
+                spawn_guest("n64-xtask", move || task.run(false));
             }
             Mode::Serialized => {
                 let port = self.clone();
-                spawn_named("n64-xserial", move || {
+                spawn_guest("n64-xserial", move || {
                     let _one_at_a_time = lock(&port.serial);
                     task.run(false);
                 });
@@ -195,7 +196,7 @@ impl Queue {
         if delay_ms == 0 {
             port.submit(task);
         } else {
-            spawn_named("n64-xdelay", move || {
+            spawn_guest("n64-xdelay", move || {
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
                 port.submit(task);
             });
@@ -782,14 +783,6 @@ pub fn query(api: &Guid, iid: &Guid) -> Option<*mut c_void> {
     (*api == PROVIDER && *iid == PROVIDER).then(|| new_object(&VTBL, &IIDS))
 }
 
-/// A detached thread with a Linux name (`top -H`); falls back to a panic like `thread::spawn`.
-fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(f)
-        .expect("failed to spawn thread");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -815,6 +808,40 @@ mod tests {
     }
     extern "win64" fn count(context: *mut c_void, canceled: bool) {
         RAN.set(RAN.get() + if canceled { 1000 } else { context as u32 });
+    }
+
+    #[test]
+    fn port_threads_run_between_the_thread_hooks() {
+        use std::cell::Cell;
+        // The hooks are global, so these only mark the thread they run on.
+        thread_local!(static ATTACHED: Cell<bool> = const { Cell::new(false) });
+        fn attach() -> *mut c_void {
+            ATTACHED.set(true);
+            std::ptr::null_mut()
+        }
+        fn detach(_: *mut c_void) {
+            ATTACHED.set(false);
+        }
+        extern "win64" fn report(context: *mut c_void, _canceled: bool) {
+            // SAFETY: a boxed sender, taken once.
+            let tx = unsafe { Box::from_raw(context.cast::<std::sync::mpsc::Sender<bool>>()) };
+            tx.send(ATTACHED.get()).unwrap();
+        }
+        crate::process::set_thread_hooks(attach, detach);
+        // Thread pool, serialized and a delayed task on an immediate port.
+        for (mode, delay) in [(1, 0), (2, 0), (3, 1)] {
+            let mut q = std::ptr::null();
+            assert_eq!(XTaskQueueCreate(mode, mode, &mut q), S_OK);
+            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+            let context = Box::into_raw(Box::new(tx)).cast();
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, delay, context, Some(report)),
+                S_OK
+            );
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "{mode}");
+            XTaskQueueCloseHandle(q);
+        }
+        crate::process::clear_thread_hooks();
     }
 
     #[test]
