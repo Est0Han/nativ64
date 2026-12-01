@@ -281,6 +281,8 @@ pub struct VkBackend<'g> {
     pub(super) swapchains: HashMap<usize, Option<super::Swapchain<'g>>>,
     pub(super) dump: Option<std::path::PathBuf>,
     pub(super) frames: u64,
+    /// `NATIV64_GPU_TIMES`: the timestamps of the dispatches.
+    pub(super) times: Option<super::gputime::GpuTimes>,
     /// `NATIV64_DUMP_DRAWS`: the snapshots of the frame being recorded.
     pub(super) dd: super::inspect::DrawDump,
     /// The addresses of evicted images not made again since (upload counters): at most one
@@ -488,6 +490,7 @@ impl<'g> VkBackend<'g> {
             swapchains: HashMap::default(),
             dump: None,
             frames: 0,
+            times: super::gputime::GpuTimes::from_env(gpu),
             dd: Default::default(),
             evicted_at: HashSet::default(),
             mem_report: None,
@@ -594,6 +597,9 @@ impl<'g> VkBackend<'g> {
         let tr = super::profile::start();
         self.draw.prefetch_pipelines(lists);
         let r = gpu.submit_once(|d, cb| {
+            if let Some(t) = self.times.as_mut() {
+                t.begin(d, cb);
+            }
             for list in lists {
                 self.stats.lists += 1;
                 self.draw.reset_list();
@@ -627,9 +633,17 @@ impl<'g> VkBackend<'g> {
                 }
                 self.end_rendering(d, cb);
             }
+            if let Some(t) = self.times.as_ref() {
+                t.end(d, cb);
+            }
         });
-        if let Err(e) = r {
-            log_once(format!("replay submission failed: {e}"));
+        match r {
+            Err(e) => log_once(format!("replay submission failed: {e}")),
+            Ok(()) => {
+                if let Some(t) = self.times.as_mut() {
+                    t.collect(&gpu.device);
+                }
+            }
         }
         self.finish_draw_dump();
         self.draw.end();
@@ -1842,6 +1856,9 @@ impl Drop for VkBackend<'_> {
                 }
             }
             self.heap.destroy(&self.gpu.device);
+            if let Some(t) = self.times.take() {
+                t.destroy(&self.gpu.device);
+            }
             self.tex.ring.destroy(self.gpu);
             self.tex.destroy(&self.gpu.device);
         }

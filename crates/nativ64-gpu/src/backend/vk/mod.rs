@@ -12,6 +12,7 @@ mod draw;
 mod fault;
 mod format;
 mod gpumem;
+mod gputime;
 mod image;
 mod imgheap;
 mod inspect;

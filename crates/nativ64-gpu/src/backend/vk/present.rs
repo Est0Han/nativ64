@@ -202,6 +202,9 @@ impl<'g> VkBackend<'g> {
         let _timer = super::profile::present_timer(self.frames);
         if self.frames.is_multiple_of(60) {
             super::profile::report(self.frames, 60);
+            if let Some(t) = self.times.as_mut() {
+                t.report(60);
+            }
         }
         if self.frames.is_multiple_of(600)
             || (super::profile::enabled() && self.frames.is_multiple_of(60))

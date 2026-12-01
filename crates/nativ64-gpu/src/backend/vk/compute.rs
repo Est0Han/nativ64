@@ -21,6 +21,7 @@ use super::pipeline::Outcome;
 use super::replay::{global_barrier, VkBackend};
 use super::rootblock::{self, RootArgs};
 use crate::d3d12::command::Command;
+use crate::d3d12::pipeline::PipelineData;
 use ash::{vk, Device};
 
 /// Dispatches skipped, by reason.
@@ -46,6 +47,23 @@ const MAX_GROUPS: u32 = 65535;
 /// The compute side of a list's state: a fresh `RootArgs` for the compute root signature.
 pub(super) fn new_args() -> RootArgs {
     RootArgs::compute()
+}
+
+/// The compute stage as the shader dump names it (its blob's hash), its size, and whether it
+/// is one of the `ACCC` programs.
+fn program_name(pd: &PipelineData) -> String {
+    pd.stages.first().map_or_else(String::new, |s| {
+        let kind = if s.bytes.windows(4).any(|w| w == b"ACCC") {
+            " ACCC"
+        } else {
+            ""
+        };
+        format!(
+            "cs {:016x} ({} bytes{kind})",
+            crate::shader::fnv1a64(&s.bytes),
+            s.bytes.len()
+        )
+    })
 }
 
 impl VkBackend<'_> {
@@ -152,7 +170,14 @@ impl VkBackend<'_> {
                     super::fault::block_note(&block)
                 )
             });
+            let timed = self
+                .times
+                .as_mut()
+                .is_some_and(|t| t.before(d, cb, pd.serial, groups, || program_name(pd)));
             d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+            if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                t.after(d, cb);
+            }
         }
         global_barrier(d, cb);
         Ok(())

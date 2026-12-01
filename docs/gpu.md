@@ -666,6 +666,10 @@ for that submission: compiling its misses one after the other can hold it for te
   those of the last two frames included, stay within twice it).
 - `NATIV64_PROFILE=1` prints, every 60 presented frames, the seconds spent in each phase of a
   submission (texture sync, write watch, hashing, uploads, recording, dump) and their counters.
+- `NATIV64_GPU_TIMES=<n>` writes a GPU timestamp before and after each compute dispatch (at most
+  4096 per submission) and at each end of the replay's command buffer, and prints every 60
+  presented frames, per frame: the time of the submissions, of all dispatches, and of the `n`
+  programs with the most (pipeline serial, blob hash, size, group counts of the longest).
 - `NATIV64_VIEW_STATS=1` prints, at most every 30 s (on the next view the title creates), the size
   of the view registry (`descriptor.rs`), the records and new entries per second, and the time
   spent recording views (lock wait and whole call, total and max over the period), then the

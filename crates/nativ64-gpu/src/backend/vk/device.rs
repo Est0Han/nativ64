@@ -624,6 +624,27 @@ impl Gpu {
         self.import_align
     }
 
+    /// Nanoseconds per timestamp tick, and the valid bits of the queue's timestamps (0:
+    /// none).
+    pub(super) fn timestamps(&self) -> (f64, u32) {
+        // SAFETY: `phys` belongs to the live instance.
+        unsafe {
+            let limits = self
+                .instance
+                .get_physical_device_properties(self.phys)
+                .limits;
+            let queues = self
+                .instance
+                .get_physical_device_queue_family_properties(self.phys);
+            (
+                limits.timestamp_period.into(),
+                queues
+                    .get(self.queue_family as usize)
+                    .map_or(0, |q| q.timestamp_valid_bits),
+            )
+        }
+    }
+
     /// Record one command buffer with `record`, submit it on the queue and wait on a fence.
     ///
     /// One pool, one command buffer and one fence are created on first use and reset for each
