@@ -239,12 +239,12 @@ impl VkBackend<'_> {
     /// Writes to title memory what the submission, now done, read into staging buffers.
     /// `done` false: the submission failed, and nothing is written.
     pub(super) fn finish_readbacks(&mut self, done: bool) {
-        let written = self.gpu_written.clone();
-        for p in std::mem::take(&mut self.readbacks) {
-            if !done {
-                continue;
-            }
-            let d = &self.gpu.device;
+        let readbacks = std::mem::take(&mut self.readbacks);
+        if !done {
+            return;
+        }
+        let (written, d) = (&self.gpu_written, &self.gpu.device);
+        for p in readbacks {
             let n = (p.row * p.rows * p.slices) as usize;
             // SAFETY: host-visible, coherent memory of at least `n` bytes, freed after this.
             let mapped =
