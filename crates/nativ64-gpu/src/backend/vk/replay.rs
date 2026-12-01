@@ -1470,6 +1470,13 @@ impl<'g> VkBackend<'g> {
             self.stats.copies += 1;
             return;
         }
+        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
+            // the CPU finishes that texture copy after the submission: this one, on the GPU or the
+            // CPU fallback, reads old bytes
+            log_once(
+                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
+            );
+        }
         // the second import may retire the first's buffer: translate the source again (a hit)
         let m = self.draw.mem.translate(src, len).and_then(|_| {
             let t = self.draw.mem.translate(dst, len)?;
@@ -1483,12 +1490,6 @@ impl<'g> VkBackend<'g> {
             self.stats.copies += 1;
             return;
         };
-        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
-            // the CPU finishes that texture copy after the submission: this one reads old bytes
-            log_once(
-                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
-            );
-        }
         let overlap = src < dst + len && dst < src + len;
         let via = match overlap {
             false => None,
