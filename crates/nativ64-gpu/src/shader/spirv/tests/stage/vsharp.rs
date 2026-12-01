@@ -414,3 +414,53 @@ fn two_loads_joined_by_a_phi_switch_together_or_not_at_all() {
         );
     }
 }
+
+#[test]
+fn the_numeric_t_sharp_words_one_to_four_are_the_words_of_the_record() {
+    // the bits of each word the view record rebuilds (`numeric_fields`)
+    let masks = [0xc000_0000u32, 0x3fff_ffff, 0xf00f_f000, 0xffff_1fff];
+    let words: Vec<Vec<u32>> = masks
+        .iter()
+        .enumerate()
+        .map(|(k, mask)| {
+            let read = format!("s_and_b32 s10, s{}, 0x{mask:x}", k + 1);
+            translate_words(&[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx8 s[0:7], s[8:9], 0x0",
+                &read,
+                "v_mov_b32 v4, s10",
+                "exp pos0, v4, v4, v4, v4 done",
+            ])
+        })
+        .collect();
+    let texture = |kind, w: [u32; 4]| Record {
+        kind,
+        format: 28,
+        lo: w[0],
+        hi: w[1],
+        size: w[2],
+        stride: w[3],
+        selectors: 0,
+    };
+    let records = [
+        (
+            1,
+            texture(2, [0xc000_0000, 0x1234_5678, 0x9abc_f000, 0x0003_0005]),
+        ),
+        (2, texture(3, [1, 2, 3, 0x0001_0000])),
+        (3, texture(2, [0xffff_ffff; 4])),
+        // a buffer record is no texture: zeros, not its stride
+        (4, Record::buffer(0x10, 0, 0x100, 16)),
+        // neither is a record of another kind
+        (5, texture(0, [9, 9, 9, 9])),
+    ];
+    for (index, r) in &records {
+        let vm = machine(0, &[(0, *index)], &records);
+        let is_texture = r.kind == 2 || r.kind == 3;
+        let rec = [r.lo, r.hi, r.size, r.stride];
+        for (k, w) in words.iter().enumerate() {
+            let want = if is_texture { rec[k] & masks[k] } else { 0 };
+            assert_eq!(vm.run(w)[0], want, "view {index}, word {}", k + 1);
+        }
+    }
+}

@@ -553,22 +553,10 @@ fn numeric_fields(width: usize, word: usize, role: u32) -> u32 {
         (8, 1, 0 | 2) => 0xc000_0000, // WIDTH low two bits
         (8, 2, 0 | 2) => 0x3fff_ffff, // console WIDTH high fourteen bits, HEIGHT
         (8, 3, 0 | 2) => 0xf00f_f000, // BASE_LEVEL, LAST_LEVEL, TYPE
+        (8, 4, 0 | 2) => 0xffff_1fff, // DEPTH, BASE_ARRAY
         (4, 1, 1) => 0x3fff_0000,     // STRIDE
         (4, 2, 0 | 1) => u32::MAX,    // NUM_RECORDS
         (4, 3, 1) => 0x0000_0fff,     // DST_SEL
-        _ => 0,
-    }
-}
-
-/// Opaque descriptor bits a shader still observes although no view record rebuilds them:
-/// T# word 4 DEPTH (GFX10 bits 12:0) is what a size query returns as the array size or the
-/// 3D depth. A join that cuts the descriptor's other words keeps the demand on these, so
-/// reading them as numbers is refused as before. Word 0 is BASE_ADDRESS (or the sampler's
-/// clamp and filter state): no query returns it; its one observable use, a null-descriptor
-/// test, compares it with a constant, which the join keeps whole (see `numeric_demand`).
-fn observable_fields(width: usize, word: usize, role: u32) -> u32 {
-    match (width, word, role) {
-        (8, 4, 2) => 0x0000_1fff, // DEPTH
         _ => 0,
     }
 }
@@ -680,8 +668,8 @@ fn numeric_demand(
                 // join is the computed one. No shader can observe the base address, the
                 // array base or the filter and clamp state of a view, so the opaque bits of
                 // the descriptor edge are never read as numbers (the source's value there
-                // is undefined); only the bits a view record reconstructs, or a query
-                // observes, keep their demand. A constant on the other edge is no computed
+                // is undefined); only the bits a view record reconstructs (sizes, mips,
+                // type, depth and array base) keep their demand. A constant on the other edge is no computed
                 // value: phi(word, 0) tested against zero is a null-descriptor test, which
                 // reads the descriptor itself, so such a join keeps its whole demand.
                 let mixed = p
@@ -906,9 +894,7 @@ pub(in crate::shader::spirv) fn analyze(
         let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
         if role == 2 || role == 4 {
             for (word, (_, v)) in i.dsts.iter().enumerate() {
-                let fields = numeric_fields(i.dsts.len(), word, role)
-                    | observable_fields(i.dsts.len(), word, role);
-                image_words.insert(*v, fields);
+                image_words.insert(*v, numeric_fields(i.dsts.len(), word, role));
             }
         }
     }
@@ -1333,7 +1319,7 @@ impl<'a> Tr<'a> {
 
     /// Proven size/type/mip fields of the image descriptor the registry index names,
     /// from its numeric view record (kind 2 or 3), independent of SRV/UAV image binding.
-    fn texture_words(&mut self, index: u32) -> [u32; 3] {
+    fn texture_words(&mut self, index: u32) -> [u32; 4] {
         let rec = self.record(index);
         let tb = self.g.t_bool();
         let tu = self.g.t_u32();
@@ -1343,7 +1329,7 @@ impl<'a> Tr<'a> {
         let sampled = self.g.op(Op::IEqual, tb, &[kind, two]);
         let storage = self.g.op(Op::IEqual, tb, &[kind, three]);
         let is_texture = self.g.op(Op::LogicalOr, tb, &[sampled, storage]);
-        [8, 12, 16].map(|o| {
+        [8, 12, 16, 20].map(|o| {
             let a = self.add_k64(rec, o);
             let w = self.bda_u32(a);
             let zero = self.g.k(0);

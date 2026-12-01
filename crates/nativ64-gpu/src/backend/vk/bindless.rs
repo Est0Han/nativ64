@@ -12,8 +12,8 @@
 //!   (`dst_sel`: the four RDNA component selectors; `element`: the typed decoding of the format, `shader::resource::typed_code`), in a
 //!   host-visible, device-addressable buffer that grows by doubling. Kind 1 is a buffer (the
 //!   address already translated to the device). Kind 2 is a sampled texture, `{2, dxgi format,
-//!   u32 word1, u32 word2, u32 word3, 0, 0, 0}`: words 1 to 3 of the image descriptor the
-//!   console would hold (size, mip range, type), for programs that compute with them. Kind 3
+//!   u32 word1, u32 word2, u32 word3, u32 word4, 0, 0}`: words 1 to 4 of the image descriptor the
+//!   console would hold (size, mip range, type, array range or depth), for programs that compute with them. Kind 3
 //!   is an unordered texture (`{3, dxgi format, 0, ...}`); kind 0 is anything else.
 //! * `HostBuf`: a persistently mapped, device-addressable buffer (the table and the arena).
 //!
@@ -496,14 +496,14 @@ fn image_record(view: &View) -> Option<[u8; RECORD]> {
     Some(r)
 }
 
-/// `(dxgi format, image descriptor words 1 to 3)` of a 1D, 2D, 3D or cube
+/// `(dxgi format, image descriptor words 1 to 4)` of a 1D, 2D, 3D or cube
 /// texture view: word 1 bits 30-31 and word 2 bits 0-13 are the width - 1, word 2 bits 14-29 the
 /// height - 1, word 3 bits 12-15 the base level, 16-19 the last one, 28-31 the type (8 1D, 9 2D,
 /// 10 3D, 11 cube, 12 1D array, 13 2D array). Console dimension widths are layout facts documented in
 /// VIctory-mirror `victory-shader/src/emit/mod.rs`, matching the corpus's 16-bit extracts;
 /// xcl-mirror `gpu/desc.rs` has the narrower generic GFX10 dimension fields. Other bits
 /// (native address, format, swizzle, tiling) are opaque and numeric reads are refused.
-fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
+fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let (rd, desc, unordered) = match view {
         View::Shader(res, desc) => (info_of_checked(*res as *mut _)?.0, *desc, false),
         View::Unordered(res, _, desc) => (info_of_checked(*res as *mut _)?.0, *desc, true),
@@ -549,6 +549,35 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
         }
     };
     let last = base.saturating_add(levels.max(1) - 1).min(mips - 1);
+    // Word 4: DEPTH (bits 12:0) is the last array slice of an array or cube view, depth - 1 at
+    // the base mip of a volume, else 0; BASE_ARRAY (bits 31:16) the first slice. The slice
+    // range is clamped to the resource as `textures.rs` clamps the Vulkan view.
+    let all_layers = if rd.dimension == TEXTURE3D {
+        1
+    } else {
+        u32::from(rd.depth_or_array_size).max(1)
+    };
+    let (first, count) = match desc {
+        None if matches!(ty, 12 | 13) => (0, all_layers),
+        Some(w) => match (w[1], unordered) {
+            (3 | 5, false) => (w[5], w[6]),
+            (3 | 5, true) => (w[3], w[4]),
+            (10, false) => (w[5], w[6].saturating_mul(6)),
+            (9, false) => (0, 6),
+            _ => (0, 1),
+        },
+        None => (0, 1),
+    };
+    let first = first.min(all_layers - 1);
+    let count = count.min(all_layers - first).max(1);
+    let (depth, base_array) = match ty {
+        10 => (
+            (u32::from(rd.depth_or_array_size) >> base.min(31)).max(1) - 1,
+            0,
+        ),
+        11..=13 => (first + count - 1, first),
+        _ => (0, 0),
+    };
     let width = (rd.width.max(1) - 1) as u32;
     let height = rd.height.max(1) - 1;
     Some((
@@ -557,6 +586,7 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 3])> {
             (width & 3) << 30,
             (width >> 2 & 0x3fff) | (height & 0xffff) << 14,
             (base & 0xf) << 12 | (last & 0xf) << 16 | ty << 28,
+            depth & 0x1fff | (base_array & 0xffff) << 16,
         ],
     ))
 }
@@ -1032,6 +1062,69 @@ mod tests {
         ] {
             assert_eq!(image_record(&view), None);
         }
+    }
+
+    fn layered(dimension: u32, depth_or_array_size: u16, mips: u16) -> usize {
+        resource_at(
+            0x1000,
+            crate::d3d12::resource::ResourceDesc {
+                dimension,
+                alignment: 0,
+                width: 256,
+                height: 256,
+                depth_or_array_size,
+                mip_levels: mips,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn word_four_of_a_view_is_its_depth_and_array_base() {
+        let word4 = |view: View| texture_words(&view).unwrap().1[3];
+        let d = |first: u32, last: u32| last & 0x1fff | first << 16;
+        let arr = layered(TEXTURE2D, 10, 4);
+        // the whole resource: an array of 10, a plain texture, a volume of 16 slices
+        assert_eq!(word4(View::Shader(arr, None)), d(0, 9));
+        assert_eq!(word4(View::Shader(layered(TEXTURE2D, 1, 4), None)), 0);
+        assert_eq!(word4(View::Shader(layered(TEXTURE3D, 16, 5), None)), 15);
+        // 2D array views: slices 3..3+4, an unbounded size clamped to the resource
+        let view =
+            |dim: u32, first: u32, size: u32| Some([28, dim, 0x1688, 0, 4, first, size, 0, 0, 0]);
+        assert_eq!(word4(View::Shader(arr, view(5, 3, 4))), d(3, 6));
+        assert_eq!(word4(View::Shader(arr, view(5, 3, u32::MAX))), d(3, 9));
+        assert_eq!(word4(View::Shader(arr, view(5, 40, 2))), d(9, 9));
+        // a plain 2D view of an array is one slice: depth 0, base 0
+        assert_eq!(word4(View::Shader(arr, view(4, 3, 4))), 0);
+        // a cube is six faces, a cube array six per cube
+        let cubes = layered(TEXTURE2D, 18, 4);
+        assert_eq!(word4(View::Shader(cubes, view(9, 0, 0))), d(0, 5));
+        assert_eq!(word4(View::Shader(cubes, view(10, 1, 2))), d(1, 12));
+        // a volume view of mip 2: the depth at that mip, less one
+        let vol = layered(TEXTURE3D, 16, 5);
+        assert_eq!(
+            word4(View::Shader(
+                vol,
+                Some([28, 8, 0x1688, 2, 3, 0, 0, 0, 0, 0])
+            )),
+            3
+        );
+        // unordered views: the array range sits one word earlier in the description
+        let uav = |dim: u32, mip: u32, first: u32, size: u32| {
+            Some([28, dim, mip, first, size, 0, 0, 0, 0, 0])
+        };
+        assert_eq!(word4(View::Unordered(arr, 0, uav(5, 1, 2, 3))), d(2, 4));
+        assert_eq!(word4(View::Unordered(vol, 0, uav(8, 1, 0, 0))), 7);
+        assert_eq!(word4(View::Unordered(arr, 0, None)), d(0, 9));
+        // the record carries it at byte 20, for kinds 2 and 3
+        let rec = image_record(&View::Shader(arr, view(5, 3, 4))).unwrap();
+        assert_eq!(u32_at(&rec, 20), d(3, 6));
+        let rec = image_record(&View::Unordered(arr, 0, uav(5, 1, 2, 3))).unwrap();
+        assert_eq!((u32_at(&rec, 0), u32_at(&rec, 20)), (3, d(2, 4)));
     }
 
     fn texture_with(width: u64, height: u32, mips: u16) -> usize {

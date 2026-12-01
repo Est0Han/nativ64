@@ -1340,3 +1340,8 @@ cf0800f804050405	exp pos0, v4, v5, v4, v5 done
 04ff0a8700e0ffff	s_and_b32 s10, s4, 0xffffe000
 008007bf	s_cmp_lg_u32 s0, 0
 81800a85	s_cselect_b32 s10, 1, 0
+00ff0a87ff1f0000	s_and_b32 s10, s0, 0x1fff
+01ff0a87000000c0	s_and_b32 s10, s1, 0xc0000000
+02ff0a87ffffff3f	s_and_b32 s10, s2, 0x3fffffff
+03ff0a8700f00ff0	s_and_b32 s10, s3, 0xf00ff000
+04ff0a87ff1fffff	s_and_b32 s10, s4, 0xffff1fff

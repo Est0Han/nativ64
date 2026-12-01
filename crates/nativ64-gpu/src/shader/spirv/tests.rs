@@ -5764,12 +5764,11 @@ pub(crate) mod stage {
             assert_eq!(chunk, 9);
             assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
         }
-        // T# word 4 DEPTH is what a size query returns (array size, 3D depth): its bits keep
-        // their demand through the join, the word's other opaque bits do not.
+        // T# word 4 (DEPTH, BASE_ARRAY) is rebuilt from the view record: its bits keep their
+        // demand through the join and the program still translates.
         let depth = ["s_and_b32 s10, s4, 0x1fff", "v_mov_b32 v4, s10"];
-        let (chunk, op) = refused(&ps_tables(&join("s_add_u32 s4, s8, 4", &depth)));
-        assert_eq!(chunk, 9);
-        assert!(op.contains("word 4 (DEPTH or BASE_ARRAY)"), "{op}");
+        let t = translate_full(&ps_tables(&join("s_add_u32 s4, s8, 4", &depth)), None);
+        assert!(!t.memory_addresses);
         let rest = ["s_and_b32 s10, s4, 0xffffe000", "v_mov_b32 v4, s10"];
         let t = translate_full(&ps_tables(&join("s_add_u32 s4, s8, 4", &rest)), None);
         assert!(!t.memory_addresses);
@@ -5779,11 +5778,11 @@ pub(crate) mod stage {
     fn image_descriptor_words_used_as_numbers_are_refused() {
         let (chunk, op) = refused(&ps_tables(&ps_after(
             &TEX_CONST_SAMPLER,
-            &[SAMPLE_2D, "s_and_b32 s10, s4, 0x1fff", "v_mov_b32 v4, s10"],
+            &[SAMPLE_2D, "s_and_b32 s10, s0, 0x1fff", "v_mov_b32 v4, s10"],
         )));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
-        assert!(op.contains("word 4 (DEPTH or BASE_ARRAY)"), "{op}");
+        assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
         assert!(op.contains("s_load_dwordx8 at +"), "{op}");
         assert!(op.contains("requested field is not reconstructed"), "{op}");
     }
@@ -5893,15 +5892,14 @@ pub(crate) mod stage {
             "s_bfe_u32 s12, s3, 0x4000c",
         ];
         let loads = |p: &ParsedShader| count_op(&translate_full(p, None).words, 61);
-        // the index, then the record's kind and words 1 to 3
+        // the index, then the record's kind and words 1 to 4
         let none = ["s_mov_b32 s10, 0", "s_mov_b32 s11, 0", "s_mov_b32 s12, 0"];
         assert!(loads(&program(&used)) >= loads(&program(&none)) + 4);
-        // word 4 of the descriptor is not provided
+        // word 5 of the descriptor is not provided
         let (chunk, op) = refused(&program(&[
-            "s_and_b32 s5, s4, 0xff",
-            "v_mov_b32 v4, s5",
+            "s_bfe_u32 s10, s5, 0x40004",
+            "v_mov_b32 v4, s10",
             "exp pos0, v4, v4, v4, v4 done",
-            "s_mov_b32 s10, 0",
             "s_mov_b32 s11, 0",
             "s_mov_b32 s12, 0",
         ]));
@@ -5945,7 +5943,7 @@ pub(crate) mod stage {
             "s_mov_b32 s10, s0",
             "s_bfe_u32 s10, s1, 0x90014",
             "s_and_b32 s10, s3, 0xfff",
-            "s_and_b32 s10, s4, 0x1fff",
+            "s_bfe_u32 s10, s5, 0x40004",
         ] {
             let (_, op) = refused(&program(&[used, "v_mov_b32 v4, s10"], true));
             assert!(op.contains("used as numbers"), "{op}");
@@ -6029,7 +6027,7 @@ pub(crate) mod stage {
         for (used, word, field) in [
             ("s_bfe_u32 s10, s1, 0x90014", "word 1", "FORMAT"),
             ("s_and_b32 s10, s3, 0xfff", "word 3", "DST_SEL"),
-            ("s_and_b32 s10, s4, 0x1fff", "word 4", "DEPTH"),
+            ("s_and_b32 s10, s0, 0x1fff", "word 0", "BASE_ADDRESS"),
             ("s_bfe_u32 s10, s5, 0x40004", "word 5", "MAX_MIP"),
         ] {
             let p = ps_tables(&ps_after(
@@ -6115,13 +6113,13 @@ pub(crate) mod stage {
             &TEX_CONST_SAMPLER,
             &[
                 SAMPLE_2D,
-                "s_and_b32 s10, s4, 0x1fff",
+                "s_and_b32 s10, s0, 0x1fff",
                 "s_cbranch_scc0 1",
                 "s_mov_b32 s10, 0",
                 "v_mov_b32 v4, s10",
             ],
         )));
-        assert!(op.contains("word 4"), "{op}");
+        assert!(op.contains("word 0"), "{op}");
         // A wholly unused copy of the native address does not expose the registry index.
         translate_full(
             &vs_with(
