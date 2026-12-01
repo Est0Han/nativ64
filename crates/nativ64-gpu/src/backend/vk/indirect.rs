@@ -22,6 +22,7 @@ use crate::d3d12::resource::info_of;
 use crate::d3d12::signature::CommandSignatureData;
 use crate::xobj::{Iface, XObject};
 use ash::{vk, Device};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 /// `D3D12_INDIRECT_ARGUMENT_TYPE` values run here.
@@ -59,8 +60,13 @@ impl Kind {
 fn skipped_by_env(kind: Kind) -> bool {
     static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let v = V.get_or_init(|| std::env::var("NATIV64_INDIRECT_SKIP").unwrap_or_default());
+    skip_list_has(v, kind)
+}
+
+/// Whether the comma- or space-separated `list` names `kind`.
+fn skip_list_has(list: &str, kind: Kind) -> bool {
     let name = format!("{kind:?}");
-    v.split([',', ' ']).any(|k| k == name)
+    list.split([',', ' ']).any(|k| k == name)
 }
 
 /// An `ExecuteIndirect` ready to record: the argument records and the optional count, in
@@ -68,6 +74,8 @@ fn skipped_by_env(kind: Kind) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Indirect {
     pub kind: Kind,
+    /// The title address of the first record (read on the CPU by diagnostics only).
+    pub address: u64,
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub stride: u32,
@@ -186,6 +194,7 @@ pub(super) fn resolve(
     };
     Ok(Some(Indirect {
         kind,
+        address: at,
         buffer: m.buffer,
         offset: m.offset,
         stride: s.stride,
@@ -234,6 +243,15 @@ impl VkBackend<'_> {
             Ok(Some(i)) => match i.kind {
                 Kind::Dispatch => {
                     self.stats.dispatches += 1;
+                    if let Some(skip) = self.dispatch_diagnostic(&i) {
+                        self.stats.draw_skips.state += 1;
+                        super::skiptally::note(
+                            "indirect",
+                            || skip.clone(),
+                            "NATIV64_INDIRECT_PIPES",
+                        );
+                        return;
+                    }
                     self.dispatch_with(d, cb, Groups::Indirect(i));
                 }
                 Kind::Mesh => {
@@ -299,6 +317,47 @@ impl VkBackend<'_> {
     }
 }
 
+impl VkBackend<'_> {
+    /// `NATIV64_INDIRECT_PIPES=<hashes>` (diagnostic): logs each indirect dispatch pipeline
+    /// with its first record's group counts as the CPU sees them (at the 1st, 2nd, 4th...
+    /// execution), and skips those whose stage hashes contain one of the comma-separated
+    /// `hashes` (`log` matches none). Returns the pipeline when skipped.
+    fn dispatch_diagnostic(&self, i: &Indirect) -> Option<String> {
+        static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let list = V
+            .get_or_init(|| std::env::var("NATIV64_INDIRECT_PIPES").ok())
+            .as_deref()?;
+        static SEEN: std::sync::Mutex<BTreeMap<String, u64>> =
+            std::sync::Mutex::new(BTreeMap::new());
+        let p = self.describe_bound_pipeline();
+        let stages = p.split_once(' ').map_or(p.as_str(), |(_, s)| s).to_string();
+        let n = {
+            let mut seen = SEEN.lock().unwrap();
+            let n = seen.entry(stages.clone()).or_default();
+            *n += 1;
+            *n
+        };
+        let skip = list
+            .split([',', ' '])
+            .any(|h| !h.is_empty() && h != "log" && stages.contains(h));
+        if n.is_power_of_two() {
+            // SAFETY: diagnostic read of title memory the GPU reads too (translated above).
+            let g: [u32; 3] = std::array::from_fn(|k| unsafe {
+                std::ptr::read_volatile((i.address + 4 * k as u64) as *const u32)
+            });
+            eprintln!(
+                "nativ64-gpu: indirect dispatch {stages} x{n} max {} stride {} args {:#x} \
+                 first {g:?}{}",
+                i.max,
+                i.stride,
+                i.address,
+                if skip { " (skipped)" } else { "" }
+            );
+        }
+        skip.then_some(stages)
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -354,6 +413,13 @@ pub(super) mod tests {
         assert!(kind_of(&[[5, 0, 0, 1], [0, 0, 0, 0]], 20).is_err());
         assert!(kind_of(&[[9, 0, 0, 0]], 108).is_err());
         assert!(kind_of(&[], 16).is_err());
+    }
+
+    #[test]
+    fn skip_lists_name_kinds() {
+        assert!(skip_list_has("Dispatch", Kind::Dispatch));
+        assert!(!skip_list_has("Dispatch", Kind::Mesh));
+        assert!(skip_list_has("Draw, Mesh", Kind::Mesh));
     }
 
     #[test]

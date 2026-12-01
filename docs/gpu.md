@@ -627,9 +627,12 @@ dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the q
 buffer is built from the count), argument spans outside their buffer. Group counts are on the
 GPU, so they are not checked against device limits as direct ones are.
 `NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`, `Mesh`)
-skips those kinds, to tell which one a behaviour depends on: with indirect dispatches replayed,
-the title stops at scene entry on its own `int3` (a fixed object pool of its own runs empty);
-`NATIV64_INDIRECT_SKIP=Dispatch` avoids it.
+skips those kinds, to tell which one a behaviour depends on. `NATIV64_INDIRECT_PIPES=<hashes>`
+logs each indirect dispatch pipeline with its first record's group counts as the CPU sees them
+(at its 1st, 2nd, 4th... execution) and skips the pipelines whose stage hashes contain one of the
+comma-separated `hashes` (`log` skips none). The title's stop on its own `int3` at scene entry (a
+fixed pool of map entities, 22500 of 0xe0 bytes, runs full while the load before the scene
+instantiates map data) also happens with indirect dispatches skipped: it does not come from them.
 
 `ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
 target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory
