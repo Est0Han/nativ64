@@ -1664,7 +1664,9 @@ impl Tr<'_> {
             Ok(())
         })?;
         self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
-        Ok(self.g.load(tu, value_at))
+        let value = self.g.load(tu, value_at);
+        self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
+        Ok(value)
     }
 
     /// True when the branch of block `b` is taken.

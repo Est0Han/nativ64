@@ -8125,7 +8125,7 @@ pub(crate) mod stage {
                 let t = io::translate_stage(&p, &[], None, host).unwrap();
                 validate(&t.words);
                 let barriers = insts(&t.words).iter().filter(|(op, _)| *op == 224).count();
-                assert_eq!(barriers, mesh + if host == 32 { 6 } else { 0 });
+                assert_eq!(barriers, mesh + if host == 32 { 8 } else { 0 });
                 // Two dwords per console wave; no new buffers or per-pipeline CPU cache.
                 let scratch = insts(&t.words)
                     .iter()
