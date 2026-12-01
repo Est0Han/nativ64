@@ -87,8 +87,8 @@ and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
   commands replayed on **Vulkan 1.3** (own backend, no vkd3d), with a Wayland swapchain
   ([`docs/gpu.md`](docs/gpu.md)).
 - **Own shader translator.** RDNA2 (GFX10) programs become SPIR-V, including compute, mesh,
-  pixel and vertex stages. At `e14b956` (subgroup 32), **12,200 of 19,066 programs** translate
-  and pass `spirv-val`: **1,117 of 2,718 compute, 5,877 of 6,681 mesh, 4,089 of 8,517 pixel
+  pixel and vertex stages. At `338afb8` (subgroup 32), **12,279 of 19,066 programs** translate
+  and pass `spirv-val`: **1,196 of 2,718 compute, 5,877 of 6,681 mesh, 4,089 of 8,517 pixel
   and 1,117 of 1,150 vertex** ([details](docs/shaders.md#reported-corpus-snapshot)).
   Passing `spirv-val` is not proof of correct rendering.
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
