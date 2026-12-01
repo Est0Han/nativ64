@@ -271,6 +271,44 @@ fn is_copy(i: &Inst) -> bool {
     matches!(i.instr.name(), "s_mov_b32" | "s_mov_b64")
 }
 
+/// Prove opaque indices through cycles of scalar copies, phis and spill slots. A forward
+/// least fixed point alone cannot enter a loop-carried phi. First find values reachable
+/// from a table index, then remove every value with any unproved input, including its
+/// dependent cycles. Thus neither a rootless cycle nor a mixed numeric phi is an index.
+fn index_closure(roots: &HashSet<Val>, flow: &HashMap<Val, Vec<Src>>) -> HashSet<Val> {
+    let mut users: HashMap<Val, Vec<Val>> = HashMap::default();
+    for (&dst, srcs) in flow {
+        for src in srcs {
+            if let Src::Val(v) = src {
+                users.entry(*v).or_default().push(dst);
+            }
+        }
+    }
+    let mut indices = roots.clone();
+    let mut work: Vec<_> = roots.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        for &dst in users.get(&v).into_iter().flatten() {
+            if indices.insert(dst) {
+                work.push(dst);
+            }
+        }
+    }
+    work.extend(indices.iter().filter(|v| !roots.contains(*v)).copied());
+    while let Some(v) = work.pop() {
+        if !indices.contains(&v) || roots.contains(&v) {
+            continue;
+        }
+        if !flow[&v]
+            .iter()
+            .all(|s| matches!(s, Src::Val(src) if indices.contains(src)))
+        {
+            indices.remove(&v);
+            work.extend(users.get(&v).into_iter().flatten().copied());
+        }
+    }
+    indices
+}
+
 /// Whether operand `j` of `i` (of `n`) is a place a descriptor goes.
 fn descriptor_operand(i: &Inst, j: usize, n: usize) -> bool {
     match i.instr.enc {
@@ -641,65 +679,49 @@ pub(in crate::shader::spirv) fn analyze(
             _ => {}
         }
     }
-    let spilled = |a: &Analysis, slot: &(u16, u8)| {
-        slot_writes.get(slot).is_some_and(|w| {
-            w.iter()
-                .all(|s| matches!(s, Src::Val(v) if a.loaded.contains(v)))
-        })
-    };
-    // Copies, phis and spill slots preserve the opaque index only for word zero.
-    loop {
-        let before = (a.loaded.len(), a.origin.len());
-        for blk in &f.blocks {
-            for p in &blk.phis {
-                if !p.args.is_empty()
-                    && p.args
-                        .iter()
-                        .all(|(_, s)| matches!(s, Src::Val(v) if a.loaded.contains(v)))
-                {
-                    a.loaded.insert(p.dst);
-                    let mut from = p.args.iter().filter_map(|(_, s)| match s {
-                        Src::Val(v) if *v != p.dst => Some(a.origin.get(v).copied()),
-                        _ => None,
-                    });
-                    if let Some(Some(o)) = from.next() {
-                        if from.all(|x| x == Some(o)) {
-                            a.origin.insert(p.dst, o);
-                        }
-                    }
-                }
+    let mut flow: HashMap<Val, Vec<Src>> = HashMap::default();
+    for blk in &f.blocks {
+        for p in &blk.phis {
+            if !p.args.is_empty() {
+                flow.insert(p.dst, p.args.iter().map(|(_, s)| *s).collect());
             }
-            for i in blk.insts.iter().filter(|i| is_copy(i)) {
-                for (j, (reg, val)) in i.dsts.iter().enumerate() {
-                    let from = i.srcs.first().and_then(|s| s.get(j));
-                    if *reg != Reg::Scc && matches!(from, Some(Src::Val(v)) if a.loaded.contains(v))
-                    {
-                        a.loaded.insert(*val);
-                        if let Some(Src::Val(v)) = from {
-                            if let Some(&o) = a.origin.get(v) {
-                                a.origin.insert(*val, o);
-                            }
-                        }
+        }
+        for i in blk.insts.iter().filter(|i| is_copy(i)) {
+            for (j, (reg, val)) in i.dsts.iter().enumerate() {
+                if *reg != Reg::Scc {
+                    if let Some(s) = i.srcs.first().and_then(|s| s.get(j)) {
+                        flow.insert(*val, vec![*s]);
                     }
                 }
             }
         }
-        for (dst, slot) in &slot_reads {
-            if a.loaded.contains(dst) || !spilled(&a, slot) {
+    }
+    for (dst, slot) in &slot_reads {
+        if let Some(writes) = slot_writes.get(slot).filter(|w| !w.is_empty()) {
+            flow.insert(*dst, writes.clone());
+        }
+    }
+    a.loaded = index_closure(&a.loaded, &flow);
+    // A table index may have several origins. Keep an exact table offset only when
+    // all inputs agree; a cyclic or disagreeing origin can still use the run-time view.
+    loop {
+        let before = a.origin.len();
+        for (&dst, srcs) in &flow {
+            if !a.loaded.contains(&dst) || a.origin.contains_key(&dst) {
                 continue;
             }
-            a.loaded.insert(*dst);
-            let mut from = slot_writes[slot].iter().map(|s| match s {
-                Src::Val(v) => a.origin.get(v).copied(),
-                _ => None,
+            let mut from = srcs.iter().filter_map(|s| match s {
+                Src::Val(v) if *v != dst => Some(a.origin.get(v).copied()),
+                Src::Val(_) => None,
+                _ => Some(None),
             });
             if let Some(Some(o)) = from.next() {
                 if from.all(|x| x == Some(o)) {
-                    a.origin.insert(*dst, o);
+                    a.origin.insert(dst, o);
                 }
             }
         }
-        if (a.loaded.len(), a.origin.len()) == before {
+        if a.origin.len() == before {
             break;
         }
     }
@@ -3480,5 +3502,34 @@ impl<'a> Tr<'a> {
         let (wg, sem) = (self.g.k(2), self.g.k(0x108));
         self.g.op0(Op::ControlBarrier, &[wg, wg, sem]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn cycles_need_table_roots_and_no_numeric_or_undefined_inputs() {
+        let roots = [Val(0), Val(1)].into_iter().collect();
+        let flow = [
+            (Val(2), vec![Src::Val(Val(0)), Src::Val(Val(3))]),
+            (Val(3), vec![Src::Val(Val(2))]),
+            (Val(4), vec![Src::Val(Val(4))]), // no table root
+            (Val(5), vec![Src::Val(Val(1)), Src::Val(Val(6))]),
+            (Val(6), vec![Src::Val(Val(5)), Src::Const(0)]), // poisons the cycle
+            (Val(7), vec![Src::Val(Val(2)), Src::Val(Val(1))]),
+            (Val(8), vec![Src::Val(Val(7)), Src::Undef]),
+            (Val(9), vec![Src::Val(Val(8))]), // poisons downstream copies too
+            (Val(10), vec![Src::Val(Val(0)), Src::Val(Val(11))]), // user argument
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            index_closure(&roots, &flow),
+            [Val(0), Val(1), Val(2), Val(3), Val(7)]
+                .into_iter()
+                .collect()
+        );
     }
 }

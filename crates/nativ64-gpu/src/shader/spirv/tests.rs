@@ -5295,6 +5295,68 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn a_loop_carried_descriptor_index_stays_symbolic() {
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+            "s_mov_b32 s10, s8",
+            // s0's loop phi refers back through two copies, not directly to itself.
+            "s_mov_b32 s12, s0",
+            "s_mov_b32 s0, s12",
+            "s_buffer_load_dword s4, s[0:3], 0x10",
+            "s_sub_u32 s10, s10, 1",
+            "s_cmp_lg_u32 s10, 0",
+            "s_cbranch_scc1 65529",
+        ]);
+        let t = translate_full(&vs_with(&lines, one_table), None);
+        // The loop still executes and the buffer is read through the view table.
+        assert_eq!(count_op(&t.words, 246), 1); // OpLoopMerge
+        assert!(aligned_loads(&t.words, 8) >= 1);
+    }
+
+    #[test]
+    fn a_loop_carried_spilled_descriptor_index_stays_symbolic() {
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+            "s_mov_b32 s10, s8",
+            "v_writelane_b32 v20, s0, 0",
+            "v_readlane_b32 s0, v20, 0",
+            "s_buffer_load_dword s4, s[0:3], 0x10",
+            "v_writelane_b32 v20, s0, 0",
+            "s_sub_u32 s10, s10, 1",
+            "s_cmp_lg_u32 s10, 0",
+            "s_cbranch_scc1 65527",
+        ]);
+        let t = translate_full(&vs_with(&lines, one_table), None);
+        assert_eq!(count_op(&t.words, 246), 1); // OpLoopMerge
+        assert!(aligned_loads(&t.words, 8) >= 1);
+    }
+
+    #[test]
+    fn loop_carried_indices_cannot_mix_with_numbers() {
+        for number in ["s_mov_b32 s12, s8", "s_mov_b32 s12, 0"] {
+            let lines = vs_lines(&[
+                "s_mov_b32 s9, 0",
+                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                "s_mov_b32 s10, s8",
+                "s_mov_b32 s12, s0",
+                "s_cmp_eq_u32 s10, 0",
+                "s_cbranch_scc0 1",
+                number,
+                "s_mov_b32 s0, s12",
+                "s_buffer_load_dword s4, s[0:3], 0x10",
+                "s_sub_u32 s10, s10, 1",
+                "s_cmp_lg_u32 s10, 0",
+                "s_cbranch_scc1 65526",
+            ]);
+            let (chunk, op) = refused(&vs_with(&lines, one_table));
+            assert_eq!(chunk, 9);
+            assert!(op.contains("word 0 (BASE_ADDRESS)"), "{number}: {op}");
+        }
+    }
+
+    #[test]
     fn descriptor_words_used_as_numbers_are_refused() {
         let lines = vs_lines(&[
             "s_mov_b32 s9, 0",

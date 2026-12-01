@@ -1098,3 +1098,11 @@ c102047e	v_mov_b32 v2, 0xffffffff
 127e928a	[w64] s_andn2_b64 s[18:19], s[18:19], exec
 f9ff85bf	[w64] s_cbranch_scc1 -7
 0404febe	[w64] s_mov_b64 exec, s[4:5]
+
+0c0380be	s_mov_b32 s0, s12
+08038abe	s_mov_b32 s10, s8
+0a818a80	s_sub_u32 s10, s10, 1
+0a8007bf	s_cmp_lg_u32 s10, 0
+f9ff85bf	s_cbranch_scc1 65529
+f7ff85bf	s_cbranch_scc1 65527
+f6ff85bf	s_cbranch_scc1 65526

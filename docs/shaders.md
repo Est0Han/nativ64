@@ -1085,6 +1085,58 @@ a proof of which bits it consumes; the registry index is never a native address 
   Modified vector operations conservatively consume every bit. Mixed descriptor operands
   still need their symbolic identity and cannot silently turn into built descriptors.
 
+**Loop-carried table indices.** A descriptor index copied around a scalar loop, or
+spilled to a scalar lane slot and read back in that loop, stays symbolic. The proof first
+finds copy/phi/spill values reachable from a table load's first word, then removes values
+with any input outside that set and propagates those removals. A cycle without a table
+root, a numeric argument or constant mixed into a phi, and an undefined input are rejected.
+Exact table offsets are a separate proof: disagreeing or unresolved cyclic origins use
+the existing run-time view path. Numeric reads still need the same bit-demand proof;
+no native address or descriptor field is invented. Synthetic loop tests reproduce the
+old first-word numeric refusal and validate the corrected modules with `spirv-val`.
+The graphs live only during one shader's analysis; GPU records and allocations do not grow.
+
+**Full-corpus loop-index check (2026-12-01, base `82e1127`).** All 19,101 local
+`.dxbc` files were processed with `nativ64-shader --spirv --stats --subgroup 32`,
+before and after this change, in 32 sequential batches of at most 600 files under
+`nice -n 19`. These are standalone stage totals; exporter pairs are separate.
+
+| Stage | Validated before | Validated after | Gain |
+|---|---:|---:|---:|
+| cs | 765 | 766 | +1 |
+| mesh | 5877 | 5877 | +0 |
+| ps | 4088 | 4088 | +0 |
+| vs | 1117 | 1117 | +0 |
+| Total | 11847 | 11848 | +1 |
+
+The top five first-refusal categories per stage on the base version are below
+(fewer where fewer categories remain). Structuring and subgroup refusals are included;
+parser/IR failures are outside this ranking.
+
+- **cs:** implicit compute derivatives without proven complete quads (585); structuring (342); buffer_atomic_umin (274); program's own address outside a proven constant load (216); subgroup/wave incompatibility (109).
+- **mesh:** subgroup/wave incompatibility (580); numeric descriptor words (185); barrier under a lane branch (35); structuring (4).
+- **ps:** missing or mismatched fp16 export link (3007); numeric descriptor words (489); readfirstlane without proven pixel WQM state (304); structuring (220); computed barycentrics (163).
+- **vs:** numeric descriptor words (18); program's own address outside a proven constant load (8); v_sub_f16 (6); exp pos1..3 other than clip distances (1).
+
+Standalone fp16 PS reads still need a proven exporter link. Compatible declarations
+and synthetic exporter validation do not recover the missing draw/pipeline association;
+no physical interface is guessed. The loop-index fix addresses numeric descriptor
+refusals instead, the second-largest category: 789 first refusals become 786 (CS 97
+to 94). One program becomes validated; the other two now expose a barrier under a
+lane branch and `ds_add_rtn_u32`, respectively.
+The full report preserves every previously validated program identity
+(blob hash, stage and record offset), and IR/structured counts are unchanged.
+Every successful standalone translation and synthetic or real exporter pair passes
+`spirv-val --target-env vulkan1.2`; there are no invalid modules. Corpus names and
+contents have the same digest before and after. Workspace tests, both formatter checks
+and clippy with warnings denied pass. GPU execution was not measured.
+
+Across the 23 paired batches remeasured after resuming (009 through 031), peak
+process RSS, including validator children, is 925,072 KiB before and
+925,008 KiB after (`wait4` child usage). The extra proof graphs are local
+to one shader analysis; no persistent cache, uploaded descriptor copy or GPU allocation
+is added. GPU/driver memory was not measured.
+
 **Numeric descriptor fields.** These fields come from the existing 32-byte view record:
 
 | Proven operand kind | Word and bits | Host source |
