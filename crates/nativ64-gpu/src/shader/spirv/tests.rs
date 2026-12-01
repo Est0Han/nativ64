@@ -6551,6 +6551,31 @@ pub(crate) mod stage {
         }
     }
 
+    #[test]
+    fn buffer_atomic_add_and_umax_use_their_native_device_atomics() {
+        // (instruction, SPIR-V opcode: AtomicIAdd, AtomicUMax)
+        for (line, opcode) in [
+            ("buffer_atomic_add v2, off, s[12:15], 0 offset:16", 234),
+            (
+                "buffer_atomic_add v2, v1, s[12:15], 0 offen offset:16 glc",
+                234,
+            ),
+            ("buffer_atomic_umax v2, off, s[12:15], 0 offset:16", 239),
+        ] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend(["v_mov_b32 v1, 0", "v_mov_b32 v2, -1", line]);
+            lines.push("buffer_store_dword v2, off, s[12:15], 0 offset:256");
+            let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+            let ops = insts(&t.words);
+            let atomics: Vec<_> = ops.iter().filter(|(op, _)| *op == opcode).collect();
+            assert_eq!(atomics.len(), 1, "{line}");
+            let a = &atomics[0].1;
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[3], 1]));
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[4], 0]));
+            assert!(count_op(&t.words, 250) > 0); // guarded by bounds and EXEC
+        }
+    }
+
     // (operation, suffix, native SPIR-V opcode; CAS loop when zero)
     const DS64_OPS: [(&str, &str, u32); 15] = [
         ("add", "u64", 234),

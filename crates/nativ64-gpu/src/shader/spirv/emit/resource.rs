@@ -1721,7 +1721,19 @@ impl<'a> Tr<'a> {
             ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == tail)
         });
         let d16 = tail.starts_with("buffer_load_format_d16_");
-        let atomic_or = name == "buffer_atomic_or";
+        // the 32-bit read-modify-write atomics with a native SPIR-V operation
+        let atomic = match name {
+            "buffer_atomic_add" => Some(Op::AtomicIAdd),
+            "buffer_atomic_sub" => Some(Op::AtomicISub),
+            "buffer_atomic_smin" => Some(Op::AtomicSMin),
+            "buffer_atomic_umin" => Some(Op::AtomicUMin),
+            "buffer_atomic_smax" => Some(Op::AtomicSMax),
+            "buffer_atomic_umax" => Some(Op::AtomicUMax),
+            "buffer_atomic_and" => Some(Op::AtomicAnd),
+            "buffer_atomic_or" => Some(Op::AtomicOr),
+            "buffer_atomic_xor" => Some(Op::AtomicXor),
+            _ => None,
+        };
         let (load, n) = match name {
             _ if typed.is_some() => (true, typed.unwrap_or(0) + 1),
             _ if store_format => (false, 4),
@@ -1729,7 +1741,8 @@ impl<'a> Tr<'a> {
             "buffer_load_dwordx2" => (true, 2),
             "buffer_load_dwordx3" => (true, 3),
             "buffer_load_dwordx4" => (true, 4),
-            "buffer_store_dword" | "buffer_atomic_or" => (false, 1),
+            _ if atomic.is_some() => (false, 1),
+            "buffer_store_dword" => (false, 1),
             "buffer_store_dwordx2" => (false, 2),
             "buffer_store_dwordx3" => (false, 3),
             "buffer_store_dwordx4" => (false, 4),
@@ -1775,7 +1788,7 @@ impl<'a> Tr<'a> {
         }
         let base = self.add64(buf.base, off);
         let mut out = Vec::new();
-        if atomic_or {
+        if let Some(op) = atomic {
             let Some(&data) = c.srcs[0].first() else {
                 return bad("a buffer atomic without data");
             };
@@ -1791,7 +1804,7 @@ impl<'a> Tr<'a> {
                 let ptr = t.g.op(Op::ConvertUToPtr, pt, &[base]);
                 // Device scope, relaxed, as for image atomics. glc only controls the result.
                 let (scope, sem) = (t.g.k(1), t.g.k(0));
-                let old = t.g.op(Op::AtomicOr, tu, &[ptr, scope, sem, data]);
+                let old = t.g.op(op, tu, &[ptr, scope, sem, data]);
                 t.g.store(tmp, old);
                 Ok(())
             })?;

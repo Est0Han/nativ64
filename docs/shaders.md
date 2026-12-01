@@ -2321,7 +2321,8 @@ it says otherwise.
 
 ### Additional integer atomics
 
-`buffer_atomic_or` uses `OpAtomicOr` on the same physical-storage-buffer address as
+`buffer_atomic_or` uses `OpAtomicOr` (and `buffer_atomic_add/sub/smin/umin/smax/umax/and/xor`
+their native `OpAtomic*`) on the same physical-storage-buffer address as
 raw buffer loads and stores (scalar offset, immediate, optional vector offset and
 index times stride). The whole dword must be in bounds and EXEC must enable the
 lane. `glc` returns the old dword; without it only memory changes. Scope is Device,
