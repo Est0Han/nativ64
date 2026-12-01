@@ -810,6 +810,21 @@ fn lower(i: &Instr) -> Result<Option<Lowered>, IrError> {
         Enc::Flat => lower_flat(i, &mut lo)?,
         _ => {}
     }
+    // both registers are written, each with the other's old value
+    if name == "v_swap_b32" {
+        let (Some(&d), Some([Rd::Reg(s @ Reg::V(_))])) =
+            (lo.dsts.first(), lo.srcs.first().map(Vec::as_slice))
+        else {
+            return Err(bad(
+                i.at,
+                IrErrorKind::Unsupported("v_swap_b32 of something that is not a VGPR".into()),
+            ));
+        };
+        let s = *s;
+        lo.srcs.push(vec![Rd::Reg(d)]);
+        lo.dsts.push(s);
+        lo.olds.push(s);
+    }
     if vector && !matches!(name, "v_readlane_b32" | "v_writelane_b32") {
         lo.imps.extend(mask_regs(i.wave32));
     }

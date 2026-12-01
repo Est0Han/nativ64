@@ -2126,6 +2126,11 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
+            // the destination gets the source and the source the destination's old value
+            "v_swap_b32" => Ok(Res {
+                data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],
+                scc: None,
+            }),
             // the console lane index: `mbcnt(-1, x)` counts the lanes below this one
             "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
                 if self.c.inst.srcs[0].first() != Some(&Src::Const(u32::MAX)) {

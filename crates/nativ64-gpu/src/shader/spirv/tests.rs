@@ -1437,6 +1437,24 @@ fn sweep(asm: &str, want: impl Fn(u32, u32, u32) -> u32) {
 }
 
 #[test]
+fn v_swap_exchanges_two_registers_in_the_active_lanes() {
+    let asm = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "v_swap_b32 v1, v2",
+    ];
+    let (v0, v1, v2) = (Reg::V(0), Reg::V(1), Reg::V(2));
+    check(
+        &asm,
+        &[
+            (&[(v0, 9), (v1, 5), (v2, 7)], &[(v1, 7), (v2, 5)]),
+            // an inactive lane keeps both
+            (&[(v0, 1), (v1, 5), (v2, 7)], &[(v1, 5), (v2, 7)]),
+        ],
+    );
+}
+
+#[test]
 fn integer_vector_ops() {
     let sh = |x: u32| x & 31;
     sweep("v_add_nc_u32 v3, v0, v1", |a, b, _| a.wrapping_add(b));

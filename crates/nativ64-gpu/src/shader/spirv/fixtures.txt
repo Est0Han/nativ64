@@ -1033,4 +1033,5 @@ fa020238014005ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf f
 080060d7003f0102	v_readlane_b32 s8, v0, 31
 08020a7e	v_mov_b32_e32 v5, s8
 07020c7e	v_mov_b32_e32 v6, s7
+02cb027e	v_swap_b32 v1, v2
 8103febe	s_mov_b32 exec_lo, 1
