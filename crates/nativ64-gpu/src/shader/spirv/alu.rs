@@ -9,6 +9,7 @@
 
 use crate::shader::gfx10::{Enc, Instr, Mods, Operand, Sdwa, Slot};
 use crate::shader::ir::{Inst, Reg, Src};
+use crate::shader::native::MODE_FP16_OVFL;
 
 /// An instruction the translator does not emit yet: `chunk` is the plan chunk that adds it
 /// (6 for an ALU opcode this chunk leaves out, 7 wave operations, 8 I/O, 9 memory).
@@ -593,6 +594,18 @@ fn bit_named(n: &str) -> Option<Bit> {
 
 const SIGN: u32 = 0x8000_0000;
 const ABS: u32 = 0x7fff_ffff;
+
+/// Refuses an initial MODE the translation does not implement: half results clamped on
+/// overflow (FP16_OVFL; the half path rounds to infinity like IEEE).
+pub fn check_initial_mode(mode: u32) -> Result<(), Unsupported> {
+    if mode & MODE_FP16_OVFL != 0 {
+        return Err(Unsupported {
+            chunk: 6,
+            op: format!("initial MODE {mode:#x} with the half overflow clamp (FP16_OVFL)"),
+        });
+    }
+    Ok(())
+}
 
 /// Runs one ALU instruction. The values come back in `inst.dsts` order, as a lane mask where
 /// `ctx.dst_mask` says so. Every opcode that is not translated here is an `Unsupported`.
@@ -2255,7 +2268,7 @@ impl<K: Backend> X<'_, K> {
     }
 
     /// The hardware-register writes the table accepts: everything that does not touch the f32
-    /// rounding and denormal bits of MODE.
+    /// rounding and denormal bits of MODE, nor its half overflow clamp.
     fn setreg(&mut self) -> R<Res<K>> {
         let s = u32::from(self.i.simm16());
         let (id, off, size) = (s & 0x3f, (s >> 6) & 31, ((s >> 11) & 31) + 1);
@@ -2268,6 +2281,12 @@ impl<K: Backend> X<'_, K> {
             return Err(Unsupported {
                 chunk: 6,
                 op: "s_setreg of the f32 round / denormal mode".to_string(),
+            });
+        }
+        if id == 1 && bits & MODE_FP16_OVFL != 0 {
+            return Err(Unsupported {
+                chunk: 6,
+                op: "s_setreg of the half overflow clamp (MODE.FP16_OVFL)".to_string(),
             });
         }
         if id == 1 {

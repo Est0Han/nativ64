@@ -777,6 +777,7 @@ fn build<'a>(
     lanes: Option<u32>,
     host: Host,
 ) -> Result<Built, SpirvError> {
+    super::alu::check_initial_mode(f.mode).map_err(SpirvError::Unsupported)?;
     let mut g = Gen::new();
     g.initial_mode = f.mode;
     let (tu, tb) = (g.t_u32(), g.t_bool());

@@ -1269,3 +1269,6 @@ ff060636ff7f0000	v_and_b32 v3, 0x7fff, v3
 030035d500030212	v_mul_f16_e64 v3, v0, v1 mul:4
 03008ad50001010a	v_cvt_f16_f32_e64 v3, v0 mul:2
 0300d4d50001010a	v_rcp_f16_e64 v3, v0 mul:2
+c10580ba01000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 1
+c10580ba00000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 0
+017a80b9	s_setreg_b32 hwreg(HW_REG_MODE, 8, 16), s0

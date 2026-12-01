@@ -221,6 +221,9 @@ pub enum StageData {
 /// Console compiler default: RNE, f32 flush, f16/f64 preserve, DX10 clamp, IEEE off.
 pub const DEFAULT_MODE: u32 = 0x1c0;
 
+/// MODE bit 23: half results that overflow clamp to the largest finite magnitude.
+pub const MODE_FP16_OVFL: u32 = 1 << 23;
+
 /// A decoded stage record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -535,7 +538,11 @@ impl NativeProgram {
             code_offset: (code_at + skip) as u64,
             code_size: (code_len - skip) as u64,
             flags: if wave32 { 0x20 } else { 0 },
-            mode: (rsrc1 >> 12 & 0xff) | (rsrc1 >> 13 & 0x100) | (rsrc1 >> 14 & 0x200),
+            // FLOAT_MODE, DX10_CLAMP and IEEE_MODE, then FP16_OVFL (RSRC1 bit 26, MODE bit 23).
+            mode: (rsrc1 >> 12 & 0xff)
+                | (rsrc1 >> 13 & 0x100)
+                | (rsrc1 >> 14 & 0x200)
+                | (rsrc1 >> 3 & MODE_FP16_OVFL),
             lds_bytes: (rsrc2 >> 15 & 0x1ff) * 512,
             vgprs: ((rsrc1 & 0x3f) + 1) * granule,
             sgprs: ((rsrc1 >> 6 & 0xf) + 1) * 8,
@@ -1062,8 +1069,11 @@ pub(super) mod tests {
 
     #[test]
     fn fspx_retains_the_initial_float_mode_in_all_fields() {
-        for mode in [0, 0x1c0, 0x3c0, 0x14c, 0x288, 0x144] {
-            let rsrc1 = ((mode & 0xff) << 12) | ((mode & 0x100) << 13) | ((mode & 0x200) << 14);
+        for mode in [0, 0x1c0, 0x3c0, 0x14c, 0x288, 0x144, 0x80_01c0] {
+            let rsrc1 = ((mode & 0xff) << 12)
+                | ((mode & 0x100) << 13)
+                | ((mode & 0x200) << 14)
+                | ((mode & MODE_FP16_OVFL) << 3);
             let part = fspx(&ENDPGM, [64, 1, 1], false, (rsrc1, 0x9c), &[]);
             let p = NativeProgram::from_fspx(&part).unwrap();
             assert_eq!(p.cs.unwrap().mode, mode);

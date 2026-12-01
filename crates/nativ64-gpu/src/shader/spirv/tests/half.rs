@@ -555,3 +555,33 @@ fn half_nonfinite_values_are_explicit_and_do_not_need_host_float_controls() {
         check(&[op], &[(&input, &[(V3, 0xabcd_0000 | want)])]);
     }
 }
+
+fn refused(f: &Func, what: &str) {
+    let st = structure(f).unwrap();
+    match translate(f, &st) {
+        Err(SpirvError::Unsupported(u)) => {
+            assert_eq!(u.chunk, 6);
+            assert!(u.op.contains(what), "{}", u.op);
+        }
+        r => panic!("{what}: {:?}", r.map(|p| p.words.len())),
+    }
+}
+
+/// FP16_OVFL (MODE bit 23) clamps overflowing half results to 65504 on the console; the
+/// translation rounds them to infinity, so neither an initial MODE nor a write may set it.
+#[test]
+fn half_overflow_clamp_mode_is_refused() {
+    for asm in [
+        &["s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 1"][..],
+        &["s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 0"],
+        &["s_setreg_b32 hwreg(HW_REG_MODE, 8, 16), s0"],
+    ] {
+        refused(&func(asm), "FP16_OVFL");
+    }
+    let mut f = func(&["v_add_f16 v3, v0, v1"]);
+    f.mode |= crate::shader::native::MODE_FP16_OVFL;
+    refused(&f, "FP16_OVFL");
+    // Writes that leave bit 23 alone still pass.
+    let f = func(&["s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 2), 0"]);
+    module_of(&f).unwrap();
+}
