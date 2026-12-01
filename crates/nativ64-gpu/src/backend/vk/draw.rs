@@ -454,6 +454,32 @@ fn shared_extent(area: Option<(u32, u32)>, next: (u32, u32)) -> (u32, u32) {
     area.map_or(next, |a| (a.0.min(next.0), a.1.min(next.1)))
 }
 
+/// The scissor `[left, top, right, bottom]` (the whole area when none) clipped to the rendering
+/// area: a non-negative offset, an extent that stays inside `extent`, and an empty rectangle
+/// (which clips everything, as on the console) when it lies outside or is inverted.
+fn clamp_scissor(scissor: Option<[i32; 4]>, extent: (u32, u32)) -> vk::Rect2D {
+    let Some(r) = scissor else {
+        return vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent: vk::Extent2D {
+                width: extent.0,
+                height: extent.1,
+            },
+        };
+    };
+    let clip = |lo: i32, hi: i32, max: u32| {
+        let lo = i64::from(lo).clamp(0, i64::from(max));
+        let hi = i64::from(hi).clamp(lo, i64::from(max));
+        (lo as i32, (hi - lo) as u32)
+    };
+    let (x, width) = clip(r[0], r[2], extent.0);
+    let (y, height) = clip(r[1], r[3], extent.1);
+    vk::Rect2D {
+        offset: vk::Offset2D { x, y },
+        extent: vk::Extent2D { width, height },
+    }
+}
+
 /// 0 points, 1 lines, 2 triangles.
 fn class_of(t: vk::PrimitiveTopology) -> u8 {
     use vk::PrimitiveTopology as T;
@@ -1123,25 +1149,7 @@ impl<'g> VkBackend<'g> {
                 max_depth: v[5],
             },
         );
-        let sc = scissor.map_or(
-            vk::Rect2D {
-                offset: vk::Offset2D::default(),
-                extent: vk::Extent2D {
-                    width: extent.0,
-                    height: extent.1,
-                },
-            },
-            |r| vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: r[0].max(0),
-                    y: r[1].max(0),
-                },
-                extent: vk::Extent2D {
-                    width: (r[2] - r[0].max(0)).max(0) as u32,
-                    height: (r[3] - r[1].max(0)).max(0) as u32,
-                },
-            },
-        );
+        let sc = clamp_scissor(scissor, extent);
         // SAFETY: `cb` is recording inside a rendering instance; every handle is live until
         // the submission completes (imports are only dropped between submissions).
         unsafe {
@@ -1289,6 +1297,30 @@ pub(super) mod tests {
             super::shared_extent(Some(colour), (1280, 1440)),
             (1280, 1080)
         );
+    }
+
+    #[test]
+    fn scissor_is_clamped_to_the_rendering_area() {
+        let rect = |s| {
+            let r = super::clamp_scissor(s, (100, 50));
+            (r.offset.x, r.offset.y, r.extent.width, r.extent.height)
+        };
+        assert_eq!(rect(None), (0, 0, 100, 50));
+        assert_eq!(rect(Some([10, 5, 60, 25])), (10, 5, 50, 20));
+        assert_eq!(rect(Some([-20, -7, 30, 10])), (0, 0, 30, 10));
+        assert_eq!(rect(Some([90, 40, 400, 400])), (90, 40, 10, 10));
+        // Entirely outside, inverted or empty: nothing is drawn.
+        assert_eq!(rect(Some([200, 0, 300, 50])).2, 0);
+        assert_eq!(rect(Some([0, 80, 100, 90])).3, 0);
+        assert_eq!(rect(Some([-50, 0, -10, 50])).2, 0);
+        assert_eq!(rect(Some([60, 0, 20, 50])).2, 0);
+        assert_eq!(rect(Some([5, 5, 5, 5])), (5, 5, 0, 0));
+        assert_eq!(rect(Some([i32::MIN, 0, i32::MAX, 50])), (0, 0, 100, 50));
+        // Offsets and extents always fit the area.
+        for r in [[-5, -5, 500, 500], [99, 49, 100, 50], [100, 50, 101, 51]] {
+            let (x, y, w, h) = rect(Some(r));
+            assert!(x >= 0 && y >= 0 && x as u32 + w <= 100 && y as u32 + h <= 50);
+        }
     }
 
     pub(in crate::backend::vk) const BLUE: [u8; 4] = [0, 0, 255, 255];
