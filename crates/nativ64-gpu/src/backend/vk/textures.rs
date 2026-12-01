@@ -349,7 +349,14 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     let first = first.min(all_layers - 1);
     let layers = layers.min(all_layers - first).max(1);
     let depth = t.info.aspect.contains(vk::ImageAspectFlags::DEPTH);
-    let format = if depth || dxgi == 0 {
+    let emulated = super::format::emulates_rgb9e5(t.desc.format, t.desc.flags);
+    if emulated && !matches!(dxgi, 0 | super::rgb9e5::DXGI) {
+        log_once(format!(
+            "no view in DXGI format {dxgi} of an R9G9B9E5 image held in half floats"
+        ));
+        return None;
+    }
+    let format = if depth || dxgi == 0 || emulated {
         t.info.format
     } else {
         match super::format::lookup(dxgi, 0)
@@ -383,7 +390,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     if dxgi == 65 || (dxgi == 0 && t.desc.format == 65) {
         swizzle = super::format::a8_swizzle(swizzle);
     }
-    if matches!(if dxgi == 0 { t.desc.format } else { dxgi }, 88 | 92 | 93) {
+    if emulated || matches!(if dxgi == 0 { t.desc.format } else { dxgi }, 88 | 92 | 93) {
         swizzle = super::format::x8_swizzle(swizzle);
     }
     let key: TexKey = [
@@ -519,6 +526,16 @@ fn storage_view_of_format(
     if t.info.aspect != vk::ImageAspectFlags::COLOR {
         return None;
     }
+    let dxgi = match dxgi {
+        d if !super::format::emulates_rgb9e5(t.desc.format, t.desc.flags) => d,
+        0 | super::rgb9e5::DXGI => 0,
+        d => {
+            log_once(format!(
+                "no storage view in DXGI format {d} of an R9G9B9E5 image held in half floats"
+            ));
+            return None;
+        }
+    };
     // images are MUTABLE_FORMAT: an sRGB view takes its UNORM twin (no storage in sRGB)
     let format = match dxgi {
         0 => match super::pipeline::srgb_twin(t.desc.format).filter(|_| {
@@ -714,6 +731,9 @@ fn upload(
     };
     let plane = &layout.planes[0];
     let e = plane.element_bytes as usize;
+    // R9G9B9E5 held in half floats: each texel takes twice its bytes in the image
+    let emulated = super::format::emulates_rgb9e5(t.desc.format, t.desc.flags);
+    let grow = if emulated { 2 } else { 1 };
     // where each subresource goes in the staging memory
     let mut parts = Vec::new();
     let mut total = 0usize;
@@ -728,7 +748,7 @@ fn upload(
             };
             let slice = row * rows;
             let offset = total.next_multiple_of(16);
-            total = offset + slice * depth as usize;
+            total = offset + slice * depth as usize * grow;
             parts.push((layer, mip, offset, row, slice, depth));
         }
     }
@@ -743,11 +763,22 @@ fn upload(
     let mut regions = Vec::new();
     for (layer, mip, offset, row, slice, depth) in parts {
         let sub = mip + layer * layout.mip_levels;
-        let out = &mut dst[offset..offset + slice * depth as usize];
-        if let Err(err) = detile(layout, 0, sub, t.address, data, out, (row, slice)) {
+        let len = slice * depth as usize;
+        let out = &mut dst[offset..offset + len * grow];
+        // the mapped staging memory is not read back: the packed texels go through the heap
+        let mut packed = vec![0u8; if emulated { len } else { 0 }];
+        let into = if emulated {
+            &mut packed[..]
+        } else {
+            &mut out[..]
+        };
+        if let Err(err) = detile(layout, 0, sub, t.address, data, into, (row, slice)) {
             log_once(format!("cannot detile {:?}: {err}", t.desc));
             tex.ring.rollback(total);
             return false;
+        }
+        if emulated {
+            super::rgb9e5::expand(&packed, out);
         }
         regions.push(vk::BufferImageCopy {
             buffer_offset: base + offset as u64,

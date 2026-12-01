@@ -487,8 +487,8 @@ fn a8_blend(b: &Blend) -> Blend {
     a
 }
 
-/// The blend state of an X8 target (B8G8R8X8, DXGI 88 and 93 stand on a format with an alpha
-/// channel that the title never sees): destination alpha is the constant one the title reads
+/// The blend state of a target without alpha held in a format with one (B8G8R8X8, DXGI 88 and
+/// 93, and R9G9B9E5): destination alpha is the constant one the title reads
 /// back, so its factors become ONE / ZERO.
 fn x8_blend(b: &Blend) -> Blend {
     let one = |f: u32| match f {
@@ -512,7 +512,8 @@ fn target_blend(f: &FixedState, slot: usize, format: u32) -> Blend {
         Blend { enable: false, ..b }
     } else if io::a8_target(format) {
         a8_blend(&b)
-    } else if matches!(format, 88 | 92 | 93) {
+    } else if matches!(format, 67 | 88 | 92 | 93) {
+        // no alpha in the title's format (67 is held with one, `rgb9e5`)
         x8_blend(&b)
     } else {
         b
@@ -1393,6 +1394,12 @@ mod a8_tests {
         };
         let x = x8_blend(&b);
         assert_eq!((x.src, x.dst, x.src_alpha, x.dst_alpha), (2, 1, 1, 2));
+        let f = FixedState {
+            targets: [b; 8],
+            ..FixedState::default()
+        };
+        let e = target_blend(&f, 0, 67);
+        assert_eq!((e.src, e.dst), (2, 1));
         assert_eq!(srgb_twin(88), Some(93));
         assert_eq!(srgb_twin(93), Some(88));
     }

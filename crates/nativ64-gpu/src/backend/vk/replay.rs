@@ -16,6 +16,7 @@ use super::bindless::buffer_view;
 use super::draw::ClearValue;
 use super::format::{self, FormatInfo};
 use super::imgheap::{ImageHeap, ImageMem};
+use super::rgb9e5;
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
@@ -1482,8 +1483,17 @@ impl<'g> VkBackend<'g> {
         if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
             return self.skip(c, "a partial UAV clear");
         }
+        // an integer clear of R9G9B9E5 gives the packed texel
+        let emulated = self
+            .image_desc(res)
+            .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags));
         let color = if float {
             format::clear_color(img.info.format, values.map(f32::from_bits))
+        } else if emulated {
+            let [r, g, b] = rgb9e5::unpack(values[0]);
+            vk::ClearColorValue {
+                float32: [r, g, b, 1.0],
+            }
         } else {
             vk::ClearColorValue { uint32: values }
         };
@@ -1533,7 +1543,9 @@ impl<'g> VkBackend<'g> {
             db.mip_levels,
             db.depth_or_array_size,
         ) && format::lookup(da.format, da.flags).map(|f| f.bytes)
-            == format::lookup(db.format, db.flags).map(|f| f.bytes);
+            == format::lookup(db.format, db.flags).map(|f| f.bytes)
+            && format::emulates_rgb9e5(da.format, da.flags)
+                == format::emulates_rgb9e5(db.format, db.flags);
         if !same {
             return self.skip(c, "different textures");
         }
@@ -1639,7 +1651,11 @@ impl<'g> VkBackend<'g> {
                 let Some((bd, base)) = (unsafe { info_of(resource as *mut _) }) else {
                     return self.skip(c, "the source is not ours");
                 };
-                let bpp = di.info.bytes;
+                // the bytes of a texel in the buffer: half the image's when emulated
+                let emulated = self
+                    .image_desc(dres)
+                    .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags));
+                let bpp = if emulated { 4 } else { di.info.bytes };
                 let (w, h) = source_box.map_or((width, height), |b| (b[3], b[4]));
                 let fits = x + w <= mip_size(di.width, dmip) && y + h <= mip_size(di.height, dmip);
                 if bd.dimension != BUFFER
@@ -1660,14 +1676,27 @@ impl<'g> VkBackend<'g> {
                 // SAFETY: the range is inside a buffer backed by title memory.
                 let bytes =
                     unsafe { std::slice::from_raw_parts((base + boff) as *const u8, len as usize) };
+                let expanded = emulated.then(|| {
+                    let (from, to) = (w as usize * 4, w as usize * 8);
+                    let mut out = vec![0u8; to * h as usize];
+                    for (y, row) in out.chunks_exact_mut(to).enumerate() {
+                        rgb9e5::expand(&bytes[y * row_pitch as usize..][..from], row);
+                    }
+                    out
+                });
+                let (row_length, image_height) = match expanded {
+                    Some(_) => (0, 0),
+                    None => (row_pitch / bpp, height),
+                };
+                let bytes = expanded.as_deref().unwrap_or(bytes);
                 let buffer = match self.staging(bytes, staging) {
                     Ok(b) => b,
                     Err(e) => return log_once(format!("staging failed: {e}")),
                 };
                 let region = [vk::BufferImageCopy {
                     buffer_offset: 0,
-                    buffer_row_length: row_pitch / bpp,
-                    buffer_image_height: height,
+                    buffer_row_length: row_length,
+                    buffer_image_height: image_height,
                     image_subresource: layers(dmip, dlayer),
                     image_offset: offset,
                     image_extent: vk::Extent3D {
@@ -1705,6 +1734,13 @@ impl<'g> VkBackend<'g> {
                     && x + w <= mip_size(di.width, dmip)
                     && y + h <= mip_size(di.height, dmip);
                 let blocks = [x, y, b[0], b[1]].iter().any(|v| v % 4 != 0);
+                let emulated = |r| {
+                    self.image_desc(r)
+                        .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags))
+                };
+                if emulated(sres) != emulated(dres) {
+                    return self.skip(c, "a copy between packed and half float R9G9B9E5 texels");
+                }
                 if slayer >= si.layers
                     || si.depth > 1
                     || (di.info.compressed && blocks)
@@ -2260,6 +2296,58 @@ pub(super) mod tests {
         assert!(r.bytes.chunks(4).all(|p| p == [1, 2, 200, 255]));
         let r = b.read_back(shorts).unwrap();
         assert!(r.bytes.chunks(4).all(|p| p == [44, 1, 255, 255]));
+    }
+
+    #[test]
+    fn a_written_rgb9e5_texture_is_cleared_uploaded_and_converted() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (target, uploaded) = (texture(8, 4, 67, 5), texture(8, 4, 67, 4));
+        let packed = rgb9e5::pack([1.0, 2.0, 0.5]);
+        let mut mem = vec![0u8; 256 * 4];
+        for row in mem.chunks_mut(256) {
+            row[..32].copy_from_slice(&packed.to_le_bytes().repeat(8));
+        }
+        let src = buffer(&mut mem);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(target),
+                color: [4.0, 0.25, 8.0, 1.0],
+                rects: vec![],
+            },
+            Command::CopyTextureRegion {
+                dst: CopyLocation::Subresource {
+                    resource: uploaded,
+                    index: 0,
+                },
+                x: 0,
+                y: 0,
+                z: 0,
+                src: CopyLocation::Footprint {
+                    resource: src,
+                    offset: 0,
+                    format: 67,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                source_box: None,
+                flags: 0,
+            },
+        ]]);
+        assert_eq!((b.stats.clears, b.stats.copies, b.stats.skipped), (1, 1, 0));
+        let packed_of = |r: super::Readback| {
+            let mut out = vec![0u8; r.bytes.len() / 2];
+            rgb9e5::compress(&r.bytes, &mut out);
+            out
+        };
+        let cleared = rgb9e5::pack([4.0, 0.25, 8.0]).to_le_bytes();
+        let r = packed_of(b.read_back(target).unwrap());
+        assert!(r.chunks(4).all(|p| p == cleared));
+        let r = packed_of(b.read_back(uploaded).unwrap());
+        assert_eq!(r, packed.to_le_bytes().repeat(32));
     }
 
     #[test]

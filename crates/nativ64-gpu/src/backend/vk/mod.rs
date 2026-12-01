@@ -33,6 +33,7 @@ mod present;
 mod profile;
 mod replay;
 mod residency;
+mod rgb9e5;
 mod rootblock;
 mod sampler;
 pub(crate) mod skiptally;

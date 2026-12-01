@@ -94,6 +94,11 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         85 => info(F::R5G6B5_UNORM_PACK16, COLOR, 2),
         86 => info(F::A1R5G5B5_UNORM_PACK16, COLOR, 2),
         115 => info(F::A4R4G4B4_UNORM_PACK16, COLOR, 2),
+        // R9G9B9E5: a written resource is held in half floats (`rgb9e5`), a sampled one packed.
+        super::rgb9e5::DXGI if flags & (FLAG_RENDER_TARGET | FLAG_UNORDERED) != 0 => {
+            info(F::R16G16B16A16_SFLOAT, COLOR, 8)
+        }
+        super::rgb9e5::DXGI => info(F::E5B9G9R9_UFLOAT_PACK32, COLOR, 4),
         // The console's 16-bit depth with stencil: few devices have it, the 32-bit float
         // depth with stencil holds every value (a depth bias then counts in float steps).
         118 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
@@ -117,6 +122,12 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         99 => block(F::BC7_SRGB_BLOCK, 16),
         _ => None,
     }
+}
+
+/// Whether the image of a `dxgi` resource created with `flags` holds R9G9B9E5 values in half
+/// floats (`rgb9e5`): its memory's texels are 4 bytes, the image's 8.
+pub(super) fn emulates_rgb9e5(dxgi: u32, flags: u32) -> bool {
+    dxgi == super::rgb9e5::DXGI && flags & (FLAG_RENDER_TARGET | FLAG_UNORDERED) != 0
 }
 
 /// Whether a view of `format` needs a shader image of integer type, which the bindless
@@ -320,6 +331,23 @@ mod tests {
         let clear = clear_color(vk::Format::R8G8B8A8_UNORM, [0.25, 0.5, 0.75, 1.0]);
         // SAFETY: clear_color selects float32 for a normalized format.
         assert_eq!(unsafe { clear.float32 }, [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn written_rgb9e5_is_held_in_half_floats() {
+        use vk::Format as F;
+        for flags in [FLAG_RENDER_TARGET, FLAG_UNORDERED, 0x0030_0005] {
+            let f = lookup(67, flags).unwrap();
+            assert_eq!((f.format, f.bytes), (F::R16G16B16A16_SFLOAT, 8));
+            assert!(emulates_rgb9e5(67, flags));
+        }
+        let f = lookup(67, 0).unwrap();
+        assert_eq!((f.format, f.bytes), (F::E5B9G9R9_UFLOAT_PACK32, 4));
+        assert!(!emulates_rgb9e5(67, 0) && !emulates_rgb9e5(10, FLAG_UNORDERED));
+        assert_eq!(
+            storage_candidate(67, FLAG_UNORDERED, |f| f == F::R16G16B16A16_SFLOAT),
+            Some(F::R16G16B16A16_SFLOAT)
+        );
     }
 
     #[test]
