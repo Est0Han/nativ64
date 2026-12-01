@@ -571,10 +571,13 @@ fn texture_words(view: &View) -> Option<(u32, [u32; 4])> {
     let first = first.min(all_layers - 1);
     let count = count.min(all_layers - first).max(1);
     let (depth, base_array) = match ty {
-        10 => (
+        // A sampled volume keeps the depth of mip 0 like WIDTH and HEIGHT (BASE_LEVEL carries the
+        // mip); a storage view is one mip, so its depth is the depth at that mip
+        10 if unordered => (
             (u32::from(rd.depth_or_array_size) >> base.min(31)).max(1) - 1,
             0,
         ),
+        10 => (u32::from(rd.depth_or_array_size).max(1) - 1, 0),
         11..=13 => (first + count - 1, first),
         _ => (0, 0),
     };
@@ -1104,14 +1107,14 @@ mod tests {
         let cubes = layered(TEXTURE2D, 18, 4);
         assert_eq!(word4(View::Shader(cubes, view(9, 0, 0))), d(0, 5));
         assert_eq!(word4(View::Shader(cubes, view(10, 1, 2))), d(1, 12));
-        // a volume view of mip 2: the depth at that mip, less one
+        // a sampled volume view of mip 2 keeps the depth of mip 0, less one
         let vol = layered(TEXTURE3D, 16, 5);
         assert_eq!(
             word4(View::Shader(
                 vol,
                 Some([28, 8, 0x1688, 2, 3, 0, 0, 0, 0, 0])
             )),
-            3
+            15
         );
         // unordered views: the array range sits one word earlier in the description
         let uav = |dim: u32, mip: u32, first: u32, size: u32| {
