@@ -1417,13 +1417,52 @@ impl<'g> VkBackend<'g> {
                 }
                 self.stats.copies += 1;
             }
+            C::WriteBottom {
+                address,
+                value,
+                wide,
+                flags,
+                ..
+            } => self.write_bottom(d, cb, c, *address, *value, *wide, *flags),
             C::ResolveSubresource { .. }
-            | C::WriteBottom { .. }
             | C::WaitValue { .. }
             | C::BeginQuery { .. }
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
         }
+    }
+
+    /// `Write{32,64}BitValueBottomOfPipeX`: the value lands in title memory once every earlier
+    /// command of the stream has completed (a global barrier, then a buffer update), as the
+    /// title's cross-queue barriers and progress markers expect; the CPU reads them back.
+    /// Timestamp writes (flags 1 and 2) are skipped.
+    #[allow(clippy::too_many_arguments)]
+    fn write_bottom(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        c: &Command,
+        address: u64,
+        value: u64,
+        wide: bool,
+        flags: u32,
+    ) {
+        if flags & 3 != 0 {
+            return self.skip(c, "a timestamp write");
+        }
+        let len = if wide { 8 } else { 4 };
+        if !address.is_multiple_of(4) {
+            return self.skip(c, "an address not aligned to a dword");
+        }
+        let Some(m) = self.draw.mem.translate(address, len) else {
+            return self.skip(c, "memory we cannot import");
+        };
+        let bytes = value.to_le_bytes();
+        global_barrier(d, cb);
+        // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
+        // dword-aligned range lies in the import `translate` returned.
+        unsafe { d.cmd_update_buffer(cb, m.buffer, m.offset, &bytes[..len as usize]) };
+        self.stats.copies += 1;
     }
 
     /// `ClearUnorderedAccessView{Uint,Float}`: a buffer view's range is filled with one dword
@@ -2205,6 +2244,36 @@ pub(super) mod tests {
         assert_eq!(&page[0x200..0x20a], &[9, 8, 7, 6, 9, 8, 7, 6, 9, 8]);
         assert_eq!(b.stats.copies, 2);
         assert_eq!(b.stats.skipped, 1);
+    }
+
+    #[test]
+    fn bottom_of_pipe_writes_land_in_title_memory() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let a = super::super::draw::tests::title_memory(&[0u8; 64]);
+        let write = |at: u64, value: u64, wide: bool, flags: u32| Command::WriteBottom {
+            address: a + at,
+            value,
+            wide,
+            flush: 0,
+            flags,
+        };
+        b.execute(&[vec![
+            write(4, 0x1122_3344_5566_7788, false, 0),
+            write(16, 0x1122_3344_5566_7788, true, 0),
+            // a timestamp: skipped, the bytes stay as they were
+            write(32, 7, false, 1),
+        ]]);
+        // SAFETY: `title_memory` committed at least 64 bytes at `a`.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 64) };
+        assert_eq!(
+            &page[0..12],
+            &[0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0, 0, 0, 0]
+        );
+        assert_eq!(&page[16..24], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&page[32..36], &[0; 4]);
+        assert_eq!((b.stats.copies, b.stats.skipped), (2, 1));
     }
 
     #[test]
