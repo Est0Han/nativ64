@@ -560,8 +560,13 @@ fn section(
     for &idx in &skipped {
         let i = &insts[idx];
         let v = i.dsts.first()?.1;
-        let u = if reads.get(&v).is_some_and(|r| !r.iter().all(inside)) {
-            let (op, scan, leaf) = classify(&sim.st[&v], sim.full())?;
+        let outside: Vec<(BlockId, usize)> = reads
+            .get(&v)
+            .map(|r| r.iter().filter(|x| !inside(x)).copied().collect())
+            .unwrap_or_default();
+        let u = if !outside.is_empty() {
+            let (op, scan, leaf) =
+                classify(&sim.st[&v], sim.full()).or_else(|| reduced_lanes(&sim, v, &outside))?;
             // the emitter keeps the leaf's value from its definition: it has to be in the
             // section, before this instruction
             let here = |d: &Inst| d.dsts.iter().any(|(_, x)| *x == leaf);
@@ -575,6 +580,44 @@ fn section(
         uses.insert(i.instr.at, u);
     }
     Some(uses)
+}
+
+/// A value only some lanes hold the reduction of (the others hold a partial one: the last
+/// step of a wave64 reduction that combines the two halves in the upper lanes) but that the
+/// program only reads through `v_readlane` at constant lanes that hold it. The section then
+/// gives every lane the reduction: the lanes nobody reads are the only ones that differ.
+fn reduced_lanes(sim: &Sim, v: Val, outside: &[(BlockId, usize)]) -> Option<(WaveOp, Scan, Val)> {
+    let x = sim.st.get(&v)?;
+    let n = x.len();
+    let mut found: Option<(WaveOp, Val)> = None;
+    for &(bi, k) in outside {
+        // a phi or a terminator reads every lane
+        let i = sim.f.blocks[bi].insts.get(k).filter(|_| k != usize::MAX)?;
+        if i.instr.name() != "v_readlane_b32"
+            || i.instr.dpp.is_some()
+            || i.srcs.first()?.first() != Some(&Src::Val(v))
+            || !i.imps.iter().all(|(r, _)| !matches!(r, Reg::V(_)))
+        {
+            return None;
+        }
+        let Src::Const(c) = *i.srcs.get(1)?.first()? else {
+            return None;
+        };
+        let Sym::Acc {
+            op: Some(op),
+            v: leaf,
+            set,
+        } = x[(c as usize) & (n - 1)]
+        else {
+            return None;
+        };
+        if set != sim.full() || found.is_some_and(|f| f != (op, leaf)) {
+            return None;
+        }
+        found = Some((op, leaf));
+    }
+    let (op, leaf) = found?;
+    Some((op, Scan::Reduce, leaf))
 }
 
 /// The candidate sections of `f`: the block, the `s_or_saveexec ..., -1` and the restore of

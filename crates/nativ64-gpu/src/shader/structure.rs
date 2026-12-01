@@ -106,12 +106,24 @@ struct MaskOp {
     /// `s_*_wrexec`: the destinations are the new EXEC twice (the SGPR, then EXEC), not the
     /// old EXEC then the new one.
     wr: bool,
+    /// `s_mov_b32` in wave64: one dword of a mask moved on its own (the compiler shuffles the
+    /// halves of a mask through registers). It is a mask only when its source is one; the
+    /// dword keeps the console half it had.
+    copy: bool,
 }
 
 /// The wave-sized scalar operation `i` is, when it is one of the mask operations.
 fn mask_op(i: &Instr) -> Option<MaskOp> {
     if !matches!(i.enc, Enc::Sop1 | Enc::Sop2) {
         return None;
+    }
+    if !i.wave32 && i.name() == "s_mov_b32" && i.enc == Enc::Sop1 {
+        return Some(MaskOp {
+            bit: Bit::Mov,
+            save: false,
+            wr: false,
+            copy: true,
+        });
     }
     let n = i
         .name()
@@ -143,7 +155,12 @@ fn mask_op(i: &Instr) -> Option<MaskOp> {
     if wr && !matches!(bit, Bit::Andn1 | Bit::Andn2) {
         return None;
     }
-    Some(MaskOp { bit, save, wr })
+    Some(MaskOp {
+        bit,
+        save,
+        wr,
+        copy: false,
+    })
 }
 
 fn is_exec(r: Reg) -> bool {
@@ -155,6 +172,12 @@ fn is_vector(i: &Instr) -> bool {
         i.enc,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem
     )
+}
+
+/// `mask_op` of an instruction: a dword move never writes EXEC (half an EXEC is not a mask the
+/// typing follows).
+fn mask_op_of(inst: &Inst) -> Option<MaskOp> {
+    mask_op(&inst.instr).filter(|o| !o.copy || !inst.dsts.iter().any(|(r, _)| is_exec(*r)))
 }
 
 /// The destinations a mask operation defines (its SCC is not one of them).
@@ -300,9 +323,12 @@ pub fn type_masks(f: &Func) -> Masks {
 fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
     let mut m = Masks::default();
     m.masks.extend(seeds.iter().copied());
+    // the values that are masks by what defines them, not by what they are made of
+    let mut ground: HashSet<Val> = seeds.clone();
     for &(r, v) in &f.args {
         if is_exec(r) {
             m.masks.insert(v);
+            ground.insert(v);
         }
     }
     enum Cand {
@@ -323,10 +349,11 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                     for &(r, v) in &inst.dsts {
                         if !matches!(r, Reg::V(_)) {
                             m.masks.insert(v);
+                            ground.insert(v);
                         }
                     }
                 }
-            } else if let Some(op) = mask_op(&inst.instr) {
+            } else if let Some(op) = mask_op_of(inst) {
                 m.masks.extend(mask_dsts(inst));
                 cands.push(Cand::Op(b, k, op));
             }
@@ -347,7 +374,7 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
                     // a mask operation reads at least one mask; scalar bits are allowed beside it
                     let ok = mask_srcs(inst, op).all(|s| m.bit_src_ok(&s))
                         && (mask_srcs(inst, op).any(|s| m.is_mask_src(&s))
-                            || mask_srcs(inst, op).all(|s| m.src_ok(&s)));
+                            || (!op.copy && mask_srcs(inst, op).all(|s| m.src_ok(&s))));
                     (ok, mask_dsts(inst).collect())
                 }
             };
@@ -361,9 +388,42 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
             break;
         }
     }
+    // The fixpoint above is optimistic, so a cycle of copies and phis of plain scalars (a loop
+    // counter moved with `s_mov_b64` through a phi) keeps itself typed as a mask: each of them
+    // reads "a mask" in the next. Only what is reached from a mask by what defines it, or
+    // made of the constants 0 / -1, stays one.
+    let optimistic = std::mem::replace(&mut m.masks, ground);
+    loop {
+        let mut changed = false;
+        for c in &cands {
+            let (ok, dsts): (bool, Vec<Val>) = match *c {
+                Cand::Phi(b, k) => {
+                    let p = &f.blocks[b].phis[k];
+                    let ok = p.args.iter().all(|(_, s)| m.src_ok(s))
+                        && p.args.iter().any(|(_, s)| m.is_mask_src(s));
+                    (ok, vec![p.dst])
+                }
+                Cand::Op(b, k, op) => {
+                    let inst = &f.blocks[b].insts[k];
+                    let ok = mask_srcs(inst, op).all(|s| m.bit_src_ok(&s))
+                        && (mask_srcs(inst, op).any(|s| m.is_mask_src(&s))
+                            || (!op.copy && mask_srcs(inst, op).all(|s| m.src_ok(&s))));
+                    (ok, mask_dsts(inst).collect())
+                }
+            };
+            if ok && dsts.iter().all(|d| optimistic.contains(d)) {
+                for d in dsts {
+                    changed |= m.masks.insert(d);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     for blk in &f.blocks {
         for inst in &blk.insts {
-            if let Some(op) = mask_op(&inst.instr) {
+            if let Some(op) = mask_op_of(inst) {
                 let dsts: Vec<Val> = mask_dsts(inst).collect();
                 if let Some(&(_, scc)) = inst.dsts.iter().find(|(r, _)| *r == Reg::Scc) {
                     if dsts.iter().all(|d| m.masks.contains(d)) && !dsts.is_empty() {
@@ -483,7 +543,7 @@ fn uniform_masks(f: &Func, m: &mut Masks) {
                     }
                 }
             }
-            let Some(op) = mask_op(&inst.instr) else {
+            let Some(op) = mask_op_of(inst) else {
                 continue;
             };
             let dsts: Vec<Val> = mask_dsts(inst).collect();
@@ -546,7 +606,7 @@ pub fn cross_lane_use(m: &Masks, inst: &Inst) -> Option<String> {
     if !reads_mask {
         return None;
     }
-    if let Some(op) = mask_op(i) {
+    if let Some(op) = mask_op_of(inst) {
         // fine when it types: every input is a mask, a constant or a scalar bit
         return if mask_srcs(inst, op).all(|s| m.bit_src_ok(&s)) {
             None
@@ -782,7 +842,7 @@ fn bit_fn(bit: Bit, a: Option<bool>, b: Option<bool>) -> Option<bool> {
 
 /// What a mask operation proves about its results, given the facts before it.
 fn transfer(inst: &Inst, facts: &mut Facts, m: &Masks) {
-    let Some(op) = mask_op(&inst.instr) else {
+    let Some(op) = mask_op_of(inst) else {
         return;
     };
     let dsts: Vec<Val> = mask_dsts(inst).filter(|d| m.is_mask(*d)).collect();

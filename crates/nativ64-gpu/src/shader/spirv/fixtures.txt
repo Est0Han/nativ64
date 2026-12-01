@@ -1170,3 +1170,17 @@ ff038ebe80000000	s_mov_b32 s14, 128
 300074e000040380	buffer_store_dwordx2 v[4:5], off, s[12:15], 0 offset:48
 3c0074e000060380	buffer_store_dwordx2 v[6:7], off, s[12:15], 0 offset:60
 780078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:120
+010001d580001200	[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]
+020078d701010102	v_permlanex16_b32 v2, v1, 0, 0
+01050238	v_or_b32_e32 v1, v1, v2
+060060d701010102	[w64] v_readlane_b32 s6, v1, 0
+06020238	v_or_b32_e32 v1, s6, v1
+0702067e	v_mov_b32_e32 v3, s7
+070060d7010b0102	[w64] v_readlane_b32 s7, v1, 5
+000482be	[w64] s_mov_b64 s[2:3], s[0:1]
+0283048f	s_lshl_b32 s4, s2, 3
+02810080	s_add_u32 s0, s2, 1
+030381be	s_mov_b32 s1, s3
+6a0384be	s_mov_b32 s4, vcc_lo
+6b0385be	s_mov_b32 s5, vcc_hi
+0483068f	s_lshl_b32 s6, s4, 3

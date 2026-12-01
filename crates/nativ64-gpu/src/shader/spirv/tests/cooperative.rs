@@ -118,6 +118,7 @@ fn cooperative_wave64_operations_match_console_waves_on_a_device() {
             "s_cmp_eq_u64 vcc, exec",
             "s_cselect_b32 s6, 1, 0",
         ],
+        wave_or_read_from_last_lane(),
         cooperative_sum_section(),
     ];
     for (number, lines) in programs.iter().enumerate() {
@@ -217,6 +218,80 @@ fn cooperative_wave64_operations_match_console_waves_on_a_device() {
             }
         }
     }
+}
+
+/// `WaveActiveBitOr` as a compiler writes it for a wave64: the lanes of each row of 16 combine
+/// by DPP, the two rows of each half by `v_permlanex16`, the halves by `v_readlane` of lane 0
+/// into the upper one, and the program reads the result at lane 63 once EXEC is back.
+fn wave_or_read_from_last_lane() -> Vec<&'static str> {
+    vec![
+        "[w64] s_or_saveexec_b64 s[4:5], -1",
+        "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
+        "v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+        "v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+        "v_permlanex16_b32 v2, v1, 0, 0",
+        "v_or_b32_e32 v1, v1, v2",
+        "[w64] v_readlane_b32 s6, v1, 0",
+        "v_or_b32_e32 v1, s6, v1",
+        "[w64] s_mov_b64 exec, s[4:5]",
+        "[w64] v_readlane_b32 s7, v1, 63",
+        "v_mov_b32_e32 v3, s7",
+    ]
+}
+
+#[test]
+fn cooperative_wave64_or_reduction_read_at_the_last_lane_is_proved() {
+    let (f, _, s) = cooperative_program(&wave_or_read_from_last_lane());
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::Or,
+            scan: Scan::Reduce,
+            ..
+        }
+    )));
+    validate(&translate_wave(&f, &s, 128).unwrap().words);
+}
+
+#[test]
+fn wave_or_reduction_read_at_a_lane_that_lacks_it_is_refused() {
+    // lane 5 holds the OR of lanes 0..31 only
+    let mut lines = wave_or_read_from_last_lane();
+    lines[11] = "[w64] v_readlane_b32 s7, v1, 5";
+    assert!(first_cross_lane(&lines).contains("dpp"));
+}
+
+#[test]
+fn wave64_loop_counter_moved_as_a_pair_is_not_a_mask() {
+    // `s_mov_b64 s[2:3], s[0:1]` of a counter and the dword the loop carries back: the pair
+    // reads itself, no mask starts the cycle, so s2 is a number
+    let lines = [
+        "s_mov_b32 s0, 0",
+        "s_mov_b32 s1, 0",
+        "[w64] s_mov_b64 s[2:3], s[0:1]",
+        "s_lshl_b32 s4, s2, 3",
+        "s_add_u32 s0, s2, 1",
+        "s_mov_b32 s1, s3",
+        "s_cmp_lt_u32 s0, 4",
+        "s_cbranch_scc1 -6",
+    ];
+    assert_eq!(first_cross_lane(&lines), "");
+}
+
+#[test]
+fn wave64_mask_dwords_move_one_at_a_time() {
+    let mut lines = vec![
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "s_mov_b32 s4, vcc_lo",
+        "s_mov_b32 s5, vcc_hi",
+        "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
+    ];
+    assert_eq!(first_cross_lane(&lines), "");
+    // read as a number, a moved dword is still a mask the program uses as one
+    lines.push("s_lshl_b32 s6, s4, 3");
+    assert_ne!(first_cross_lane(&lines), "");
 }
 
 pub(super) fn cooperative_sum_section() -> Vec<&'static str> {

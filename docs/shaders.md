@@ -592,6 +592,14 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   index, the three that number host lanes stay refused. A spill slot may hold a lane mask (the
   lane's bit); each `v_readlane` takes the kind of the writes it can see, so a compiler may
   reuse a lane for both kinds (a read that may see both refuses the VGPR).
+- **Reductions read at one lane**. A wave64 reduction ends with the halves combined in the upper
+  lanes only (`v_readlane` of lane 0, then `v_or_b32 v, s, v`), and the program reads lane 63 once
+  EXEC is back. The section is accepted when every read outside it is a `v_readlane` at a constant
+  lane that holds the full reduction; the emitter gives every lane that value.
+- **Mask typing is grounded**. A value is a mask only when a vector compare, an EXEC value or a
+  chain of mask operations from one defines it (or it is made of 0 / -1). A loop counter moved
+  with `s_mov_b64` through a phi is a number, not a mask it merely resembles. In wave64 `s_mov_b32`
+  of a mask dword is a mask copy that keeps the console half of its source (never an EXEC write).
 - **Refusals** (item 8) are what the structurer already reports as cross-lane, by instruction
   name: `v_readlane` at a computed lane, `v_writelane` outside slots, `ds_bpermute`, DPP and
   `v_permlanex16` outside a modelled section, swizzles that leave the quad.

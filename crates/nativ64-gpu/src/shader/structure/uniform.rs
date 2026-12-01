@@ -143,7 +143,13 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
             let half = (k % if f.wave32 { 1 } else { 2 }) as u8;
             if i.instr.name().starts_with("v_cmp") {
                 Some(half)
-            } else if super::mask_op(&i.instr).is_some() {
+            } else if super::mask_op_of(i).is_some_and(|o| o.copy) {
+                // a copy of one dword denotes the console half its source does
+                match i.srcs.first().and_then(|d| d.first()) {
+                    Some(Src::Val(x)) if m.masks.contains(x) => mask_half(f, m, *x, seen),
+                    _ => None,
+                }
+            } else if super::mask_op_of(i).is_some() {
                 let mut valid = true;
                 for src in i.srcs.iter().filter_map(|d| d.get(half as usize)) {
                     valid &= match src {
@@ -1046,7 +1052,7 @@ pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
                     .find(|(r, _)| *r == Reg::ExecLo)
                     .map(|(_, s)| class(&out, s))
                     .unwrap_or(Some(Unknown));
-                let Some(op) = super::mask_op(&inst.instr) else {
+                let Some(op) = super::mask_op_of(inst) else {
                     // a lane compare (or carry) under EXEC, and `v_cmpx`'s new EXEC
                     for &(r, v) in &inst.dsts {
                         if !matches!(r, Reg::V(_) | Reg::Scc) && m.masks.contains(&v) {
