@@ -1092,6 +1092,24 @@ a proof of which bits it consumes; the registry index is never a native address 
   values preserved outside EXEC also contribute demand. Unused copies/joins need no bytes.
   Modified vector operations conservatively consume every bit. Mixed descriptor operands
   still need their symbolic identity and cannot silently turn into built descriptors.
+  **A V# used as numbers is made whole.** A four-word table load whose value only ever
+  reaches buffer operands (role 1) and whose opaque words (address, flags, format, an
+  unproven mask) are demanded does not stay symbolic: the load returns the V# of the view
+  record, `{base lo, base hi | stride << 16, num_records, selectors | format << 12 | 1 << 24}`
+  (`numeric_v_sharp`), four zeros for a record that is not a buffer, and the loads it joins
+  with by a phi or copy switch the same way (a fixed point). Such a value is a number like a
+  root descriptor's address: the consumer builds the buffer from its words (`built_buf`), so the
+  program's arithmetic and its use of the descriptor agree whichever path it took, and no
+  path-sensitive proof is needed (a V# loaded into the registers a flag-guarded path reuses
+  for data, the mixed phi the 761 refusals share). The base is the *device* address of the
+  view record, already translated (the same kind as a root descriptor's), so the load does not
+  set `memory_addresses` (`user_derived` counts these words, and a phi cycle adds nothing of its
+  own). The format bits come from the record (dword 1 holds the DXGI format in its low byte and
+  `unified_word3(typed code)` above; `bindless.rs`), so typed loads through such a V# decode as
+  through the symbolic one. Swizzle, tid and cache bits are 0. `num_records` rounds a size up to
+  the stride like the existing numeric read (a view that is not a whole number of rows reads
+  less than a stride past its end). Images (T#, S#) keep their symbolic index: their address
+  and tiling are not addresses a shader could use, and their numeric fields stay refused.
 
 **Loop-carried table indices.** A descriptor index copied around a scalar loop, or
 spilled to a scalar lane slot and read back in that loop, stays symbolic. The proof first

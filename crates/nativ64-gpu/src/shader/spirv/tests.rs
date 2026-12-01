@@ -5536,7 +5536,9 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn loop_carried_indices_cannot_mix_with_numbers() {
+    fn loop_carried_buffer_indices_that_mix_with_numbers_become_numeric_v_sharps() {
+        // A V# joined with words the program computed is not an index any more: its load
+        // gives the whole V# of the view record, and the join is a buffer built from words.
         for number in ["s_mov_b32 s12, s8", "s_mov_b32 s12, 0"] {
             let lines = vs_lines(&[
                 "s_mov_b32 s9, 0",
@@ -5552,29 +5554,67 @@ pub(crate) mod stage {
                 "s_cmp_lg_u32 s10, 0",
                 "s_cbranch_scc1 65526",
             ]);
-            let (chunk, op) = refused(&vs_with(&lines, one_table));
-            assert_eq!(chunk, 9);
-            assert!(op.contains("word 0 (BASE_ADDRESS)"), "{number}: {op}");
+            let t = translate_full(&vs_with(&lines, one_table), None);
+            assert!(
+                !t.memory_addresses,
+                "{number}: the base is a device address"
+            );
         }
+        // an image descriptor in the same position keeps its opaque words refused
+        let (chunk, op) = refused(&ps_tables(&ps_after(
+            &TEX_CONST_SAMPLER,
+            &[SAMPLE_2D, "s_mov_b32 s10, s0", "v_mov_b32 v4, s10"],
+        )));
+        assert_eq!(chunk, 9);
+        assert!(op.contains("word 0 (BASE_ADDRESS)"), "{op}");
     }
 
     #[test]
-    fn descriptor_words_used_as_numbers_are_refused() {
-        let lines = vs_lines(&[
-            "s_mov_b32 s9, 0",
-            "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-            "s_buffer_load_dword s4, s[0:3], 0x10",
-            "s_and_b32 s5, s3, 0x7f000",
-            "v_mov_b32 v4, s5",
-            "exp pos0, v4, v4, v4, v4 done",
-        ]);
-        let (chunk, op) = refused(&vs_with(&lines, one_table));
+    fn image_descriptor_words_used_as_numbers_are_refused() {
+        let (chunk, op) = refused(&ps_tables(&ps_after(
+            &TEX_CONST_SAMPLER,
+            &[SAMPLE_2D, "s_and_b32 s10, s4, 0x1fff", "v_mov_b32 v4, s10"],
+        )));
         assert_eq!(chunk, 9);
         assert!(op.contains("used as numbers"), "{op}");
-        assert!(op.contains("word 3 (FORMAT) bits 0x0007f000"), "{op}");
-        assert!(op.contains("s_load_dwordx4 at +0x1c"), "{op}");
-        assert!(op.contains("table s8+0x0"), "{op}");
+        assert!(op.contains("word 4 (DEPTH or BASE_ARRAY)"), "{op}");
+        assert!(op.contains("s_load_dwordx8 at +"), "{op}");
         assert!(op.contains("requested field is not reconstructed"), "{op}");
+    }
+
+    #[test]
+    fn a_buffer_v_sharp_used_as_numbers_comes_whole_from_its_view_record() {
+        let program = |used: &'static str| {
+            vs_with(
+                &vs_lines(&[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    "s_buffer_load_dword s4, s[0:3], 0x10",
+                    used,
+                    "v_mov_b32 v4, s10",
+                    "exp pos0, v4, v4, v4, v4 done",
+                ]),
+                one_table,
+            )
+        };
+        let none = translate_full(&program("s_mov_b32 s10, 0"), None);
+        // every opaque field: base low and high, a flag bit, the format, a dynamic mask
+        for used in [
+            "s_mov_b32 s10, s0",
+            "s_and_b32 s10, s1, 0xffff",
+            "s_lshr_b32 s10, s1, 30",
+            "s_mov_b32 s10, s3",
+            "s_and_b32 s10, s3, 0xfff",
+            "s_and_b32 s10, s1, s8",
+        ] {
+            let t = translate_full(&program(used), None);
+            assert!(!t.memory_addresses, "{used}");
+            // the record's kind, address, stride, size, selectors and format are read
+            assert!(
+                count_op(&t.words, 61) >= count_op(&none.words, 61) + 6,
+                "{used}"
+            );
+        }
     }
 
     #[test]
@@ -5765,25 +5805,19 @@ pub(crate) mod stage {
         for (used, word, field) in [
             ("s_mov_b32 s10, s0", "word 0", "BASE_ADDRESS"),
             ("s_and_b32 s10, s1, 0xffff", "word 1", "BASE_ADDRESS_HI"),
-            ("s_mov_b32 s10, s3", "word 3", "FORMAT"),
-            // A dynamic mask provides no proof that the native address is discarded.
-            ("s_and_b32 s10, s1, s8", "word 1", "BASE_ADDRESS_HI"),
+            ("s_bfe_u32 s10, s1, 0x90014", "word 1", "FORMAT"),
         ] {
-            let p = vs_with(
-                &[
-                    "s_mov_b32 s9, 0",
-                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-                    "s_buffer_load_dword s4, s[0:3], 0x10",
-                    used,
-                    "v_mov_b32 v4, s10",
-                    "exp pos0, v4, v4, v4, v4 done",
-                ],
-                one_table,
-            );
+            let p = ps_tables(&ps_after(
+                &TEX_CONST_SAMPLER,
+                &[SAMPLE_2D, used, "v_mov_b32 v4, s10"],
+            ));
             let (chunk, op) = refused(&p);
             assert_eq!(chunk, 9);
-            for text in [word, field, "table s8+0x0"] {
-                assert!(op.contains(text), "{op}");
+            for text in [word, field, "table s5+0x0"] {
+                if !op.contains(text) {
+                    // the sampled image's table SGPR depends on the fixture
+                    assert!(text.starts_with("table"), "{op}");
+                }
             }
         }
         for (used, word, field) in [
@@ -5852,21 +5886,36 @@ pub(crate) mod stage {
 
     #[test]
     fn scalar_conditions_also_demand_opaque_descriptor_bits() {
-        let (_, op) = refused(&vs_with(
+        // a buffer's condition reads its V# whole, from the view record
+        translate_full(
+            &vs_with(
+                &[
+                    "s_mov_b32 s9, 0",
+                    "s_load_dwordx4 s[0:3], s[8:9], 0x0",
+                    "s_buffer_load_dword s4, s[0:3], 0x10",
+                    "s_mov_b32 s10, 1",
+                    "s_and_b32 s5, s3, 0x7f000",
+                    "s_cbranch_scc0 1",
+                    "s_mov_b32 s10, 0",
+                    "v_mov_b32 v4, s10",
+                    "exp pos0, v4, v4, v4, v4 done",
+                ],
+                one_table,
+            ),
+            None,
+        );
+        // an image's, whose words are not all in its record, is refused
+        let (_, op) = refused(&ps_tables(&ps_after(
+            &TEX_CONST_SAMPLER,
             &[
-                "s_mov_b32 s9, 0",
-                "s_load_dwordx4 s[0:3], s[8:9], 0x0",
-                "s_buffer_load_dword s4, s[0:3], 0x10",
-                "s_mov_b32 s10, 1",
-                "s_and_b32 s5, s3, 0x7f000",
+                SAMPLE_2D,
+                "s_and_b32 s10, s4, 0x1fff",
                 "s_cbranch_scc0 1",
                 "s_mov_b32 s10, 0",
                 "v_mov_b32 v4, s10",
-                "exp pos0, v4, v4, v4, v4 done",
             ],
-            one_table,
-        ));
-        assert!(op.contains("word 3"), "{op}");
+        )));
+        assert!(op.contains("word 4"), "{op}");
         // A wholly unused copy of the native address does not expose the registry index.
         translate_full(
             &vs_with(

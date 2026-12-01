@@ -134,6 +134,19 @@ pub fn unified_typed(format: u8) -> u32 {
     }
 }
 
+/// The bits of V# word 3 that say a typed buffer's element: the unified format field (bits
+/// 12-18) of the first unified format with this [`typed_code`] and RESOURCE_LEVEL (bit 24); 0
+/// when no unified format decodes to it (a raw view), which the legacy path reads as no
+/// decoder as well.
+pub fn unified_word3(code: u32) -> u32 {
+    if code == 0 {
+        return 0;
+    }
+    (0..128u8)
+        .find(|&f| unified_typed(f) == code)
+        .map_or(0, |f| u32::from(f) << 12 | 1 << 24)
+}
+
 /// Legacy V# DFMT/NFMT field when RESOURCE_LEVEL (word 3 bit 24) is zero.
 /// Scaled, alternate SNORM and layouts without a typed decoder remain unsupported.
 pub fn legacy_typed(field: u8) -> u32 {

@@ -48,6 +48,13 @@ pub(in crate::shader::spirv) struct Analysis {
     loaded: HashSet<Val>,
     /// Table loads whose proven numeric fields must be fetched from view metadata.
     numeric_loads: HashSet<(usize, usize)>,
+    /// Four-word table loads of a V# the program uses as numbers (and only as a buffer): they
+    /// yield the whole V# of the view record (base, stride, `num_records`, selectors, format)
+    /// instead of the registry index, so the program's own arithmetic and its use as a built
+    /// buffer agree.
+    numeric_buffers: HashSet<(usize, usize)>,
+    /// The words of those loads.
+    device_words: HashSet<Val>,
     /// A raw scalar load or a built buffer has a base that does not trace to user data: an
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
@@ -60,20 +67,41 @@ pub(in crate::shader::spirv) struct Analysis {
 
 /// Whether `s` is computed from user data and constants only (scalar arithmetic, copies and
 /// phis of such): a root descriptor's address, or a flag word of a buffer the code builds.
-fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
+fn user_derived(f: &Func, device: &HashSet<Val>, s: Src, depth: u32) -> bool {
+    user_derived_in(f, device, s, depth, &mut HashSet::default())
+}
+
+/// `user_derived`, with the values being examined: a cycle (a loop-carried phi) adds nothing
+/// of its own, so it is user data when everything that enters it is.
+fn user_derived_in(
+    f: &Func,
+    device: &HashSet<Val>,
+    s: Src,
+    depth: u32,
+    open: &mut HashSet<Val>,
+) -> bool {
     let Src::Val(v) = s else {
         return matches!(s, Src::Const(_));
     };
     if depth > 24 {
         return false;
     }
+    // a word of a V# we made from a view record: its base is already a device address
+    if device.contains(&v) || open.contains(&v) {
+        return true;
+    }
     let info = f.vals[v.0 as usize];
     match info.def {
         ValDef::Arg => matches!(info.reg, Reg::S(_)),
-        ValDef::Phi { block, index } => f.blocks[block].phis[index]
-            .args
-            .iter()
-            .all(|(_, a)| *a == s || user_derived(f, *a, depth + 1)),
+        ValDef::Phi { block, index } => {
+            open.insert(v);
+            let ok = f.blocks[block].phis[index]
+                .args
+                .iter()
+                .all(|(_, a)| user_derived_in(f, device, *a, depth + 1, open));
+            open.remove(&v);
+            ok
+        }
         ValDef::Inst { .. } => {
             let Some(i) = def_inst(f, v) else {
                 return false;
@@ -82,7 +110,7 @@ fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
                 && i.srcs
                     .iter()
                     .flatten()
-                    .all(|a| user_derived(f, *a, depth + 1))
+                    .all(|a| user_derived_in(f, device, *a, depth + 1, open))
         }
     }
 }
@@ -93,6 +121,7 @@ fn user_derived(f: &Func, s: Src, depth: u32) -> bool {
 fn reads_memory_addresses(
     f: &Func,
     loaded: &HashSet<Val>,
+    device: &HashSet<Val>,
     table_loads: &HashMap<(usize, usize), u16>,
 ) -> bool {
     let is_loaded = |s: &Src| matches!(s, Src::Val(v) if loaded.contains(v));
@@ -122,7 +151,7 @@ fn reads_memory_addresses(
             if w.first().is_some_and(is_loaded) {
                 continue;
             }
-            if !w.iter().all(|s| user_derived(f, *s, 0)) {
+            if !w.iter().all(|s| user_derived(f, device, *s, 0)) {
                 return true;
             }
         }
@@ -616,6 +645,8 @@ pub(in crate::shader::spirv) fn analyze(
         origin: HashMap::default(),
         loaded: HashSet::default(),
         numeric_loads: HashSet::default(),
+        numeric_buffers: HashSet::default(),
+        device_words: HashSet::default(),
         memory_addresses: false,
         image_writes: f.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| {
@@ -657,7 +688,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
+        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -701,7 +732,43 @@ pub(in crate::shader::spirv) fn analyze(
             flow.insert(*dst, writes.clone());
         }
     }
-    a.loaded = index_closure(&a.loaded, &flow);
+    let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
+    // Numeric demand follows copies, phis and scalar spills even when they also carry
+    // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
+    // symbolic identity, so a mixed phi must not silently become a built descriptor.
+    // A V# that is only ever a buffer and whose opaque words are read is not symbolic: its
+    // load gives the whole V# of the view record (a device address, not a title one), the
+    // loads it joins with go the same way, and the program's arithmetic and its use as a
+    // built buffer then agree. Loop until no further load switches.
+    let mut seeds = a.loaded.clone();
+    let demand = loop {
+        a.loaded = index_closure(&seeds, &flow);
+        let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
+        let mut grew = false;
+        for (b, blk) in f.blocks.iter().enumerate() {
+            for (k, i) in blk.insts.iter().enumerate() {
+                if !a.table_loads.contains_key(&(b, k))
+                    || a.numeric_buffers.contains(&(b, k))
+                    || i.dsts.len() != 4
+                    || roles.get(&i.dsts[0].1) != Some(&1)
+                {
+                    continue;
+                }
+                let opaque = i.dsts.iter().enumerate().any(|(word, (_, v))| {
+                    demand.get(v).copied().unwrap_or(0) & !numeric_fields(4, word, 1) != 0
+                });
+                if opaque {
+                    a.numeric_buffers.insert((b, k));
+                    seeds.remove(&i.dsts[0].1);
+                    a.device_words.extend(i.dsts.iter().map(|d| d.1));
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break demand;
+        }
+    };
     // A table index may have several origins. Keep an exact table offset only when
     // all inputs agree; a cyclic or disagreeing origin can still use the run-time view.
     loop {
@@ -725,14 +792,9 @@ pub(in crate::shader::spirv) fn analyze(
             break;
         }
     }
-    // Numeric demand follows copies, phis and scalar spills even when they also carry
-    // ordinary numbers. A dead phi reads no bits; a descriptor operand still needs its
-    // symbolic identity, so a mixed phi must not silently become a built descriptor.
-    let demand = numeric_demand(f, &a.loaded, lanes, &slot_writes, &slot_reads);
-    let roles = descriptor_roles(f, lanes, &slot_writes, &slot_reads);
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
-            if !a.table_loads.contains_key(&(b, k)) {
+            if !a.table_loads.contains_key(&(b, k)) || a.numeric_buffers.contains(&(b, k)) {
                 continue;
             }
             let role = roles.get(&i.dsts[0].1).copied().unwrap_or(0);
@@ -767,7 +829,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.table_loads);
+    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
     Ok(a)
 }
 
@@ -1053,6 +1115,36 @@ impl<'a> Tr<'a> {
             let zero = self.g.k(0);
             self.g.op(Op::Select, tu, &[is_texture, w, zero])
         })
+    }
+
+    /// The four words of the V# of the view the registry index names, as the console would
+    /// hold it, for a program that uses them as numbers and as a buffer: the base address
+    /// (the device address of the record, which is what a built V# or a root descriptor
+    /// holds here), the stride, `num_records`, the component selectors and the element
+    /// format. Everything else (swizzling, tid, cache bits) is 0. A record that is not a
+    /// buffer gives four zeros, a buffer of no bytes, as the symbolic path does.
+    fn numeric_v_sharp(&mut self, index: u32) -> [u32; 4] {
+        let rec = self.record(index);
+        let kind = self.bda_u32(rec);
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let one = self.g.k(1);
+        let buffer = self.g.op(Op::IEqual, tb, &[kind, one]);
+        let zero = self.g.k(0);
+        let at = self.add_k64(rec, 8);
+        let lo = self.bda_u32(at);
+        let w0 = self.g.select(buffer, lo, zero);
+        let at = self.add_k64(rec, 12);
+        let hi = self.bda_u32(at);
+        let mask = self.g.k(0xffff);
+        let hi = self.g.op(Op::BitwiseAnd, tu, &[hi, mask]);
+        let hi = self.g.select(buffer, hi, zero);
+        let stride = self.buffer_field(index, 20, 0x3fff, 16);
+        let w1 = self.g.op(Op::BitwiseOr, tu, &[hi, stride]);
+        let w2 = self.num_records(index);
+        let selectors = self.buffer_field(index, 28, 0xfff, 0);
+        let format = self.buffer_field(index, 4, 0x0107_f000, 0);
+        let w3 = self.g.op(Op::BitwiseOr, tu, &[selectors, format]);
+        [w0, w1, w2, w3]
     }
 
     /// One exact field of a V# from registered buffer-view metadata. This cannot
@@ -1745,6 +1837,9 @@ impl<'a> Tr<'a> {
             let tagged = self.g.op(Op::IEqual, tb, &[tag, ours]);
             let null = self.g.k(crate::d3d12::descriptor::NULL_VIEW);
             let index = self.g.select(tagged, raw, null);
+            if self.res().analysis.numeric_buffers.contains(&(b, k)) {
+                return Ok(Some(self.numeric_v_sharp(index).map(Opd::V).to_vec()));
+            }
             out.push(Opd::V(index));
             if self.res().analysis.numeric_loads.contains(&(b, k)) {
                 if n == 8 {

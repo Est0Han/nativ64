@@ -29,7 +29,9 @@ use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::descriptor::View;
 use crate::d3d12::resource::info_of_checked;
 use crate::fx::HashMap;
-use crate::shader::resource::{buffer_selectors, dxgi_typed, typed_bytes, SamplerDesc};
+use crate::shader::resource::{
+    buffer_selectors, dxgi_typed, typed_bytes, unified_word3, SamplerDesc,
+};
 use ash::vk;
 
 /// Descriptors per binding the bindless set is sized for, at most.
@@ -453,7 +455,10 @@ fn record_of(view: &View, mem: &mut GpuMemory<'_>) -> Rec {
             Some(m) => {
                 let mut r = [0u8; RECORD];
                 r[0..4].copy_from_slice(&1u32.to_le_bytes());
-                r[4..8].copy_from_slice(&format.to_le_bytes());
+                // the DXGI format (low byte), and V# word 3's format bits (12-18, 24) of the
+                // element decoding, for a program that loads this view's V# as numbers
+                let word3 = unified_word3(dxgi_typed(format));
+                r[4..8].copy_from_slice(&(format & 0xff | word3).to_le_bytes());
                 r[8..16].copy_from_slice(&m.address.to_le_bytes());
                 let len = size.max(1);
                 let size = u32::try_from(size).unwrap_or(u32::MAX);
