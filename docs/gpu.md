@@ -657,7 +657,7 @@ for that submission: compiling its misses one after the other can hold it for te
   where a picture is lost. Creating `<dir>/arm` maps the next whole frame into
   `<dir>/frame_NNNNN_passes.txt`: each dispatch, indirect execution, clear, copy and run of draws
   on the same attachments, with its pipelines, what was replayed or skipped (and why), and the
-  views its root tables declare. Images are sampled by 64 evenly spread rows (outputs after the
+  views its root tables declare. Images are sampled by 32 evenly spread rows (outputs after the
   pass, inputs before their first read of the frame) and reported as `ALL ZERO` or with the count
   of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
   present line lists the planes. Pass numbers written in the arm file keep every row of those
