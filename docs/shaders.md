@@ -974,10 +974,22 @@ u64 param_base[N]   per root slot: table → address of its first descriptor in 
                     root descriptor → its address; heaps (types 5, 6) → heap start
 u64 view_table      address of the view table (Resources)
 u32 table_reach[32] per table user SGPR: the bytes imported from its address on
+u32 user_high[30]   user dwords 32..61 (compute parameters past the user SGPRs, below)
 ```
 
 It reaches the shader as a push constant holding its device address (8 bytes; BDA is already
 required by our backend). A user SGPR read is `user_data[i]`.
+
+**Compute user data past 16.** A compute program has 16 user SGPRs; when its layout puts
+parameters at user dword 16 or later (and no row at dwords 0-1), the program reads them
+through the address in `s[0:1]`, its high dword masked to 40 bits (`s_and_b32 s3, s1, 0xff`),
+user dword 16 at byte 0 **[VIctory, seen]**. The corpus has 52 such programs, whose rows reach
+user dword 46. An `s_load_dword*` through that address (copies of `s0`, `s1` or `s1 & k`,
+constant offset) reads `user_data` / `user_high` of the root block, which holds every user
+dword (`spill_loads`, `spirv/emit/resource.rs`); its results are user data, so a buffer built
+from a root descriptor loaded this way is not a memory address. A computed offset, or one past
+user dword 61, is refused by name. Tables stay in user dwords 0..31 (`table_base`); a scalar load
+that covers a spilled table or heap row is refused, and so is a raw load derived from `s[0:1]`.
 
 **Vertex input.** The console prefixes a fetch routine that loads attribute k's channels into
 VGPR `first + k` **[VIctory]**. Ours: each VS input (stage data) → its `ISG1` row → semantic

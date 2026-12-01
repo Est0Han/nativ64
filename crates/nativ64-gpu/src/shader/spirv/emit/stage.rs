@@ -19,6 +19,9 @@ use crate::shader::io::{Class, HalfInput, PsAttr, PsVgpr, StageIo, VsAttr};
 use crate::shader::ir::{Reg, Src, ValDef};
 use crate::shader::spirv::alu::{Backend, Ctx, IBin, Unsupported};
 
+/// The root block's user dwords past the first 32 (`user_high`, `backend/vk/rootblock.rs`).
+pub(super) const USER_HIGH_DWORDS: u32 = 30;
+
 /// How a pixel input is interpolated: `(flat, no perspective, centroid, sample)`.
 type Mode = (bool, bool, bool, bool);
 
@@ -559,11 +562,15 @@ impl<'a> Tr<'a> {
         self.g.m.decorate(arr, Decoration::ArrayStride, &[4]);
         let arr64 = self.g.m.global(Op::TypeArray, None, &[t64, n]);
         self.g.m.decorate(arr64, Decoration::ArrayStride, &[8]);
-        // user_data[32], table_base[32], view_table, table_reach[32]
+        // user_data[32], table_base[32], view_table, table_reach[32], user_high[30]
+        // (`backend/vk/rootblock.rs`)
+        let n_high = self.g.k(USER_HIGH_DWORDS);
+        let arr_high = self.g.m.global(Op::TypeArray, None, &[tu, n_high]);
+        self.g.m.decorate(arr_high, Decoration::ArrayStride, &[4]);
         let root = self
             .g
             .m
-            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr]);
+            .global(Op::TypeStruct, None, &[arr, arr64, t64, arr, arr_high]);
         self.g.m.decorate(root, Decoration::Block, &[]);
         self.g.m.member_decorate(root, 0, Decoration::Offset, &[0]);
         self.g
@@ -575,6 +582,9 @@ impl<'a> Tr<'a> {
         self.g
             .m
             .member_decorate(root, 3, Decoration::Offset, &[392]);
+        self.g
+            .m
+            .member_decorate(root, 4, Decoration::Offset, &[520]);
         self.g.m.name(root, "RootBlock");
         let pp = self.g.t_ptr(StorageClass::PushConstant, t64);
         let zero = self.g.k(0);
@@ -588,8 +598,12 @@ impl<'a> Tr<'a> {
     pub(super) fn user_dword(&mut self, root: u32, n: u32) -> u32 {
         let tu = self.g.t_u32();
         let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tu);
-        let (zero, k) = (self.g.k(0), self.g.k(n));
-        let a = self.g.op(Op::AccessChain, p, &[root, zero, k]);
+        let (member, k) = if n < 32 {
+            (self.g.k(0), self.g.k(n))
+        } else {
+            (self.g.k(4), self.g.k(n - 32))
+        };
+        let a = self.g.op(Op::AccessChain, p, &[root, member, k]);
         // MemoryAccess Aligned, 4
         self.g.op(Op::Load, tu, &[a, 2, 4])
     }

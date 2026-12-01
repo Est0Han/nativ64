@@ -817,6 +817,7 @@ fn pc_relative_loads_use_bounded_constant_arrays() {
             thread_ids: 0,
             used: Vec::new(),
             lds_bytes: 0,
+            spill: false,
         });
         let t = super::emit::translate_io(&f, &st, &io, Default::default()).unwrap();
         validate(&t.words);
@@ -3853,8 +3854,17 @@ pub(crate) mod stage {
                         .iter()
                         .find(|(op, o)| *op == Op::Store as u32 && o[0] == chain[1])
                         .unwrap();
+                    // the instruction defining it (not a decoration or a type declaration
+                    // whose literal operand happens to equal the id)
                     let value = all
                         .iter()
+                        .filter(|(op, _)| {
+                            ![Op::Decorate, Op::MemberDecorate, Op::Name, Op::MemberName]
+                                .iter()
+                                .any(|d| *op == *d as u32)
+                                && !(Op::TypeVoid as u32..=Op::TypeForwardPointer as u32)
+                                    .contains(op)
+                        })
                         .find(|(_, o)| o.get(1) == Some(&store.1[1]))
                         .unwrap();
                     assert_eq!(value.1[0], scalar);
@@ -4905,8 +4915,9 @@ pub(crate) mod stage {
         assert_eq!(entry_model(&w), 0);
         // table_base[8] once for the descriptor, view_table once per buffer load
         assert_eq!(aligned_loads(&w, 8), 3);
-        // the root block: user_data[32], table_base[32], view_table, table_reach[32]
-        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 5));
+        // the root block: user_data[32], table_base[32], view_table, table_reach[32],
+        // user_high[30]
+        assert!(insts(&w).iter().any(|(op, o)| *op == 30 && o.len() == 6));
     }
 
     #[test]
@@ -6057,6 +6068,8 @@ pub(crate) mod stage {
         flags: u32,
         used: Vec<(u8, u32, u8)>,
         table: Option<u8>,
+        /// The user dword of the root descriptor row when there is no table.
+        root_at: u8,
     }
 
     impl CsSpec {
@@ -6068,6 +6081,7 @@ pub(crate) mod stage {
                 flags: 0xa0000,
                 used: Vec::new(),
                 table: None,
+                root_at: 0,
             }
         }
     }
@@ -6096,8 +6110,8 @@ pub(crate) mod stage {
                 p[0x220] = s;
                 p[0x221] = 1;
             }
-            // the root descriptor pair at s0
-            None => p[0x220] = 0,
+            // the root descriptor pair at s0 (or `root_at`)
+            None => p[0x220] = c.root_at,
         }
         put32(&mut p, CS_AT + 0x3c, c.used.len() as u32);
         for (k, &(kind, dword, sgpr)) in c.used.iter().enumerate() {
@@ -6133,6 +6147,84 @@ pub(crate) mod stage {
         "s_mov_b32 s14, -1",
         "s_mov_b32 s15, 0x11014fac",
     ];
+
+    /// A compute program whose root descriptor is user dword 18, past the 16 user SGPRs: it
+    /// reads the descriptor and the constants at user dwords 20, 21 and 40 (past the root
+    /// block's first 32) through the address in s[0:1] (high dword masked to 40 bits), and
+    /// stores the constants through the descriptor.
+    fn cs_spilled_user_data(root_at: u8) -> ParsedShader {
+        let lines = [
+            "s_and_b32 s3, s1, 0xff",
+            "s_mov_b32 s2, s0",
+            "s_load_dwordx2 s[4:5], s[2:3], 0x8",
+            "s_mov_b32 s9, 0x10",
+            "s_load_dwordx2 s[8:9], s[2:3], s9",
+            "s_waitcnt lgkmcnt(0)",
+            "s_bitset1_b32 s5, 16",
+            "s_mov_b32 s6, -1",
+            "s_mov_b32 s7, 0x11014fac",
+            "s_load_dword s10, s[2:3], 0x60",
+            "s_waitcnt lgkmcnt(0)",
+            "v_mov_b32 v1, s8",
+            "v_mov_b32 v2, s9",
+            "v_mov_b32 v3, s10",
+            "buffer_store_dwordx3 v[1:3], off, s[4:7], 0",
+        ];
+        let mut c = CsSpec::new(4 << 1, [1, 1, 1]);
+        c.root_at = root_at;
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn compute_user_data_past_16_is_read_from_the_root_block() {
+        let t = translate_full(&cs_spilled_user_data(18), None);
+        assert!(!t.memory_addresses);
+        // the same loads in a program whose layout fits its SGPRs read memory
+        let t0 = translate_full(&cs_spilled_user_data(0), None);
+        assert!(t0.memory_addresses);
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // user dwords 0-1 point nowhere: the loads must not go through them
+        let user = [
+            (0, 0xdead_0000),
+            (1, 0xffff),
+            (20, 0x1234),
+            (21, 0x5678),
+            (40, 0x9abc),
+        ];
+        let (out, _) = g
+            .run_stage_out_at(&t.words, [1, 1, 1], 18, &user, &[], &[], 3)
+            .unwrap();
+        assert_eq!(out, [0x1234, 0x5678, 0x9abc]);
+    }
+
+    #[test]
+    fn a_table_row_past_16_is_not_read_as_a_plain_dword() {
+        let lines = [
+            "s_and_b32 s3, s1, 0xff",
+            "s_mov_b32 s2, s0",
+            "s_load_dwordx2 s[4:5], s[2:3], 0x8",
+            "s_waitcnt lgkmcnt(0)",
+            "v_mov_b32 v2, s9",
+        ];
+        let mut c = CsSpec::new(4 << 1, [1, 1, 1]);
+        c.table = Some(18);
+        assert!(io::translate_stage(&cs_blob(&lines, &c), &[], None, 64).is_err());
+    }
+
+    #[test]
+    fn a_raw_read_through_the_user_data_address_is_refused_in_a_spilling_program() {
+        let lines = [
+            "s_and_b32 s3, s1, 0xff",
+            "s_mov_b32 s2, s0",
+            "s_add_u32 s0, s2, 1",
+            "s_mov_b32 s2, s0",
+            "s_load_dword s10, s[2:3], 0x60",
+        ];
+        let mut c = CsSpec::new(4 << 1, [1, 1, 1]);
+        c.root_at = 18;
+        assert!(io::translate_stage(&cs_blob(&lines, &c), &[], None, 64).is_err());
+    }
 
     /// 8x4 groups with x and y group ids in s4, s5 and two thread-id VGPRs: stores
     /// `x | y << 8` at index `y * 16 + x` of the root buffer.
@@ -10118,6 +10210,7 @@ fn console_exchange_arrays_do_not_inherit_the_root_layout() {
             thread_ids: 1,
             used: Vec::new(),
             lds_bytes: 0,
+            spill: false,
         });
         // Both exchanges need 32 uints, like the explicitly laid out root data.
         // Probes lack that root block, so validate a real compute entry point.

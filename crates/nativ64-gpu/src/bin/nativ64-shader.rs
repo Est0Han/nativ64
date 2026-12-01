@@ -1068,6 +1068,8 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             exporters.push(p);
         }
     }
+    // translated programs the backend refuses: they read memory through an address they loaded
+    let mut loaded_address: BTreeMap<String, u32> = BTreeMap::new();
     let mut real = [0u32; 4]; // compatible PS, translated pairs, validated pairs, new PS
     let mut real_errors: BTreeMap<String, u32> = BTreeMap::new();
     // ALU coverage: programs, with every ALU instruction supported, per stage
@@ -1158,9 +1160,13 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             let built = match &io {
                 Some(io) => shader::io::refuse_entry(rec)
                     .and_then(|()| spirv::translate_io(&func, &st, io, spirv::Host::default()))
-                    .map(|t| t.words),
-                None => spirv::translate(&func, &st).map(|p| p.words),
+                    .map(|t| (t.words, t.memory_addresses)),
+                None => spirv::translate(&func, &st).map(|p| (p.words, false)),
             };
+            if matches!(built, Ok((_, true))) && !refused {
+                *loaded_address.entry(name.to_string()).or_default() += 1;
+            }
+            let built = built.map(|(words, _)| words);
             match built {
                 Ok(words) if refused => {
                     if matches!(spirv_val(&words, &scratch), Some(Ok(()))) {
@@ -1323,6 +1329,9 @@ fn spirv_stats(files: &[String], alu_only: bool, subgroup: u32) -> ExitCode {
             "  {s}: {} IR, {} structured, {} translated, {} validated",
             v[0], v[1], v[2], v[3]
         );
+        if let Some(n) = loaded_address.get(s) {
+            println!("    {s}: {n} translated read memory through a loaded address (the backend skips them)");
+        }
     }
     println!(
         "fp16/packed PS with synthetic exporter: {} candidates, {} standalone validated, \

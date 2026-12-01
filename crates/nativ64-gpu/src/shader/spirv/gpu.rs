@@ -335,6 +335,21 @@ impl Gpu {
         images: &[StageImage],
         out_words: usize,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        self.run_stage_out_at(words, groups, 0, user, tables, images, out_words)
+    }
+
+    /// `run_stage` with the output buffer's address in user dwords `out_at` and `out_at + 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_stage_out_at(
+        &self,
+        words: &[u32],
+        groups: [u32; 3],
+        out_at: u64,
+        user: &[(usize, u32)],
+        tables: &[(usize, Vec<u32>)],
+        images: &[StageImage],
+        out_words: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
         let e = |x: vk::Result| format!("{x:?}");
         let d = &self.device;
         const OUT_AT: u64 = 4096;
@@ -352,8 +367,8 @@ impl Gpu {
             let put64 = |at: u64, v: u64| *(p.add(at as usize) as *mut u64) = v;
             // root block: user_data[32], table_base[32], view_table
             let out_addr = base + OUT_AT;
-            put32(0, out_addr as u32);
-            put32(4, (out_addr >> 32) as u32);
+            put32(4 * out_at, out_addr as u32);
+            put32(4 * out_at + 4, (out_addr >> 32) as u32);
             for (n, (sgpr, dw)) in tables.iter().enumerate() {
                 let at = 1024 + 256 * n as u64;
                 for (k, v) in dw.iter().enumerate() {
@@ -364,7 +379,9 @@ impl Gpu {
                 put32(392 + 4 * *sgpr as u64, 4 * dw.len() as u32);
             }
             for &(k, v) in user {
-                put32(4 * k as u64, v);
+                // user dwords past 32 follow the table reaches (`user_high` at 520)
+                let at = if k < 32 { 4 * k } else { 520 + 4 * (k - 32) };
+                put32(at as u64, v);
             }
             // Eight 32-byte view records, beyond the root block and before the tables.
             put64(384, base + 768);

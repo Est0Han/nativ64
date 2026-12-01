@@ -265,12 +265,12 @@ fn pipelines_of(notes: &[(u64, String)]) -> Vec<(String, usize, u64, u64)> {
 
 /// The non-zero words of a root block: `u[n]=` user dwords, `t[n]=` table bases, `v=` view table.
 pub(super) fn block_note(b: &[u8]) -> String {
-    use super::rootblock::USER_DWORDS;
+    use super::rootblock::{user_offset, ALL_USER_DWORDS, USER_DWORDS};
     let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
     let mut out = Vec::new();
-    for n in 0..USER_DWORDS {
-        let v = u32_at(4 * n);
+    for n in 0..ALL_USER_DWORDS {
+        let v = u32_at(user_offset(n));
         if v != 0 {
             out.push(format!("u{n}={v:#x}"));
         }

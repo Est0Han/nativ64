@@ -1272,3 +1272,15 @@ ff060636ff7f0000	v_and_b32 v3, 0x7fff, v3
 c10580ba01000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 1
 c10580ba00000000	s_setreg_imm32_b32 hwreg(HW_REG_MODE, 23, 1), 0
 017a80b9	s_setreg_b32 hwreg(HW_REG_MODE, 8, 16), s0
+01ff0387ff000000	s_and_b32 s3, s1, 0xff
+010104f4080000fa	s_load_dwordx2 s[4:5], s[2:3], 0x8
+900389be	s_mov_b32 s9, 0x10
+010204f400000012	s_load_dwordx2 s[8:9], s[2:3], s9
+901d85be	s_bitset1_b32 s5, 16
+c10386be	s_mov_b32 s6, -1
+ff0387beac4f0111	s_mov_b32 s7, 0x11014fac
+0902047e	v_mov_b32 v2, s9
+000074e000010180	buffer_store_dwordx2 v[1:2], off, s[4:7], 0
+810200f4600000fa	s_load_dword s10, s[2:3], 0x60
+0a02067e	v_mov_b32 v3, s10
+00007ce000010180	buffer_store_dwordx3 v[1:3], off, s[4:7], 0

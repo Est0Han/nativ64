@@ -59,6 +59,11 @@ pub(in crate::shader::spirv) struct Analysis {
     /// address the program read from memory or computed from it, which the backend cannot
     /// translate (`Translated::memory_addresses`).
     memory_addresses: bool,
+    /// The SMEM loads that read user dwords past the 16 user SGPRs of a compute program
+    /// (`spill_loads`) → the first user dword each reads.
+    spill_loads: HashMap<(usize, usize), u32>,
+    /// The values those loads define: user data, like the user SGPRs.
+    spilled: HashSet<Val>,
     /// The program has an `image_store*` or `image_atomic*`: in a vertex or pixel program, which
     /// carries no used-resource rows, an image load through a descriptor without an origin
     /// might then read a UAV.
@@ -118,12 +123,11 @@ fn user_derived_in(
 /// Whether the program reads memory through an address that is not user data: a raw scalar
 /// load, or a buffer the code builds (not loaded from a table), whose words are not
 /// user-derived.
-fn reads_memory_addresses(
-    f: &Func,
-    loaded: &HashSet<Val>,
-    device: &HashSet<Val>,
-    table_loads: &HashMap<(usize, usize), u16>,
-) -> bool {
+fn reads_memory_addresses(f: &Func, a: &Analysis) -> bool {
+    let (loaded, table_loads) = (&a.loaded, &a.table_loads);
+    // the words of a view's V# and the dwords read from the root block are user data
+    let device: HashSet<Val> = a.device_words.union(&a.spilled).copied().collect();
+    let device = &device;
     let is_loaded = |s: &Src| matches!(s, Src::Val(v) if loaded.contains(v));
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
@@ -131,6 +135,7 @@ fn reads_memory_addresses(
             let words: Option<&[Src]> = match i.instr.enc {
                 Enc::Smem if name.starts_with("s_load_dword") => {
                     if table_loads.contains_key(&(b, k))
+                        || a.spill_loads.contains_key(&(b, k))
                         || matches!(
                             i.srcs.first().map(Vec::as_slice),
                             Some([Src::CodeLo(_), Src::CodeHi])
@@ -157,6 +162,114 @@ fn reads_memory_addresses(
         }
     }
     false
+}
+
+/// `s` with the scalar copies (`s_mov_b32`) it went through taken off.
+fn uncopied(f: &Func, mut s: Src) -> Src {
+    for _ in 0..24 {
+        let Src::Val(v) = s else {
+            break;
+        };
+        match def_inst(f, v) {
+            Some(i) if i.instr.name() == "s_mov_b32" => {
+                match i.srcs.first().and_then(|w| w.first()) {
+                    Some(x) => s = *x,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    s
+}
+
+/// The entry value of user SGPR `n`.
+fn is_user_arg(f: &Func, s: Src, n: u16) -> bool {
+    matches!(s, Src::Val(v)
+        if f.vals[v.0 as usize].def == ValDef::Arg && f.vals[v.0 as usize].reg == Reg::S(n))
+}
+
+/// Compute programs get 16 user SGPRs: one whose layout puts parameters past them reads those
+/// through the address in user dwords 0-1 (its high dword masked to 40 bits), user dword 16 at
+/// byte 0 (VIctory `resource.rs`, `spill_loads`: facts only). `spill` says the stage is such a
+/// program. The SMEM loads through that address, with the first user dword each reads; the
+/// root block holds every user dword (`backend/vk/rootblock.rs`), so the loads read it there.
+fn spill_loads(f: &Func, spill: bool, tables: &BTreeSet<u16>) -> R<HashMap<(usize, usize), u32>> {
+    let mut out = HashMap::default();
+    if !spill {
+        return Ok(out);
+    }
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, i) in blk.insts.iter().enumerate() {
+            let name = i.instr.name();
+            if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
+                continue;
+            }
+            let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
+                continue;
+            };
+            let hi = uncopied(f, hi);
+            let masked = match hi {
+                Src::Val(v) => def_inst(f, v).is_some_and(|d| {
+                    d.instr.name() == "s_and_b32"
+                        && matches!(d.srcs.as_slice(),
+                            [x, y] if matches!((x.first(), y.first()),
+                                (Some(a), Some(Src::Const(_))) | (Some(Src::Const(_)), Some(a))
+                                    if is_user_arg(f, uncopied(f, *a), 1)))
+                }),
+                _ => false,
+            };
+            if !is_user_arg(f, uncopied(f, lo), 0) || !(masked || is_user_arg(f, hi, 1)) {
+                continue;
+            }
+            let soff = match i.srcs.get(1).and_then(|s| s.first()) {
+                None => 0,
+                Some(Src::Const(c)) => i64::from(*c as i32),
+                Some(_) => return refuse("a computed offset into the user data past 16"),
+            };
+            let byte = i64::from(i.instr.mem.offset) + soff;
+            let dwords = i.dsts.len() as i64;
+            let end = 32 + i64::from(super::stage::USER_HIGH_DWORDS);
+            if byte < 0 || byte % 4 != 0 || 16 + byte / 4 + dwords > end {
+                return refuse("a load of user data outside the root block's user dwords");
+            }
+            // a table or heap row holds the low half of an address the root block carries in
+            // full: read as a plain dword it would be the truncated address
+            let first = 16 + byte / 4;
+            if tables
+                .iter()
+                .any(|&t| (first..first + dwords).contains(&i64::from(t)))
+            {
+                return refuse("a load of a descriptor table row past the 16 user SGPRs");
+            }
+            out.insert((b, k), 16 + (byte / 4) as u32);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `s` is computed from user dwords 0 or 1, the address of a spilling program's user data.
+fn from_spill_address(f: &Func, s: Src, depth: u32) -> bool {
+    let Src::Val(v) = s else {
+        return false;
+    };
+    if depth > 24 {
+        return true;
+    }
+    let info = f.vals[v.0 as usize];
+    match info.def {
+        ValDef::Arg => matches!(info.reg, Reg::S(0 | 1)),
+        ValDef::Phi { block, index } => f.blocks[block].phis[index]
+            .args
+            .iter()
+            .any(|(_, a)| *a != s && from_spill_address(f, *a, depth + 1)),
+        ValDef::Inst { .. } => def_inst(f, v).is_some_and(|i| {
+            i.srcs
+                .iter()
+                .flatten()
+                .any(|a| from_spill_address(f, *a, depth + 1))
+        }),
+    }
 }
 
 fn def_inst(f: &Func, v: Val) -> Option<&Inst> {
@@ -638,9 +751,17 @@ fn numeric_demand(
 pub(in crate::shader::spirv) fn analyze(
     f: &Func,
     tables: &BTreeSet<u16>,
+    spill: bool,
     lanes: &HashMap<usize, LaneUse>,
 ) -> Result<Analysis, SpirvError> {
+    let spill_loads = spill_loads(f, spill, tables)?;
+    let spilled = spill_loads
+        .keys()
+        .flat_map(|&(b, k)| f.blocks[b].insts[k].dsts.iter().map(|d| d.1))
+        .collect();
     let mut a = Analysis {
+        spill_loads,
+        spilled,
         table_loads: HashMap::default(),
         origin: HashMap::default(),
         loaded: HashSet::default(),
@@ -658,13 +779,19 @@ pub(in crate::shader::spirv) fn analyze(
     for (b, blk) in f.blocks.iter().enumerate() {
         for (k, i) in blk.insts.iter().enumerate() {
             let name = i.instr.name();
-            if i.instr.enc != Enc::Smem || !name.starts_with("s_load_dword") {
+            if i.instr.enc != Enc::Smem
+                || !name.starts_with("s_load_dword")
+                || a.spill_loads.contains_key(&(b, k))
+            {
                 continue;
             }
             let Some(&[lo, hi]) = i.srcs.first().map(Vec::as_slice) else {
                 continue;
             };
             let Some(n) = table_of(f, tables, lo, 0) else {
+                if spill && (from_spill_address(f, lo, 0) || from_spill_address(f, hi, 0)) {
+                    return refuse("a scalar load through the address of the user data past 16");
+                }
                 continue;
             };
             if !high_is_zero(f, hi, 0) {
@@ -688,7 +815,7 @@ pub(in crate::shader::spirv) fn analyze(
         }
     }
     if a.loaded.is_empty() {
-        a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
+        a.memory_addresses = reads_memory_addresses(f, &a);
         return Ok(a);
     }
     // Spill slots (`LaneUse::SlotWrite` / `SlotRead`, an SGPR spilled to a VGPR lane): a slot
@@ -829,7 +956,7 @@ pub(in crate::shader::spirv) fn analyze(
             }
         }
     }
-    a.memory_addresses = reads_memory_addresses(f, &a.loaded, &a.device_words, &a.table_loads);
+    a.memory_addresses = reads_memory_addresses(f, &a);
     Ok(a)
 }
 
@@ -1804,6 +1931,14 @@ impl<'a> Tr<'a> {
                 let a = self.add_k64(buf.base, 4 * j as u64);
                 let a = self.add64(a, off);
                 out.push(Opd::V(self.guarded_load(a, valid)?));
+            }
+            return Ok(Some(out));
+        }
+        if let Some(first) = self.res().analysis.spill_loads.get(&(b, k)).copied() {
+            // user data past the 16 user SGPRs: the root block holds it
+            let root = self.root();
+            for j in 0..n as u32 {
+                out.push(Opd::V(self.user_dword(root, first + j)));
             }
             return Ok(Some(out));
         }
