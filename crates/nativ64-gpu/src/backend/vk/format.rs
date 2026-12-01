@@ -61,6 +61,7 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         11 => info(F::R16G16B16A16_UNORM, COLOR, 8),
         13 => info(F::R16G16B16A16_SNORM, COLOR, 8),
         15 | 16 => info(F::R32G32_SFLOAT, COLOR, 8),
+        17 => info(F::R32G32_UINT, COLOR, 8),
         19 | 20 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         23 | 24 => info(F::A2B10G10R10_UNORM_PACK32, COLOR, 4),
         26 => info(F::B10G11R11_UFLOAT_PACK32, COLOR, 4),
@@ -80,7 +81,9 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         53 if ds => info(F::D16_UNORM, DEPTH, 2),
         53 | 56 => info(F::R16_UNORM, COLOR, 2),
         54 => info(F::R16_SFLOAT, COLOR, 2),
+        57 => info(F::R16_UINT, COLOR, 2),
         58 => info(F::R16_SNORM, COLOR, 2),
+        62 => info(F::R8_UINT, COLOR, 1),
         55 => info(F::D16_UNORM, DEPTH, 2),
         // A8_UNORM: an R8 image; sampled views move the red channel to alpha (`a8_swizzle`)
         60 | 61 | 65 => info(F::R8_UNORM, COLOR, 1),
@@ -89,6 +92,9 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         85 => info(F::R5G6B5_UNORM_PACK16, COLOR, 2),
         86 => info(F::A1R5G5B5_UNORM_PACK16, COLOR, 2),
         115 => info(F::A4R4G4B4_UNORM_PACK16, COLOR, 2),
+        // The console's 16-bit depth with stencil: few devices have it, the 32-bit float
+        // depth with stencil holds every value (a depth bias then counts in float steps).
+        118 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         88 | 92 => info(F::B8G8R8A8_UNORM, COLOR, 4),
         93 => info(F::B8G8R8A8_SRGB, COLOR, 4),
         87 | 90 => info(F::B8G8R8A8_UNORM, COLOR, 4),
@@ -111,11 +117,21 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
     }
 }
 
+/// Whether a view of `format` needs a shader image of integer type, which the bindless
+/// arrays (float typed) do not have.
+pub(super) fn is_integer(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R32G32B32A32_UINT | F::R32G32_UINT | F::R32_UINT | F::R16_UINT | F::R8_UINT
+    )
+}
+
 /// ClearRenderTargetView accepts numeric floats, even for integer targets. Vulkan requires
 /// the matching member of its clear union (not the floats' bit patterns).
 pub fn clear_color(format: vk::Format, color: [f32; 4]) -> vk::ClearColorValue {
     match format {
-        vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT => vk::ClearColorValue {
+        f if is_integer(f) => vk::ClearColorValue {
             uint32: color.map(|c| c as u32),
         },
         _ => vk::ClearColorValue { float32: color },
@@ -281,6 +297,9 @@ mod tests {
         for (dxgi, format, bytes) in [
             (3, vk::Format::R32G32B32A32_UINT, 16),
             (42, vk::Format::R32_UINT, 4),
+            (17, vk::Format::R32G32_UINT, 8),
+            (57, vk::Format::R16_UINT, 2),
+            (62, vk::Format::R8_UINT, 1),
         ] {
             let f = lookup(dxgi, FLAG_RENDER_TARGET).unwrap();
             assert_eq!((f.format, f.aspect, f.bytes), (format, COLOR, bytes));
@@ -291,6 +310,15 @@ mod tests {
         let clear = clear_color(vk::Format::R8G8B8A8_UNORM, [0.25, 0.5, 0.75, 1.0]);
         // SAFETY: clear_color selects float32 for a normalized format.
         assert_eq!(unsafe { clear.float32 }, [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn the_consoles_16_bit_depth_with_stencil_is_a_depth_image() {
+        let f = lookup(118, FLAG_DEPTH_STENCIL).unwrap();
+        assert_eq!(
+            (f.format, f.aspect),
+            (vk::Format::D32_SFLOAT_S8_UINT, DEPTH_STENCIL)
+        );
     }
 
     #[test]

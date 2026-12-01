@@ -352,7 +352,9 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
     let format = if depth || dxgi == 0 {
         t.info.format
     } else {
-        match super::format::lookup(dxgi, 0) {
+        match super::format::lookup(dxgi, 0)
+            .filter(|f| f.format == t.info.format || !super::format::is_integer(f.format))
+        {
             Some(FormatInfo { format, .. }) => format,
             // UINT/SINT views are not handled yet: sample as the resource's own format when
             // the texel sizes agree.
@@ -373,7 +375,7 @@ fn texture_view(gpu: &Gpu, t: &mut TitleImage, desc: Option<[u32; 10]>) -> Optio
             }
         }
     };
-    if matches!(format, vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT) {
+    if super::format::is_integer(format) {
         log_once("an integer sampled view needs an integer shader image type".into());
         return None;
     }
@@ -544,7 +546,7 @@ fn storage_view_of_format(
             }
         }
     };
-    if matches!(format, vk::Format::R32G32B32A32_UINT | vk::Format::R32_UINT) {
+    if super::format::is_integer(format) && !(wide && format == vk::Format::R32G32_UINT) {
         log_once("an integer storage view needs an integer shader image type".into());
         return None;
     }

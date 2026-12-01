@@ -2222,6 +2222,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn integer_targets_and_16_bit_depth_with_stencil_get_images() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let wide = texture(8, 4, 17, 1);
+        let depth = texture(8, 4, 118, 2);
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(wide),
+                color: [3.0, 7.0, 0.0, 0.0],
+                rects: vec![],
+            },
+            Command::ClearDepthStencil {
+                handle: dsv(depth),
+                flags: 3,
+                depth: 0.5,
+                stencil: 1,
+                rects: vec![],
+            },
+        ]]);
+        assert_eq!((b.stats.clears, b.stats.skipped), (2, 0));
+        let r = b.read_back(wide).unwrap();
+        assert!(r.bytes.chunks(8).all(|p| p == [3, 0, 0, 0, 7, 0, 0, 0]));
+    }
+
+    #[test]
     fn depth_clear_and_unknown_view() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
