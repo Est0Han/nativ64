@@ -1,8 +1,76 @@
 use super::*;
-use crate::shader::spirv::alu::f16_to_f32;
 
+/// A finite half as `(negative, integer significand, power of two)`, decoded from its bits
+/// alone so that the oracles do not depend on the conversions under test.
+fn half_parts(h: u32) -> (bool, i128, i32) {
+    let (exp, frac) = ((h >> 10 & 0x1f) as i32, i128::from(h & 0x3ff));
+    let (m, e) = if exp == 0 {
+        (frac, -24)
+    } else {
+        (frac | 0x400, exp - 25)
+    };
+    (h & 0x8000 != 0, m, e)
+}
+
+/// The finite half `h` in f64 (exact: 11 significand bits).
 fn half(h: u32) -> f64 {
-    f64::from(f32::from_bits(f16_to_f32(h)))
+    let (negative, m, e) = half_parts(h);
+    let x = m as f64 * 2f64.powi(e);
+    if negative {
+        -x
+    } else {
+        x
+    }
+}
+
+/// The positive half `h` (up to 0x7c00, read as 2^16) in units of 2^-48, exactly.
+fn half_units(h: u32) -> i128 {
+    let (_, m, e) = half_parts(h);
+    m << (e + 48)
+}
+
+/// Exact oracle for `a * b + c` on finite halves, rounded once in guest mode `rm` (0 nearest
+/// even, 1 towards +inf, 2 towards -inf, 3 towards zero). Every term is an integer number of
+/// 2^-48 (the smallest product exponent), so the sum is exact in i128 whatever the exponent gap.
+fn fma_exact(a: u32, b: u32, c: u32, rm: u32) -> u32 {
+    let (na, ma, ea) = half_parts(a);
+    let (nb, mb, eb) = half_parts(b);
+    let (nc, mc, ec) = half_parts(c);
+    let signed = |negative: bool, x: i128| if negative { -x } else { x };
+    let product = signed(na != nb, (ma * mb) << (ea + eb + 48));
+    let sum = product + signed(nc, mc << (ec + 48));
+    if sum == 0 {
+        // An exact zero: the common sign of two zero terms, else +0 (-0 towards -inf).
+        let negative = if (na != nb) == nc { nc } else { rm == 2 };
+        return if negative { 0x8000 } else { 0 };
+    }
+    let sign = if sum < 0 { 0x8000 } else { 0 };
+    let x = sum.abs();
+    // The largest finite half code at or below x; its successor 0x7c00 stands for 2^16, the
+    // first value past the finite range, so overflow rounds like any other step.
+    let (mut lo, mut end) = (0u32, 0x7c00u32);
+    while lo + 1 < end {
+        let mid = (lo + end) / 2;
+        if half_units(mid) <= x {
+            lo = mid;
+        } else {
+            end = mid;
+        }
+    }
+    let exact = half_units(lo);
+    let increment = x > exact
+        && match rm {
+            0 => {
+                let twice = 2 * x;
+                let mid = exact + half_units(lo + 1);
+                twice > mid || (twice == mid && lo & 1 != 0)
+            }
+            1 => sign == 0,
+            2 => sign != 0,
+            3 => false,
+            _ => unreachable!(),
+        };
+    sign | (lo + u32::from(increment))
 }
 
 // Independent numerical oracle: binary search the positive half lattice in f64.
@@ -152,6 +220,26 @@ fn half_arithmetic_obeys_dynamic_mode_and_sdwa() {
 }
 
 #[test]
+fn the_exact_fma_oracle_keeps_bits_beyond_f64() {
+    // 1024 + 2^-48: an f64 sum would drop the product and round 1024 to itself.
+    assert_eq!(fma_exact(0x0001, 0x0001, 0x6400, 0), 0x6400);
+    assert_eq!(fma_exact(0x0001, 0x0001, 0x6400, 1), 0x6401);
+    assert_eq!(fma_exact(0x0001, 0x0001, 0x6400, 2), 0x6400);
+    assert_eq!(fma_exact(0x8001, 0x0001, 0x6400, 2), 0x63ff);
+    assert_eq!(fma_exact(0x8001, 0x0001, 0x6400, 3), 0x63ff);
+    assert_eq!(fma_exact(0x0001, 0x0001, 0x7bff, 1), 0x7c00);
+    assert_eq!(fma_exact(0x0001, 0x0001, 0x7bff, 3), 0x7bff);
+    assert_eq!(fma_exact(0x7bff, 0x7bff, 0, 3), 0x7bff);
+    assert_eq!(fma_exact(0x7bff, 0x7bff, 0, 0), 0x7c00);
+    // Ties to even, exact zeros and their signs.
+    assert_eq!(fma_exact(0x3c00, 0x3c00, 0x1000, 0), 0x3c00);
+    assert_eq!(fma_exact(0x3c00, 0x3c00, 0xbc00, 0), 0);
+    assert_eq!(fma_exact(0x3c00, 0x3c00, 0xbc00, 2), 0x8000);
+    assert_eq!(fma_exact(0x8000, 0x3c00, 0x8000, 0), 0x8000);
+    assert_eq!(fma_exact(0x0001, 0x3800, 0x0001, 0), 0x0002);
+}
+
+#[test]
 fn half_fma_matches_a_numerical_lattice_oracle() {
     for host_round in 0..4 {
         let mut f = func(&[
@@ -164,6 +252,33 @@ fn half_fma_matches_a_numerical_lattice_oracle() {
         f.mode |= host_round;
         validate(&p.words);
         let run = runner(&p);
+        // Exponent gaps past f64's 53 bits: a product of 2^-48 next to addends up to 2^15.
+        for (a, b, c) in [
+            (0x0001, 0x0001, 0x6400),
+            (0x8001, 0x0001, 0x6400),
+            (0x0001, 0x0001, 0xe400),
+            (0x8001, 0x0001, 0xe400),
+            (0x0001, 0x0001, 0x7bff),
+            (0x0001, 0x8001, 0xfbff),
+            (0x0001, 0x0001, 0x0400),
+            (0x0001, 0x8001, 0x0001),
+            (0x0001, 0x0003, 0x3c00),
+            (0x8003, 0x0001, 0x3c00),
+            (0x0001, 0x3c00, 0x6400),
+            (0x7bff, 0x7bff, 0x0001),
+            (0x7bff, 0xfbff, 0x8001),
+        ] {
+            for rm in 0..4 {
+                let input = [(S0, rm), (V0, a), (V1, b), (V2, c), (V3, 0x5a5a_cafe)];
+                let out = interp(&f, &st, &input).unwrap();
+                assert_eq!(
+                    get(&out, V3),
+                    0x5a5a_0000 | fma_exact(a, b, c, rm),
+                    "{a:04x} * {b:04x} + {c:04x}, mode {rm}"
+                );
+                on_gpu(&run, &p, &[], &input, &out)
+            }
+        }
         let mut seed = 0x53a9_10d7u32;
         for k in 0..4096 {
             let mut next = || {
@@ -179,7 +294,7 @@ fn half_fma_matches_a_numerical_lattice_oracle() {
             let rm = k % 4;
             let input = [(S0, rm), (V0, a), (V1, b), (V2, c), (V3, 0x5a5a_cafe)];
             let out = interp(&f, &st, &input).unwrap();
-            let want = round(half(a) * half(b) + half(c), rm);
+            let want = fma_exact(a, b, c, rm);
             assert_eq!(
                 get(&out, V3),
                 0x5a5a_0000 | want,
