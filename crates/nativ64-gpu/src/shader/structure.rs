@@ -167,7 +167,7 @@ fn is_exec(r: Reg) -> bool {
     matches!(r, Reg::ExecLo | Reg::ExecHi)
 }
 
-fn is_vector(i: &Instr) -> bool {
+pub(crate) fn is_vector(i: &Instr) -> bool {
     !matches!(
         i.enc,
         Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk | Enc::Sopp | Enc::Smem

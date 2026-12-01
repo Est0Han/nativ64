@@ -415,6 +415,82 @@ fn wave64_full_mask_reads_require_matching_ordered_halves() {
     assert!(structure(&func(&branch)).is_err());
 }
 
+#[test]
+fn cooperative_scalar_exec_operations_preserve_untyped_dwords() {
+    for operation in [
+        "[w64] s_and_saveexec_b64 s[2:3], s[4:5]",
+        "[w64] s_andn1_wrexec_b64 s[2:3], s[4:5]",
+    ] {
+        // SGPR inputs model a memory-loaded mask, outside the per-lane mask type.
+        let lines = ["[w64] s_mov_b64 exec, s[6:7]", operation];
+        let (f, _, s) = cooperative_program(&lines);
+        assert!(f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .flat_map(|i| &i.dsts)
+            .filter(|(r, _)| matches!(r, Reg::S(2) | Reg::S(3)))
+            .all(|(_, v)| !s.masks.is_mask(*v)));
+        let p = translate_wave(&f, &s, 64).unwrap();
+        validate(&p.words);
+        // A scalar EXEC write must never extract bit zero to guard its SGPRs.
+        let mut constants = HashMap::new();
+        let mut words = &p.words[5..];
+        while !words.is_empty() {
+            match words[0] & 0xffff {
+                43 => {
+                    constants.insert(words[2], words[3]);
+                }
+                199 => {
+                    assert_ne!(constants.get(&words[3]), Some(&1));
+                    assert_ne!(constants.get(&words[4]), Some(&1));
+                }
+                _ => {}
+            }
+            words = &words[(words[0] >> 16) as usize..];
+        }
+        if !gpu::enabled() {
+            continue;
+        }
+        let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let g = Gpu::new().unwrap();
+        let input: Vec<u32> = (0..64)
+            .flat_map(|_| {
+                p.inputs.iter().map(|r| match r {
+                    Reg::S(4) => 0x0f0f_0f0f,
+                    Reg::S(5) => 0xff00_ff00,
+                    Reg::S(6) => 0xff00_f00f,
+                    Reg::S(7) => 0x1234_5678,
+                    _ => 0,
+                })
+            })
+            .collect();
+        let out = g
+            .load(&p.words, input.len(), p.outputs.len() * 64)
+            .unwrap()
+            .go(&input)
+            .unwrap();
+        for lane in out.chunks(p.outputs.len()) {
+            for (k, (r, _)) in p.outputs.iter().enumerate() {
+                let expected = match r {
+                    Reg::S(2) if operation.contains("saveexec") => Some(0xff00_f00f),
+                    Reg::S(3) if operation.contains("saveexec") => Some(0x1234_5678),
+                    Reg::S(2) if operation.contains("wrexec") => Some(0xf000_f000),
+                    Reg::S(3) if operation.contains("wrexec") => Some(0x0034_0078),
+                    Reg::ExecLo if operation.contains("saveexec") => Some(0x0f00_000f),
+                    Reg::ExecHi if operation.contains("saveexec") => Some(0x1200_5600),
+                    Reg::ExecLo => Some(0xf000_f000),
+                    Reg::ExecHi => Some(0x0034_0078),
+                    _ => None,
+                };
+                if let Some(expected) = expected {
+                    assert_eq!(lane[k], expected, "{operation}, {r:?}");
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn cooperative_sum_section() -> Vec<&'static str> {
     vec![
         "[w64] s_or_saveexec_b64 s[4:5], -1",

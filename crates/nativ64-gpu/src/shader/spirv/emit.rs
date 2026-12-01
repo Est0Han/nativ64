@@ -1503,7 +1503,10 @@ impl Tr<'_> {
     /// instruction needs its guard.
     fn exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
         let original = self.original_exec_pred(b, k, i)?;
-        if self.s.cooperative && i.imps.iter().any(|(r, _)| *r == Reg::ExecLo) {
+        if self.s.cooperative
+            && crate::shader::structure::is_vector(&i.instr)
+            && i.imps.iter().any(|(r, _)| *r == Reg::ExecLo)
+        {
             let selected = self.selected_lane();
             Ok(Some(match original {
                 Some(p) => self.g.band(p, selected),

@@ -48,7 +48,9 @@ words of the same original mask. Dword copies may relocate the words, but mixing
 swapping halves or replacing one half with a constant is refused. Paired phis must preserve
 this relationship on every incoming edge. Proved register spill slots retain the exact
 scalar source written into each slot. Operations that explicitly reconstruct each
-console word for a ballot retain their separate word provenance checks.
+console word for a ballot retain their separate word provenance checks. The scheduler's
+selected-wave predicate guards vector instructions; scalar EXEC save/write operations keep
+all 32 bits of untyped SGPR results.
 
 Mask consumers must retain canonical console low/high word provenance. Half-word votes,
 mask ranks, absent-lane reads, reductions in partial waves and unproved floating point

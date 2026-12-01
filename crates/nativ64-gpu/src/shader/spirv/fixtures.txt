@@ -1189,10 +1189,13 @@ ff038ebe80000000	s_mov_b32 s14, 128
 070385be	s_mov_b32 s5, s7
 0403eabe	s_mov_b32 vcc_lo, s4
 047e8887	[w64] s_and_b64 s[8:9], s[4:5], exec
+042482be	[w64] s_and_saveexec_b64 s[2:3], s[4:5]
+043982be	[w64] s_andn1_wrexec_b64 s[2:3], s[4:5]
 0404eabe	[w64] s_mov_b64 vcc, s[4:5]
 80000202	[w64] v_cndmask_b32_e32 v1, 0, v0, vcc
 060384be	s_mov_b32 s4, s6
 010001d580000a00	[w64] v_cndmask_b32_e64 v1, 0, v0, s[2:3]
+0604febe	[w64] s_mov_b64 exec, s[6:7]
 080061d704000102	[w64] v_writelane_b32 v8, s4, 0
 080061d705020102	[w64] v_writelane_b32 v8, s5, 1
 060060d708010102	[w64] v_readlane_b32 s6, v8, 0
