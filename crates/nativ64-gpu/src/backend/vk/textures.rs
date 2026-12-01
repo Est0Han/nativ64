@@ -1049,6 +1049,35 @@ impl<'g> VkBackend<'g> {
         }
     }
 
+    /// Makes the host-owned images over `written` (title memory the GPU wrote, which the write
+    /// watch does not report) look at their memory again at the next upload: the watch cursor
+    /// is reset, so the next look says written and hashes the bytes. Within the submission
+    /// that wrote them, uploads that came first in the stream keep the old bytes.
+    pub(super) fn invalidate_over(&mut self, written: &[(usize, usize)]) {
+        if written.is_empty() {
+            return;
+        }
+        let over = |t: &TitleImage| {
+            let a = t.address as usize;
+            let size = t.layout.as_ref().map_or(1, |l| l.size as usize);
+            let b = a.saturating_add(size);
+            !t.gpu_owned
+                && written
+                    .iter()
+                    .any(|&(c, n)| c < b && a < c.saturating_add(n))
+        };
+        for t in self
+            .images
+            .values_mut()
+            .chain(self.placed.values_mut())
+            .flatten()
+        {
+            if over(t) {
+                t.watched = Default::default();
+            }
+        }
+    }
+
     /// The 1x1 zero RGBA8 view every index that is not a texture holds (`storage`: the one of
     /// binding 1, a storage image of its own, since shaders may write to it).
     fn hole(&mut self, d: &Device, cb: vk::CommandBuffer, storage: bool) -> Option<vk::ImageView> {
@@ -2027,6 +2056,57 @@ mod tests {
         assert!(all_pixels(&b.read_back(target).unwrap(), [0xee; 4]));
         // SAFETY: the pages mapped above.
         unsafe { XMemFreePhysicalPages(n, pages.as_ptr()) };
+    }
+
+    #[test]
+    fn a_texture_is_uploaded_again_after_a_gpu_copy_into_its_memory() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(16, 8, 1, 28, 0, 0);
+        let size = Layout::new(&d).unwrap().size as usize;
+        let addr = tiled_memory(&d, |_, _, x, y| vec![x as u8, y as u8, 7, 255]);
+        let tex = resource_at(addr, d);
+        let target = texture(16, 8, 28, TARGET);
+        let list = vec![Command::CopyTextureRegion {
+            dst: CopyLocation::Subresource {
+                resource: target,
+                index: 0,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: tex,
+                index: 0,
+            },
+            source_box: None,
+            flags: 0,
+        }];
+        b.execute(std::slice::from_ref(&list));
+        b.execute(std::slice::from_ref(&list));
+        assert_eq!(uploads_of(&b, tex), 1, "unchanged memory is not uploaded");
+        // The GPU (a buffer copy) overwrites the memory: no CPU write, so no watch event. The
+        // first copy imports the memory (which the kernel counts as a write); the second finds
+        // it imported and the watch armed again, which is the case that was missed.
+        let copy = |byte: u8| {
+            let src = super::super::draw::tests::title_memory(&vec![byte; size]);
+            vec![Command::CopyMemory {
+                dst: addr,
+                src,
+                len: size as u64,
+                flags: 0,
+            }]
+        };
+        b.execute(&[copy(0x11)]);
+        b.execute(std::slice::from_ref(&list));
+        b.execute(std::slice::from_ref(&list));
+        let before = uploads_of(&b, tex);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0x11; 4]));
+        b.execute(&[copy(0xee)]);
+        b.execute(&[list]);
+        assert_eq!(uploads_of(&b, tex), before + 1, "{:?}", b.stats);
+        assert!(all_pixels(&b.read_back(target).unwrap(), [0xee; 4]));
     }
 
     #[test]

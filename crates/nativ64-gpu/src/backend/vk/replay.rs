@@ -278,6 +278,9 @@ pub struct VkBackend<'g> {
     /// Images of placed views (memory with a description, no resource), by address and
     /// description words.
     pub(super) placed: HashMap<super::textures::PlacedKey, Option<TitleImage>>,
+    /// The title memory the GPU wrote in the submission (copies, fills, value writes): the
+    /// write watch does not see it, so the textures over it are looked at again afterwards.
+    gpu_written: Vec<(usize, usize)>,
     /// The device memory of `images` and `placed`.
     heap: ImageHeap,
     pub(super) tex: TexState,
@@ -512,6 +515,7 @@ impl<'g> VkBackend<'g> {
             readbacks: Vec::new(),
             images: HashMap::default(),
             placed: HashMap::default(),
+            gpu_written: Vec::new(),
             tex: TexState::default(),
             draw: super::draw::DrawState::new(gpu),
             stats: ReplayStats::default(),
@@ -571,6 +575,8 @@ impl<'g> VkBackend<'g> {
         let t = super::profile::exec_timer(super::profile::Exec::PlacedNs);
         let changed = self.draw.mem.changed().to_vec();
         self.drop_placed_over(&changed);
+        let written = std::mem::take(&mut self.gpu_written);
+        self.invalidate_over(&written);
         drop(t);
         self.tex.submission += 1;
         #[cfg(test)]
@@ -1479,6 +1485,7 @@ impl<'g> VkBackend<'g> {
                 }
             },
         };
+        self.gpu_written.push((dst as usize, len as usize));
         global_barrier(d, cb);
         let region = |from: u64, to: u64| {
             [vk::BufferCopy::default()
@@ -1544,6 +1551,7 @@ impl<'g> VkBackend<'g> {
                 }
             },
         };
+        self.gpu_written.push((address as usize, n));
         global_barrier(d, cb);
         // SAFETY: `cb` is recording outside a rendering instance; the range lies in the
         // import `translate` returned (and the staging buffer holds `n` bytes).
@@ -1593,6 +1601,7 @@ impl<'g> VkBackend<'g> {
             return self.skip(c, "memory we cannot import");
         };
         let bytes = value.to_le_bytes();
+        self.gpu_written.push((address as usize, len as usize));
         global_barrier(d, cb);
         // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
         // dword-aligned range lies in the import `translate` returned.
