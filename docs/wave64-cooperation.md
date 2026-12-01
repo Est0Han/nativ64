@@ -43,6 +43,13 @@ inter-wave scheduling restriction and retain their console barriers.
 | `v_readlane_b32` | Source at the console address's low six bits, including EXEC-disabled lanes. |
 | Proved integer reduction/scan | Selected wave's 64 source values, with the operation's identity and console prefix bounds. |
 
+Full-mask consumers (selectors, scalar operations and branches) must read the low and high
+words of the same original mask. Dword copies may relocate the words, but mixing masks,
+swapping halves or replacing one half with a constant is refused. Paired phis must preserve
+this relationship on every incoming edge. Proved register spill slots retain the exact
+scalar source written into each slot. Operations that explicitly reconstruct each
+console word for a ballot retain their separate word provenance checks.
+
 Mask consumers must retain canonical console low/high word provenance. Half-word votes,
 mask ranks, absent-lane reads, reductions in partial waves and unproved floating point
 reassociation remain refused. The existing pixel/vertex partial-wave model and other

@@ -457,11 +457,43 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
     m.lanes.extend(sections);
     for blk in &f.blocks {
         for inst in &blk.insts {
-            if let Some(name) = cross_lane_use(&m, inst) {
+            if !f.wave32 && uniform::incoherent_mask_read(f, &m, inst) {
+                m.cross_lane.push(CrossLane {
+                    at: inst.instr.at,
+                    name: format!("{} (incoherent wave64 mask pair)", inst.instr.name()),
+                });
+            } else if let Some(name) = cross_lane_use(&m, inst) {
                 m.cross_lane.push(CrossLane {
                     at: inst.instr.at,
                     name: uniform::mask_use_refusal(f, &m, inst).unwrap_or(name),
                 });
+            }
+        }
+    }
+    if !f.wave32 {
+        for blk in &f.blocks {
+            if let Term::Branch { op, cond, .. } = &blk.term {
+                let words: Vec<Src> = cond.iter().map(|(_, s)| *s).collect();
+                let tested = if op.contains("scc") {
+                    words
+                        .first()
+                        .and_then(|s| match s {
+                            Src::Val(v) => m.scc_of.get(v),
+                            _ => None,
+                        })
+                        .map(|v| v.iter().copied().map(Src::Val).collect())
+                        .unwrap_or_default()
+                } else {
+                    words
+                };
+                if tested.iter().any(|s| m.is_mask_src(s))
+                    && !uniform::coherent_mask_words(f, &m, &tested)
+                {
+                    m.cross_lane.push(CrossLane {
+                        at: blk.at,
+                        name: format!("{op} (incoherent wave64 mask pair)"),
+                    });
+                }
             }
         }
     }

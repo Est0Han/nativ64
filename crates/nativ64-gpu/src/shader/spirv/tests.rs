@@ -2686,13 +2686,8 @@ fn mask_ops_in_wave32_and_wave64() {
             (bits(0b110, 0), &[(EXEC, 0), (SCC, 0)][..]),
         ],
     );
-    check(
-        &["[w64] s_and_b64 exec, exec, s[0:1]"],
-        &[
-            (bits(1, 2), &[(EXEC, 1), (Reg::ExecHi, 1)][..]),
-            (bits(2, 1), &[(EXEC, 0), (Reg::ExecHi, 0)][..]),
-        ],
-    );
+    assert!(first_cross_lane(&["[w64] s_and_b64 exec, exec, s[0:1]"])
+        .contains("incoherent wave64 mask pair"));
     let cmp = "[w64] v_cmp_lt_f32 vcc, v0, v1";
     check(
         &[cmp, "[w64] s_and_b64 s[2:3], exec, vcc"],
@@ -5219,12 +5214,26 @@ pub(crate) mod stage {
         for (body, reason) in [
             (vec!["v_mov_b32 v1, 8", gather], "outside -8..7"),
             (vec!["v_mov_b32 v1, s8", gather], "nonconstant texel offset"),
-            (vec!["s_mov_b32 exec_lo, 0", "v_mov_b32 v1, 0x3e01", "s_mov_b32 exec_lo, -1", gather], "nonconstant texel offset"),
             (vec!["v_mov_b32 v1, 0x3e01", "image_gather4_lz_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE"], "on dimension 3"),
         ] {
             let (_, op) = refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &body)));
             assert!(op.contains("image_gather4_lz_o") && op.contains(reason), "{op}");
         }
+    }
+
+    #[test]
+    fn a_partial_exec_write_before_a_gather_is_refused() {
+        let lines = [
+            "s_mov_b32 exec_lo, 0",
+            "v_mov_b32 v1, 0x3e01",
+            "s_mov_b32 exec_lo, -1",
+            "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+        ];
+        let p = ps_tables(&ps_after(&TEX_CONST_SAMPLER, &lines));
+        let error = io::translate_stage(&p, &[], None, 64)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("incoherent wave64 mask pair"), "{error}");
     }
 
     #[test]
@@ -9995,7 +10004,7 @@ fn first_set_refuses_unproved_scalar_mask_halves() {
     ];
     assert_eq!(
         first_cross_lane(&lines),
-        "s_ff1_i32_b64 (mask dword provenance is not proved)"
+        "s_and_b64 (incoherent wave64 mask pair)"
     );
 }
 

@@ -260,8 +260,14 @@ fn mask_typing_follows_the_allowed_uses() {
         );
     }
     assert!(named(Reg::V(2)).iter().all(|v| !m.is_mask(*v)));
-    // the cndmask, the carry-in and the scalar bit are allowed uses
-    assert!(m.cross_lane.is_empty(), "{:?}", m.cross_lane);
+    // The selector and carry-in are coherent. The ordinary scalar pair has no
+    // proof that its two words can share the emitter's single per-lane bit.
+    assert_eq!(m.cross_lane.len(), 1);
+    assert_eq!(m.cross_lane[0].at, 28);
+    assert_eq!(
+        m.cross_lane[0].name,
+        "s_and_b64 (incoherent wave64 mask pair)"
+    );
     for r in [Reg::S(0), Reg::S(1)] {
         assert!(
             named(r).iter().all(|v| m.is_mask(*v)),

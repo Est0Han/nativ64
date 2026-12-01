@@ -194,6 +194,199 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
     result
 }
 
+/// Recover an exact stored scalar from an already-proved spill slot. A phi is
+/// usable only if every edge supplies the same SSA source; cycles stay unproved.
+fn mask_slot_source(
+    f: &Func,
+    m: &Masks,
+    from: Val,
+    lane: u8,
+    seen: &mut HashSet<Val>,
+) -> Option<Src> {
+    if !seen.insert(from) {
+        return None;
+    }
+    let source = match f.vals[from.0 as usize].def {
+        ValDef::Inst { block, index } => {
+            let i = &f.blocks[block].insts[index];
+            match m.lanes.get(&i.instr.at) {
+                Some(LaneUse::SlotWrite { lane: written, .. }) if *written == lane => {
+                    i.srcs.first()?.first().copied()
+                }
+                Some(LaneUse::SlotWrite { .. }) => {
+                    let reg = f.vals[from.0 as usize].reg;
+                    let (_, Src::Val(old)) = i.imps.iter().find(|(r, _)| *r == reg)? else {
+                        return None;
+                    };
+                    mask_slot_source(f, m, *old, lane, seen)
+                }
+                _ => None,
+            }
+        }
+        ValDef::Phi { block, index } => {
+            let mut common = None;
+            for (_, s) in &f.blocks[block].phis[index].args {
+                let Src::Val(v) = s else { return None };
+                let source = mask_slot_source(f, m, *v, lane, seen)?;
+                if common.is_some_and(|s| s != source) {
+                    return None;
+                }
+                common = Some(source);
+            }
+            common
+        }
+        ValDef::Arg => None,
+    };
+    seen.remove(&from);
+    source
+}
+
+/// A wave64 mask is one lane bit stored twice by the emitter. Copies may relocate
+/// either word, but a full-mask read needs the ordered halves of the same definition.
+/// Paired phis are checked on every incoming edge; revisiting a pair closes a loop,
+/// whose external inputs must still be grounded masks.
+fn mask_pair(f: &Func, m: &Masks, lo: Src, hi: Src, seen: &mut HashSet<(Src, Src)>) -> bool {
+    if let (Src::Const(a), Src::Const(b)) = (lo, hi) {
+        return a == b && (a == 0 || a == u32::MAX);
+    }
+    if !seen.insert((lo, hi)) {
+        return true;
+    }
+    // Every obligation is conjunctive: a failure aborts the entire query. Keep
+    // successful pairs as well as cycle assumptions, so shared phi subgraphs are
+    // visited once per query rather than expanded along exponentially many paths.
+    (|| {
+        // Strip moves one word at a time, including b64 moves and saved old EXEC.
+        let source = |s: Src| -> Option<Src> {
+            let Src::Val(v) = s else { return None };
+            let ValDef::Inst { block, index } = f.vals[v.0 as usize].def else {
+                return None;
+            };
+            let i = &f.blocks[block].insts[index];
+            if let Some(LaneUse::SlotRead { lane, .. }) = m.lanes.get(&i.instr.at) {
+                let Src::Val(from) = i.srcs.first()?.first()? else {
+                    return None;
+                };
+                return mask_slot_source(f, m, *from, *lane, &mut HashSet::default());
+            }
+            let op = super::mask_op_of(i)?;
+            let k = i.dsts.iter().position(|&(_, x)| x == v)?;
+            if op.save && !op.wr && k < 2 {
+                return i
+                    .imps
+                    .iter()
+                    .find(|(r, _)| *r == if k == 0 { Reg::ExecLo } else { Reg::ExecHi })
+                    .map(|(_, s)| *s);
+            }
+            if op.bit == super::Bit::Mov {
+                return i.srcs.first()?.get(k).copied();
+            }
+            None
+        };
+        if let Some(s) = source(lo) {
+            return mask_pair(f, m, s, hi, seen);
+        }
+        if let Some(s) = source(hi) {
+            return mask_pair(f, m, lo, s, seen);
+        }
+        let (Src::Val(a), Src::Val(b)) = (lo, hi) else {
+            return false;
+        };
+        if !m.is_mask(a) || !m.is_mask(b) {
+            return false;
+        }
+        let (a, b) = (&f.vals[a.0 as usize], &f.vals[b.0 as usize]);
+        match (a.def, b.def) {
+            (ValDef::Arg, ValDef::Arg) => a.reg == Reg::ExecLo && b.reg == Reg::ExecHi,
+            (
+                ValDef::Inst {
+                    block: ab,
+                    index: ai,
+                },
+                ValDef::Inst {
+                    block: bb,
+                    index: bi,
+                },
+            ) => {
+                if (ab, ai) != (bb, bi) {
+                    return false;
+                }
+                let i = &f.blocks[ab].insts[ai];
+                let mask_words: Vec<Val> = i
+                    .dsts
+                    .iter()
+                    .filter(|(r, _)| !matches!(r, Reg::V(_) | Reg::Scc))
+                    .map(|(_, v)| *v)
+                    .collect();
+                let ak = mask_words.iter().position(|&v| lo == Src::Val(v)).unwrap();
+                let bk = mask_words.iter().position(|&v| hi == Src::Val(v)).unwrap();
+                ak % 2 == 0 && bk == ak + 1
+            }
+            (
+                ValDef::Phi {
+                    block: ab,
+                    index: ai,
+                },
+                ValDef::Phi {
+                    block: bb,
+                    index: bi,
+                },
+            ) => {
+                let (a, b) = (&f.blocks[ab].phis[ai], &f.blocks[bb].phis[bi]);
+                ab == bb
+                    && a.args.len() == b.args.len()
+                    && a.args.iter().all(|(edge, lo)| {
+                        b.args
+                            .iter()
+                            .find(|(e, _)| e == edge)
+                            .is_some_and(|(_, hi)| mask_pair(f, m, *lo, *hi, seen))
+                    })
+            }
+            _ => false,
+        }
+    })()
+}
+
+/// Refuse full-mask reads whose two boolean representations need different lane bits.
+/// This covers selectors, scalar operations and implicit EXEC/VCC reads, before any
+/// branch classification or uniformity proof can assume the words are interchangeable.
+pub(super) fn incoherent_mask_read(f: &Func, m: &Masks, i: &Inst) -> bool {
+    let bad = |words: &[Src]| {
+        words.len() == 2
+            && words.iter().any(|s| m.is_mask_src(s))
+            && !mask_pair(f, m, words[0], words[1], &mut HashSet::default())
+    };
+    // A bitwise mask result repeats the low scalar word for both halves. Ordinary
+    // scalar inputs therefore need a proved all-zero/all-one pair too, even though
+    // neither word was grounded as a mask by the typing fixpoint.
+    if super::mask_op_of(i).is_some_and(|op| !op.copy)
+        && super::mask_dsts(i).any(|v| m.is_mask(v))
+        && i.srcs.iter().any(|words| !coherent_mask_words(f, m, words))
+    {
+        return true;
+    }
+    let reconstructs_words = matches!(
+        m.lanes.get(&i.instr.at),
+        Some(LaneUse::MaskFirst | LaneUse::MaskWord { .. })
+    );
+    (!reconstructs_words && i.srcs.iter().any(|words| bad(words)))
+        || [(Reg::ExecLo, Reg::ExecHi), (Reg::VccLo, Reg::VccHi)]
+            .iter()
+            .any(|&(lo, hi)| {
+                match (
+                    i.imps.iter().find(|(r, _)| *r == lo),
+                    i.imps.iter().find(|(r, _)| *r == hi),
+                ) {
+                    (Some((_, lo)), Some((_, hi))) => bad(&[*lo, *hi]),
+                    _ => false,
+                }
+            })
+}
+
+pub(super) fn coherent_mask_words(f: &Func, m: &Masks, words: &[Src]) -> bool {
+    words.len() == 2 && mask_pair(f, m, words[0], words[1], &mut HashSet::default())
+}
+
 /// Every mask dword still denotes its original console half; zero dwords are allowed.
 fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
     canonical_mask_at(f, m, inst, 0)

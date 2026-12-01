@@ -289,9 +289,130 @@ fn wave64_mask_dwords_move_one_at_a_time() {
         "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
     ];
     assert_eq!(first_cross_lane(&lines), "");
+    let (f, s) = wave_ok(&lines);
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
     // read as a number, a moved dword is still a mask the program uses as one
     lines.push("s_lshl_b32 s6, s4, 3");
     assert_ne!(first_cross_lane(&lines), "");
+}
+
+#[test]
+fn wave64_mask_pair_proofs_share_phi_subgraphs() {
+    let mut lines = vec![
+        "[w64] v_cmp_lt_u32 s[4:5], 31, v0",
+        "[w64] v_cmp_lt_u32 s[8:9], 7, v0",
+    ];
+    // Each join's two pairs refer to both pairs at the preceding join. Expanding
+    // every incoming path independently makes this linear program exponential.
+    for _ in 0..24 {
+        lines.extend([
+            "s_cmp_eq_u32 s0, 0",
+            "s_cbranch_scc1 3",
+            "[w64] s_mov_b64 s[10:11], s[4:5]",
+            "[w64] s_mov_b64 s[4:5], s[8:9]",
+            "[w64] s_mov_b64 s[8:9], s[10:11]",
+        ]);
+    }
+    lines.push("[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]");
+    let (f, s) = wave_ok(&lines);
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
+    // Reusing a successful subproof must not hide a later mismatched word.
+    lines.insert(lines.len() - 1, "s_mov_b32 s5, 0");
+    assert!(first_cross_lane(&lines).contains("incoherent wave64 mask pair"));
+}
+
+#[test]
+fn wave64_spilled_mask_pairs_retain_the_original_word_provenance() {
+    for swapped in [false, true] {
+        let lines = [
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            if swapped {
+                "s_mov_b32 s4, vcc_hi"
+            } else {
+                "s_mov_b32 s4, vcc_lo"
+            },
+            if swapped {
+                "s_mov_b32 s5, vcc_lo"
+            } else {
+                "s_mov_b32 s5, vcc_hi"
+            },
+            "[w64] v_writelane_b32 v8, s4, 0",
+            "[w64] v_writelane_b32 v8, s5, 1",
+            "[w64] v_readlane_b32 s6, v8, 0",
+            "[w64] v_readlane_b32 s7, v8, 1",
+            "[w64] v_cndmask_b32_e64 v1, 0, v0, s[6:7]",
+        ];
+        let f = func(&lines);
+        if swapped {
+            assert!(structure(&f).is_err());
+        } else {
+            let s = structure(&f).unwrap();
+            validate(&translate_wave(&f, &s, 64).unwrap().words);
+        }
+    }
+}
+
+#[test]
+fn wave64_carry_masks_keep_their_order_after_a_vector_destination() {
+    let lines = [
+        "[w64] v_add_co_u32 v3, s[2:3], v0, v1",
+        "[w64] v_cndmask_b32_e64 v1, 0, v0, s[2:3]",
+    ];
+    let (f, s) = wave_ok(&lines);
+    validate(&translate_wave(&f, &s, 64).unwrap().words);
+}
+
+#[test]
+fn wave64_full_mask_reads_require_matching_ordered_halves() {
+    for copies in [
+        vec!["s_mov_b32 s4, vcc_lo", "s_mov_b32 s5, 0"],
+        vec!["s_mov_b32 s4, vcc_lo", "s_mov_b32 s5, s7"],
+        vec!["s_mov_b32 s4, vcc_hi", "s_mov_b32 s5, vcc_lo"],
+    ] {
+        for consumer in [
+            "[w64] v_cndmask_b32_e64 v1, 0, v0, s[4:5]",
+            "[w64] s_and_b64 s[8:9], s[4:5], exec",
+            "[w64] s_mov_b64 vcc, s[4:5]",
+        ] {
+            let mut lines = vec![
+                "[w64] v_cmp_lt_u32 vcc, 31, v0",
+                "[w64] v_cmp_lt_u32 s[6:7], 7, v0",
+            ];
+            lines.extend(&copies);
+            lines.push(consumer);
+            if consumer.contains("s_mov_b64 vcc") {
+                lines.push("s_cbranch_vccnz 1");
+                lines.push("v_mov_b32_e32 v1, v0");
+            }
+            assert!(
+                first_cross_lane(&lines).contains("incoherent wave64 mask pair"),
+                "{lines:?}"
+            );
+            assert!(structure(&func(&lines)).is_err());
+        }
+    }
+    let asymmetric_scalar = [
+        "s_mov_b32 s0, 0",
+        "s_mov_b32 s1, -1",
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "[w64] s_and_b64 s[2:3], vcc, s[0:1]",
+        "[w64] v_cndmask_b32_e64 v1, 0, v0, s[2:3]",
+    ];
+    assert!(first_cross_lane(&asymmetric_scalar).contains("incoherent wave64 mask pair"));
+    assert!(structure(&func(&asymmetric_scalar)).is_err());
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "[w64] v_cmp_lt_u32 s[6:7], 7, v0",
+        "s_mov_b32 s4, s6",
+        "s_mov_b32 vcc_lo, s4",
+        "[w64] v_cndmask_b32_e32 v1, 0, v0, vcc",
+    ];
+    assert!(first_cross_lane(&lines).contains("incoherent wave64 mask pair"));
+    assert!(structure(&func(&lines)).is_err());
+    let mut branch = lines[..4].to_vec();
+    branch.extend(["s_cbranch_vccnz 1", "v_mov_b32_e32 v1, v0"]);
+    assert!(first_cross_lane(&branch).contains("incoherent wave64 mask pair"));
+    assert!(structure(&func(&branch)).is_err());
 }
 
 pub(super) fn cooperative_sum_section() -> Vec<&'static str> {

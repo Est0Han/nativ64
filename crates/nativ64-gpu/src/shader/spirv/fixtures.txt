@@ -1184,3 +1184,22 @@ ff038ebe80000000	s_mov_b32 s14, 128
 6a0384be	s_mov_b32 s4, vcc_lo
 6b0385be	s_mov_b32 s5, vcc_hi
 0483068f	s_lshl_b32 s6, s4, 3
+800385be	s_mov_b32 s5, 0
+0600c1d487000202	[w64] v_cmp_lt_u32 s[6:7], 7, v0
+070385be	s_mov_b32 s5, s7
+0403eabe	s_mov_b32 vcc_lo, s4
+047e8887	[w64] s_and_b64 s[8:9], s[4:5], exec
+0404eabe	[w64] s_mov_b64 vcc, s[4:5]
+80000202	[w64] v_cndmask_b32_e32 v1, 0, v0, vcc
+060384be	s_mov_b32 s4, s6
+010001d580000a00	[w64] v_cndmask_b32_e64 v1, 0, v0, s[2:3]
+080061d704000102	[w64] v_writelane_b32 v8, s4, 0
+080061d705020102	[w64] v_writelane_b32 v8, s5, 1
+060060d708010102	[w64] v_readlane_b32 s6, v8, 0
+070060d708030102	[w64] v_readlane_b32 s7, v8, 1
+010001d580001a00	[w64] v_cndmask_b32_e64 v1, 0, v0, s[6:7]
+0400c1d49f000202	[w64] v_cmp_lt_u32 s[4:5], 31, v0
+0800c1d487000202	[w64] v_cmp_lt_u32 s[8:9], 7, v0
+04048abe	[w64] s_mov_b64 s[10:11], s[4:5]
+080484be	[w64] s_mov_b64 s[4:5], s[8:9]
+0a0488be	[w64] s_mov_b64 s[8:9], s[10:11]
