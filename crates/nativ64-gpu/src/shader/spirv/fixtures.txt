@@ -1322,3 +1322,16 @@ ff00064a64000000	v_add_nc_u32 v3, 100, v0
 800488be	[w64] s_mov_b64 s[8:9], 0
 070088bf	s_cbranch_execz 7
 00020a7e	v_mov_b32 v4, s0
+
+01038abe	s_mov_b32 s10, s1
+02038abe	s_mov_b32 s10, s2
+040108f4100000fa	s_load_dwordx4 s[4:7], s[8:9], 0x10
+0a020a7e	v_mov_b32 v5, s10
+cf0800f804050405	exp pos0, v4, v5, v4, v5 done
+040084bf	s_cbranch_scc0 4
+040380be	s_mov_b32 s0, s4
+050381be	s_mov_b32 s1, s5
+060382be	s_mov_b32 s2, s6
+070383be	s_mov_b32 s3, s7
+000320f4100000fa	s_buffer_load_dword s12, s[0:3], 0x10
+0c02087e	v_mov_b32 v4, s12

@@ -3494,6 +3494,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 
 pub(crate) mod stage {
     mod cooperative;
+    mod vsharp;
     use super::super::gpu::StageImage;
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
