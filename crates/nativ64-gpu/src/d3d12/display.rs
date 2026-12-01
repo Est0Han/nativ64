@@ -207,15 +207,16 @@ unsafe extern "win64" fn adapter_desc(_this: *mut c_void, out: *mut AdapterDesc)
     for (dst, c) in name.iter_mut().zip("nativ64 GPU".encode_utf16()) {
         *dst = c;
     }
+    let console = nativ64::output::console();
     out.write(AdapterDesc {
         name,
         vendor: 0x1002,
         device: 0,
         subsystem: 0,
         revision: 0,
-        video_memory: nativ64::output::GPU_OPTIMAL_MEMORY,
+        video_memory: console.gpu_optimal_memory,
         system_memory: 0,
-        shared_memory: nativ64::output::TITLE_MEMORY,
+        shared_memory: console.title_memory - console.gpu_optimal_memory,
         luid: [1, 0],
     });
     S_OK

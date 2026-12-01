@@ -9,12 +9,18 @@
 
 use std::fmt;
 
-use super::equation::{pipe_bank_xor, Config, Equation, EquationError, SERIES_S};
+use super::equation::{pipe_bank_xor, Config, Equation, EquationError, SERIES_S, SERIES_X};
 use super::layout::{Layout, Mip, Plane};
 
-/// The configuration our resources are laid out for.
-// Match the Lockhart identity exposed by the linked GDK's OEM ConsoleMode query.
-const CONSOLE: Config = SERIES_S;
+/// The configuration resources are laid out for: the one of the console the title is told
+/// it runs on.
+fn config_of(console: &nativ64::output::Console) -> Config {
+    if *console == nativ64::output::SERIES_X {
+        SERIES_X
+    } else {
+        SERIES_S
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileError {
@@ -68,15 +74,16 @@ impl<'a> Addresser<'a> {
         }
         let p = layout.planes.get(plane).ok_or(TileError::NoSubresource)?;
         let m = p.mips.get(mip).ok_or(TileError::NoSubresource)?;
+        let config = config_of(nativ64::output::console());
         let eq = if layout.mode.is_linear() {
             None
         } else {
-            Some(layout.equation(plane, CONSOLE)?)
+            Some(layout.equation(plane, config)?)
         };
         Ok(Addresser {
             plane: p,
             mip: m,
-            xor: pipe_bank_xor(base.wrapping_add(p.offset), layout.mode, CONSOLE),
+            xor: pipe_bank_xor(base.wrapping_add(p.offset), layout.mode, config),
             eq,
             thick: layout.thick,
             block_bytes: layout.mode.block_bytes(),
@@ -441,6 +448,12 @@ fn copy(
 mod tests {
     use super::*;
     use crate::d3d12::resource::ResourceDesc;
+
+    #[test]
+    fn tiling_follows_the_console_profile() {
+        assert_eq!(config_of(&nativ64::output::SERIES_S), SERIES_S);
+        assert_eq!(config_of(&nativ64::output::SERIES_X), SERIES_X);
+    }
 
     #[test]
     fn xor_addressing_matches_the_reported_series_s() {

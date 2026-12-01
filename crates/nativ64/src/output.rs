@@ -1,17 +1,60 @@
-//! The virtual display, independent of the host monitor and GPU.
+//! The virtual console and its display, independent of the host monitor and GPU.
 
 use std::sync::OnceLock;
 
-/// The lower-tier console of the title's GFX10 generation (Xbox Series S).
-/// Public GDK `XSystemDeviceType::XboxScarlettLockhart`.
-pub const DEVICE_TYPE: u32 = 6;
-/// The OEM registry value the statically linked GDK device-type thunk maps to Lockhart.
-/// Facts: VIctory `modules/xsystem.rs`, XCL `hle/kernelx.rs`, X2W `console_mode.h`.
-pub const CONSOLE_MODE: u32 = 0x60;
-/// Series S title-memory allowance used by the reference (7776 MiB), one standard pool.
-/// Reference facts: VIctory `victory-gpu/src/console.rs`; no Series X 10 GiB GPU pool.
-pub const TITLE_MEMORY: usize = 7776 << 20;
-pub const GPU_OPTIMAL_MEMORY: usize = 0;
+/// A console model the title can be told it runs on. Every report of the model or of its
+/// memory reads [`console`], so they cannot disagree.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Console {
+    /// Public GDK `XSystemDeviceType`.
+    pub device_type: u32,
+    /// The OEM registry value the statically linked GDK device-type thunk maps to
+    /// `device_type`.
+    pub console_mode: u32,
+    /// Title-memory allowance in bytes, GPU-optimal and standard pools together.
+    pub title_memory: usize,
+    /// The GPU-optimal part of `title_memory`; the rest is the standard pool.
+    pub gpu_optimal_memory: usize,
+}
+
+/// Series S (`XboxScarlettLockhart`): 7776 MiB in one standard pool.
+/// Facts: VIctory `modules/xsystem.rs` and `victory-gpu/src/console.rs`, XCL `hle/kernelx.rs`,
+/// X2W `console_mode.h`.
+pub const SERIES_S: Console = Console {
+    device_type: 6,
+    console_mode: 0x60,
+    title_memory: 7776 << 20,
+    gpu_optimal_memory: 0,
+};
+
+/// Series X (`XboxScarlettAnaconda`): 13.5 GiB, of which 10 GiB GPU-optimal. Same sources;
+/// XCL also gives 13824 MiB.
+pub const SERIES_X: Console = Console {
+    device_type: 7,
+    console_mode: 0x64,
+    title_memory: 13824 << 20,
+    gpu_optimal_memory: 10240 << 20,
+};
+
+fn parse_console(value: &str) -> Option<&'static Console> {
+    match value {
+        "s" => Some(&SERIES_S),
+        "x" => Some(&SERIES_X),
+        _ => None,
+    }
+}
+
+/// The profile, read once from `NATIV64_CONSOLE=x|s`; absent or invalid means Series S.
+pub fn console() -> &'static Console {
+    static CONSOLE: OnceLock<&'static Console> = OnceLock::new();
+    CONSOLE.get_or_init(|| match std::env::var_os("NATIV64_CONSOLE") {
+        None => &SERIES_S,
+        Some(v) => v.to_str().and_then(parse_console).unwrap_or_else(|| {
+            eprintln!("nativ64: invalid NATIV64_CONSOLE (x or s); using s");
+            &SERIES_S
+        }),
+    })
+}
 
 const DEFAULT: (u32, u32) = (1920, 1080);
 
@@ -29,7 +72,7 @@ fn parse(value: &str) -> Option<(u32, u32)> {
 }
 
 /// Output pixels, read once from `NATIV64_OUTPUT=WxH`; absent or invalid means 1920x1080.
-/// Changing the display size never upgrades the console/GPU tier.
+/// Changing the display size never changes the console profile.
 pub fn size() -> (u32, u32) {
     static SIZE: OnceLock<(u32, u32)> = OnceLock::new();
     *SIZE.get_or_init(|| match std::env::var("NATIV64_OUTPUT") {
@@ -79,6 +122,53 @@ mod tests {
             "１２x１０",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn console_profiles() {
+        assert_eq!(parse_console("s"), Some(&SERIES_S));
+        assert_eq!(parse_console("x"), Some(&SERIES_X));
+        for bad in ["", "S", "X", "xsx", "s ", "6", "7"] {
+            assert_eq!(parse_console(bad), None, "{bad}");
+        }
+        let s = &SERIES_S;
+        assert_eq!((s.device_type, s.console_mode), (6, 0x60));
+        assert_eq!((s.title_memory, s.gpu_optimal_memory), (7776 << 20, 0));
+        let x = &SERIES_X;
+        assert_eq!((x.device_type, x.console_mode), (7, 0x64));
+        assert_eq!(
+            (x.title_memory, x.gpu_optimal_memory),
+            (13824 << 20, 10 << 30)
+        );
+    }
+
+    #[test]
+    fn console_is_read_once() {
+        const CHILD: &str = "NATIV64_TEST_CONSOLE";
+        if let Ok(expect) = std::env::var(CHILD) {
+            let expect = parse_console(&expect).unwrap();
+            assert_eq!(console(), expect);
+            std::env::set_var("NATIV64_CONSOLE", "x");
+            assert_eq!(console(), expect);
+            return;
+        }
+        for (value, expect) in [
+            (None, "s"),
+            (Some("s"), "s"),
+            (Some("x"), "x"),
+            (Some("X"), "s"),
+            (Some(""), "s"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "output::tests::console_is_read_once"]);
+            child.env(CHILD, expect);
+            child.env_remove("NATIV64_CONSOLE");
+            if let Some(v) = value {
+                child.env("NATIV64_CONSOLE", v);
+            }
+            let result = child.output().unwrap();
+            assert!(result.status.success(), "{value:?}");
         }
     }
 

@@ -218,7 +218,7 @@ win32! {
         let mut si: libc::sysinfo = std::mem::zeroed();
         libc::sysinfo(&mut si);
         let unit = si.mem_unit.max(1) as u64;
-        let total = (si.totalram as u64 * unit).min(crate::output::TITLE_MEMORY as u64);
+        let total = (si.totalram as u64 * unit).min(crate::output::console().title_memory as u64);
         let avail = mem_available().unwrap_or(si.freeram as u64 * unit).min(total);
         let (swap, swap_free) = (si.totalswap as u64 * unit, si.freeswap as u64 * unit);
         let virt = 0x7FFF_FFFE_FFFFu64;

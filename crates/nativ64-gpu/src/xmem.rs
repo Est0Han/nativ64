@@ -9,8 +9,8 @@
 //! recorded by no one: all pages are the same ordinary host memory.
 
 use nativ64::api_ms_win_core_memory::Placement;
-// Keep memory queries consistent with the Series S device type, not a Series X budget.
-use nativ64::output::{GPU_OPTIMAL_MEMORY, TITLE_MEMORY};
+// Keep memory queries consistent with the console profile the title is told about.
+use nativ64::output::console;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1178,9 +1178,9 @@ nativ64::win32! {
             .unwrap_or(0)
             * PAGE_SIZE;
         out.write(WorkingSet {
-            title_limit: TITLE_MEMORY - TRANSFERRED.load(Ordering::Relaxed),
+            title_limit: console().title_memory - TRANSFERRED.load(Ordering::Relaxed),
             title_used: resident,
-            gpu_optimal_limit: GPU_OPTIMAL_MEMORY,
+            gpu_optimal_limit: console().gpu_optimal_memory,
             ..Default::default()
         });
         1
@@ -1195,7 +1195,7 @@ nativ64::win32! {
         let Some(size) = size.checked_next_multiple_of(2 * MIB) else {
             return 0;
         };
-        let standard = TITLE_MEMORY - GPU_OPTIMAL_MEMORY;
+        let standard = console().title_memory - console().gpu_optimal_memory;
         (kind == 0
             && TRANSFERRED
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {

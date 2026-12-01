@@ -33,7 +33,8 @@ own implementation in `crates/nativ64-gpu/src/texture/` and `xg_xs.rs`.
   console-only and do not affect the layout (both references ignore them).
 - **Console configuration**: GFX10.3 with RB+ (addrlib's "RBPLUS" tables). Series X: 32
   pipes, 8 packers (`pipes_log2 = 5`, `pkrs_log2 = 3`); Series S: 8 pipes, 4 packers (3, 2).
-  We report a Series S (Lockhart), independently of `NATIV64_OUTPUT`. Only the XOR modes
+  The reported console (`NATIV64_CONSOLE`, default Series S; independent of `NATIV64_OUTPUT`)
+  selects the configuration. Only the XOR modes
   (`_T`, `_X`, mode ≥ 16) depend on it; the pattern group index follows addrlib's
   `colorBaseIndex` rule. The pipe/bank XOR value of a surface comes from the low bits of its
   base address (`base & (block - 1)`), as addrlib's `ComputeOffsetFromEquation` expects.

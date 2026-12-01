@@ -91,7 +91,7 @@ unsafe fn query(key: usize, name: *const u16, ty: *mut u32, data: *mut u8, size:
                 return ERROR_MORE_DATA;
             }
             data.cast::<u32>()
-                .write_unaligned(crate::output::CONSOLE_MODE);
+                .write_unaligned(crate::output::console().console_mode);
         }
     }
     ERROR_SUCCESS

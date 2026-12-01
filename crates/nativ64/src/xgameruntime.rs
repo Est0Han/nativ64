@@ -306,7 +306,7 @@ win32! {
     module "xgameruntime";
     // Also serve direct imports; the linked GDK thunk instead reads OEM\ConsoleMode.
     Native fn XSystemGetDeviceType() -> u32 {
-        crate::output::DEVICE_TYPE
+        crate::output::console().device_type
     }
     // (api GUID, interface GUID, out object): only known interface layouts are served.
     Native fn QueryApiImpl(api: *const Guid, iid: *const Guid, out: *mut *mut c_void) -> i32 {

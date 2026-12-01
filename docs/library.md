@@ -92,16 +92,30 @@ non-UTF-8) warns once and uses the default. For example, `NATIV64_OUTPUT=1280x72
 720p. The virtual output exposes one progressive 60 Hz SDR mode at that size, independently
 of the host monitor. See [the display query audit](gpu.md#virtual-console-and-output).
 
-The device profile is always Series S (`XSystemDeviceType::XboxScarlettLockhart`, `6`), the
-lower tier of the title's GFX10 generation. A larger output override does not promote it to
-Series X. The linked GDK device-type thunk reads HKLM's
-`Software\Microsoft\Windows NT\CurrentVersion\OEM`, DWORD `ConsoleMode`: `0x60` identifies
-Series S. `RegOpenKeyW` / `RegOpenKeyExW` and `RegQueryValueExW` / `RegGetValueW` serve that
-one value; the rest of the registry is empty. Direct `xgameruntime!XSystemGetDeviceType`
-imports return `6` too; no guessed COM slot is installed in the system provider.
-`GlobalMemoryStatusEx` caps physical RAM and available RAM to the profile's 7776 MiB title
-allowance (and to the host's capacity). These are reported capacities, not allocation or
-residency enforcement. The title still chooses its internal rendering resolution.
+`NATIV64_CONSOLE=x|s` selects the console profile the title is told it runs on, read once on
+the first query. The default is `s`; any other value warns once and uses `s`. A larger output
+override does not change it, and the profile does not change the output. Every report follows
+the one profile (`nativ64::output::console`):
+
+| Report | `s` (Series S, Lockhart) | `x` (Series X, Anaconda) |
+|---|---|---|
+| Registry `ConsoleMode` (below) | `0x60` | `0x64` |
+| `xgameruntime!XSystemGetDeviceType` | `6` | `7` |
+| `GlobalMemoryStatusEx` cap | 7776 MiB | 13824 MiB |
+| `XMemGetWorkingSetStatistics` title / GPU-optimal limit | 7776 / 0 MiB | 13824 / 10240 MiB |
+| `XMemTransferMemory` ceiling (standard pool) | 7776 MiB | 3584 MiB |
+| DXGI adapter dedicated video / shared memory | 0 / 7776 MiB | 10240 / 3584 MiB |
+| Texture XOR addressing (pipes / packers) | 8 / 4 | 32 / 8 |
+
+The linked GDK device-type thunk reads HKLM's
+`Software\Microsoft\Windows NT\CurrentVersion\OEM`, DWORD `ConsoleMode`.
+`RegOpenKeyW` / `RegOpenKeyExW` and `RegQueryValueExW` / `RegGetValueW` serve that one value;
+the rest of the registry is empty. Direct `xgameruntime!XSystemGetDeviceType` imports answer
+the same model; no guessed COM slot is installed in the system provider.
+`GlobalMemoryStatusEx` caps physical RAM and available RAM to the profile's title allowance
+(and to the host's capacity). These are reported capacities, not allocation or residency
+enforcement: Series X reports more memory than the 10 GB the project allows itself. The title
+chooses its internal rendering resolution and which packages it loads.
 
 `GameInput.dll` is imported by ordinal: `src/gameinput.rs` has an `ORDINALS` table like
 `ws2_32`, wired in `lookup_ordinal`. It exposes an `IGameInput` with one virtual gamepad (always
