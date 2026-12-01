@@ -382,12 +382,15 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
         .flat_map(|b| &b.insts)
         .any(|i| i.instr.name().starts_with("s_wqm_"));
     m.exec_class = uniform::exec_classes(f, &m);
-    m.uniform_vals = uniform::uniform_vals(f, &m);
-    (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m);
+    // a whole-wave section's temporaries may become spill slots afterwards (`slot_vgprs`);
+    // the sections' reductions are uniform values (`uniform_vals`)
+    let spans = wave::spans(f);
+    (m.slots, m.slot_masks) = uniform::slot_vgprs(f, &m, &spans);
+    let sections = wave::sections(f, &spans, &m.slots);
+    m.uniform_vals = uniform::uniform_vals(f, &m, &sections);
     m.lanes = uniform::lane_uses(f, &m, &m.slots);
     // a whole-wave section the simulation understands replaces what the instructions in it
     // were taken for one by one
-    let sections = wave::sections(f);
     m.lanes.extend(sections);
     for blk in &f.blocks {
         for inst in &blk.insts {

@@ -10,7 +10,7 @@
 //! value is skipped. Any step the simulation does not model refuses the section: its
 //! instructions stay cross-lane uses, refused by name.
 
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 
 use super::uniform::LaneUse;
 use crate::shader::gfx10::{Dpp, DppKind, Enc};
@@ -300,7 +300,7 @@ fn writes_every_lane(f: &Func, i: &Inst) -> bool {
 /// The reads of every value. The old value of a VGPR that an instruction overwrites in every
 /// lane is not one (the temporaries of a section are reused that way), nor is the input of a
 /// phi nothing reads.
-fn reads_of(f: &Func) -> Reads {
+fn reads_of(f: &Func, slots: &HashSet<u16>) -> Reads {
     let mut out = Reads::default();
     let mut note = |s: &Src, at: (BlockId, usize)| {
         if let Src::Val(v) = s {
@@ -311,8 +311,12 @@ fn reads_of(f: &Func) -> Reads {
         for (k, inst) in blk.insts.iter().enumerate() {
             inst.srcs.iter().flatten().for_each(|s| note(s, (b, k)));
             let full = writes_every_lane(f, inst);
+            // a spill slot's reads only see the lanes `v_writelane` wrote (`slot_vgprs`)
+            let slot = inst.instr.name() == "v_writelane_b32"
+                && matches!(inst.dsts.first(), Some((Reg::V(k), _)) if slots.contains(k));
             for (r, s) in &inst.imps {
-                if !(full && matches!(r, Reg::V(_)) && inst.dsts.iter().any(|d| d.0 == *r)) {
+                let overwritten = full || slot;
+                if !(overwritten && matches!(r, Reg::V(_)) && inst.dsts.iter().any(|d| d.0 == *r)) {
                     note(s, (b, k));
                 }
             }
@@ -573,11 +577,10 @@ fn section(
     Some(uses)
 }
 
-/// The sections of `f` the simulation understands, as the `LaneUse` of each instruction in them
-/// that crosses lanes.
-pub(super) fn sections(f: &Func) -> HashMap<usize, LaneUse> {
-    let mut out = HashMap::default();
-    let mut reads = None;
+/// The candidate sections of `f`: the block, the `s_or_saveexec ..., -1` and the restore of
+/// the EXEC it saved.
+pub(super) fn spans(f: &Func) -> Vec<(BlockId, usize, usize)> {
+    let mut out = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
         for (a, i) in blk.insts.iter().enumerate() {
             let n = i.instr.name();
@@ -605,11 +608,37 @@ pub(super) fn sections(f: &Func) -> HashMap<usize, LaneUse> {
                     });
                 restores.then_some(k)
             });
-            let Some(end) = end else { continue };
-            let reads = reads.get_or_insert_with(|| reads_of(f));
-            if let Some(u) = section(f, reads, (b, a, end)) {
-                out.extend(u);
+            // a program that never restores it (a constant EXEC follows, which the IR folds
+            // into the reads of EXEC) ends the section where a lane of it goes to a scalar
+            let end = end.or_else(|| {
+                blk.insts.iter().enumerate().skip(a + 1).find_map(|(k, j)| {
+                    let n = j.instr.name();
+                    (n.starts_with("v_readlane") || n.starts_with("v_readfirstlane")).then_some(k)
+                })
+            });
+            if let Some(end) = end {
+                out.push((b, a, end));
             }
+        }
+    }
+    out
+}
+
+/// The sections of `spans` the simulation understands, as the `LaneUse` of each instruction
+/// in them that crosses lanes. `slots`: the spill slot VGPRs.
+pub(super) fn sections(
+    f: &Func,
+    spans: &[(BlockId, usize, usize)],
+    slots: &HashSet<u16>,
+) -> HashMap<usize, LaneUse> {
+    let mut out = HashMap::default();
+    if spans.is_empty() {
+        return out;
+    }
+    let reads = reads_of(f, slots);
+    for &span in spans {
+        if let Some(u) = section(f, &reads, span) {
+            out.extend(u);
         }
     }
     out

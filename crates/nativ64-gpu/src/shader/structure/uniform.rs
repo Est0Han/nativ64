@@ -439,7 +439,11 @@ fn mask_uniform_over(f: &Func, m: &Masks, e: Dom, s: &Src) -> bool {
 /// Where each VGPR value is the same in every lane (by `Val`; `None`: not uniform): the
 /// optimistic fixpoint of the rules of design item 1. A value that is not a VGPR is uniform
 /// (scalar code is, once speculation is in) unless it is a mask.
-pub(super) fn uniform_vals(f: &Func, m: &Masks) -> Vec<Option<Dom>> {
+pub(super) fn uniform_vals(
+    f: &Func,
+    m: &Masks,
+    sections: &HashMap<usize, LaneUse>,
+) -> Vec<Option<Dom>> {
     let (div_phis, div_all) = divergent_blocks(f, m);
     let mut uni: Vec<Option<Dom>> = f
         .vals
@@ -487,6 +491,14 @@ pub(super) fn uniform_vals(f: &Func, m: &Masks) -> Vec<Option<Dom>> {
                 }
                 ValDef::Inst { block, index } => {
                     let inst = &f.blocks[block].insts[index];
+                    // a reduction ran on every lane: they all keep the value they start with,
+                    // its result
+                    if let Some(LaneUse::WaveOut {
+                        scan: Scan::Reduce, ..
+                    }) = sections.get(&inst.instr.at)
+                    {
+                        continue;
+                    }
                     inst_uniform(
                         f,
                         m,
@@ -585,6 +597,10 @@ fn slot_kinds(f: &Func, m: &Masks, from: Val, lane: u8) -> (bool, bool) {
             }
             ValDef::Inst { block, index } => {
                 let inst = &f.blocks[block].insts[index];
+                if inst.instr.name() != "v_writelane_b32" {
+                    // a whole-wave section's temporary: what the read sees is no spilled scalar
+                    return (true, true);
+                }
                 let written = inst.srcs.get(1).and_then(|s| s.first());
                 if matches!(written, Some(Src::Const(c)) if lane_index(f, *c) == lane) {
                     let src = inst.srcs[0].first();
@@ -617,7 +633,11 @@ fn lane_index(f: &Func, c: u32) -> u8 {
 /// every read is `v_readlane` at a constant lane (and nothing else names them). Also the
 /// results of the `v_readlane`s that give a lane mask back (spilled EXEC and VCC dwords): a
 /// read that may see a mask or a plain dword depending on the path refuses the VGPR.
-pub(super) fn slot_vgprs(f: &Func, m: &Masks) -> (HashSet<u16>, HashSet<Val>) {
+pub(super) fn slot_vgprs(
+    f: &Func,
+    m: &Masks,
+    spans: &[(BlockId, usize, usize)],
+) -> (HashSet<u16>, HashSet<Val>) {
     let (mut good, mut bad) = (HashSet::default(), HashSet::default());
     // (vgpr, lane, the value read, the result) of each `v_readlane` of a candidate
     let mut reads: Vec<(u16, u8, Val, Val)> = Vec::new();
@@ -633,9 +653,17 @@ pub(super) fn slot_vgprs(f: &Func, m: &Masks) -> (HashSet<u16>, HashSet<Val>) {
     for &(r, _) in &f.args {
         bad.extend(vgpr(r));
     }
-    for blk in &f.blocks {
-        for inst in &blk.insts {
+    for (b, blk) in f.blocks.iter().enumerate() {
+        for (k, inst) in blk.insts.iter().enumerate() {
             let n = inst.instr.name();
+            // the temporaries of a whole-wave section: `slot_kinds` refuses a slot read that
+            // can see one
+            if spans
+                .iter()
+                .any(|&(sb, a, end)| sb == b && k > a && k < end)
+            {
+                continue;
+            }
             if n == "v_writelane_b32" && lane_of(inst, 1).is_some() && inst.dsts.len() == 1 {
                 // the scalar spilled is a plain dword or a lane mask, not a VGPR
                 let src = inst.srcs[0].first();

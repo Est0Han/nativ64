@@ -8332,6 +8332,103 @@ fn a_register_the_next_section_overwrites_in_every_lane_is_not_a_result() {
     assert!(out.iter().skip(4).all(|o| get(o, Reg::V(4)) == total));
 }
 
+/// A wave32 bitwise or the way a compiler lowers it: zero the inactive lanes, or the quads,
+/// the half rows and the rows by DPP, the two rows by `v_permlanex16`; the result is read at
+/// lane 31 once EXEC is back.
+const OR_SECTION: [&str; 13] = [
+    "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+    "s_and_saveexec_b32 s3, vcc_lo",
+    "s_or_saveexec_b32 s4, -1",
+    "v_cndmask_b32_e64 v1, 0, v0, s4",
+    "v_or_b32_dpp v1, v1, v1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1",
+    "v_or_b32_dpp v1, v1, v1 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1",
+    "v_or_b32_dpp v1, v1, v1 row_half_mirror row_mask:0xf bank_mask:0xf fi:1",
+    "v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf fi:1",
+    "v_permlanex16_b32 v9, v1, 0, 0",
+    "v_or_b32_e32 v1, v9, v1",
+    "s_mov_b32 exec_lo, s4",
+    "v_readlane_b32 s6, v1, 31",
+    "v_mov_b32_e32 v4, s6",
+];
+
+#[test]
+fn a_lane_read_of_a_reduction_after_its_section_is_a_copy() {
+    let (fun, s) = wave_ok(&OR_SECTION);
+    let uses = lane_uses(&OR_SECTION);
+    assert!(uses.contains(&LaneUse::Copy), "{uses:?}");
+    assert!(uses.iter().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::Or,
+            scan: Scan::Reduce,
+            ..
+        }
+    )));
+    module_of(&fun).unwrap();
+    // the lanes up to 3 are inactive: they add nothing
+    let v0 = |l: u32| if l > 3 { 100 + l } else { l };
+    let out = lock(&fun, &s, 32, 32, |l| vec![(Reg::V(0), v0(l))]);
+    let want = (4..32).fold(0, |a, l| a | (100 + l));
+    for o in out.iter().skip(4) {
+        assert_eq!(get(o, Reg::V(4)), want);
+    }
+}
+
+#[test]
+fn a_section_that_hands_over_to_one_lane_ends_at_its_lane_read() {
+    // no restore: EXEC becomes lane 0 alone (for a final atomic, say), then lane 31 is read
+    let mut lines = OR_SECTION.to_vec();
+    lines[10] = "s_mov_b32 exec_lo, 1";
+    let (fun, s) = wave_ok(&lines);
+    assert!(lane_uses(&lines).contains(&LaneUse::Copy));
+    module_of(&fun).unwrap();
+    let v0 = |l: u32| if l > 3 { 100 + l } else { l };
+    let out = lock(&fun, &s, 32, 32, |l| vec![(Reg::V(0), v0(l))]);
+    let want = (4..32).fold(0, |a, l| a | (100 + l));
+    let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(4))).collect();
+    assert_eq!(got[0], want);
+    assert!(got[1..].iter().all(|&x| x == 0), "{got:?}");
+}
+
+#[test]
+fn a_section_temporary_can_become_a_spill_slot() {
+    // v9 carries the other row's total, then spills s0 and s1: a slot read sees the spill
+    let mut lines = OR_SECTION.to_vec();
+    lines.extend([
+        "v_writelane_b32 v9, s0, 0",
+        "v_writelane_b32 v9, s1, 1",
+        "v_readlane_b32 s7, v9, 1",
+        "v_mov_b32_e32 v6, s7",
+    ]);
+    let (fun, s) = wave_ok(&lines);
+    assert!(s.masks.slots.contains(&9));
+    module_of(&fun).unwrap();
+    let v0 = |l: u32| if l > 3 { 100 + l } else { l };
+    let out = lock(&fun, &s, 32, 32, |l| {
+        vec![(Reg::V(0), v0(l)), (Reg::S(0), 5), (Reg::S(1), 6)]
+    });
+    let want = (4..32).fold(0, |a, l| a | (100 + l));
+    for o in out.iter().skip(4) {
+        assert_eq!((get(o, Reg::V(4)), get(o, Reg::V(6))), (want, 6));
+    }
+}
+
+#[test]
+fn a_slot_read_that_can_see_a_section_temporary_is_refused() {
+    // lane 1 of v9 was never spilled: the read sees what the section left there
+    let mut lines = OR_SECTION.to_vec();
+    lines.extend([
+        "v_writelane_b32 v9, s0, 0",
+        "v_readlane_b32 s7, v9, 1",
+        "v_mov_b32_e32 v6, s7",
+    ]);
+    let fun = func(&lines);
+    assert!(!crate::shader::structure::type_masks(&fun)
+        .slots
+        .contains(&9));
+    assert!(!first_cross_lane(&lines).is_empty());
+}
+
 #[test]
 fn a_spill_lane_reused_for_a_mask_and_a_dword_is_typed_per_read() {
     // lane 5 holds a dword, then VCC: each read has the kind of the write it sees
