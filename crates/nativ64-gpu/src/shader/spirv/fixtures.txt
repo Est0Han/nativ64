@@ -1038,3 +1038,48 @@ fa020238014005ff	v_or_b32_dpp v1, v1, v1 row_mirror row_mask:0xf bank_mask:0xf f
 1050c8e001020380	buffer_atomic_add v2, v1, s[12:15], 0 offen offset:16 glc
 1000e0e000020380	buffer_atomic_umax v2, off, s[12:15], 0 offset:16
 8103febe	s_mov_b32 exec_lo, 1
+1000d8e000020380	buffer_atomic_umin v2, off, s[12:15], 0 offset:16
+1050d8e001020380	buffer_atomic_umin v2, v1, s[12:15], 0 offen offset:16 glc
+0070d8e000020380	buffer_atomic_umin v2, v[0:1], s[12:15], 0 idxen offen glc
+040180d801020006	ds_add_rtn_u32 v6, v1, v2 offset:260
+000000d801020000	ds_add_u32 v1, v2 offset:0
+000002d801020000	ds_add_u32 v1, v2 offset:0 gds
+040100d801020000	ds_add_u32 v1, v2 offset:260
+000000d903040000	ds_add_u64 v3, v[4:5] offset:0
+040124d801020000	ds_and_b32 v1, v2 offset:260
+0401a4d801020006	ds_and_rtn_b32 v6, v1, v2 offset:260
+040118d801020000	ds_max_i32 v1, v2 offset:260
+040198d801020006	ds_max_rtn_i32 v6, v1, v2 offset:260
+0401a0d801020006	ds_max_rtn_u32 v6, v1, v2 offset:260
+040120d801020000	ds_max_u32 v1, v2 offset:260
+040114d801020000	ds_min_i32 v1, v2 offset:260
+040194d801020006	ds_min_rtn_i32 v6, v1, v2 offset:260
+04019cd801020006	ds_min_rtn_u32 v6, v1, v2 offset:260
+04011cd801020000	ds_min_u32 v1, v2 offset:260
+040128d801020000	ds_or_b32 v1, v2 offset:260
+0401a8d801020006	ds_or_rtn_b32 v6, v1, v2 offset:260
+0401d8d801000008	ds_read_b32 v8, v1 offset:260
+040184d801020006	ds_sub_rtn_u32 v6, v1, v2 offset:260
+040104d801020000	ds_sub_u32 v1, v2 offset:260
+040134d801020000	ds_write_b32 v1, v2 offset:260
+0401b4d801020006	ds_wrxchg_rtn_b32 v6, v1, v2 offset:260
+04012cd801020000	ds_xor_b32 v1, v2 offset:260
+0401acd801020006	ds_xor_rtn_b32 v6, v1, v2 offset:260
+ff02047e78563412	v_mov_b32 v2, 0x12345678
+8702047e	v_mov_b32 v2, 0x7
+ff02047e00000080	v_mov_b32 v2, 0x80000000
+ff02047e0055ffaa	v_mov_b32 v2, 0xaaff5500
+ff02047eff55ffaa	v_mov_b32 v2, 0xaaff55ff
+c102047e	v_mov_b32 v2, 0xffffffff
+000080d801020006	ds_add_rtn_u32 v6, v1, v2 offset:0
+0000d8d801000008	ds_read_b32 v8, v1
+0010d8e001020380	buffer_atomic_umin v2, v1, s[12:15], 0 offen
+0050d8e001020380	buffer_atomic_umin v2, v1, s[12:15], 0 offen glc
+001270e001030380	buffer_store_dword v3, v1, s[12:15], 0 offen offset:512
+001030e001030380	buffer_load_dword v3, v1, s[12:15], 0 offen
+001070e001020380	buffer_store_dword v2, v1, s[12:15], 0 offen
+001170e001020380	buffer_store_dword v2, v1, s[12:15], 0 offen offset:256
+001070e001060380	buffer_store_dword v6, v1, s[12:15], 0 offen
+001170e001080380	buffer_store_dword v8, v1, s[12:15], 0 offen offset:256
+001270e001090380	buffer_store_dword v9, v1, s[12:15], 0 offen offset:512
+0400d8d801000009	ds_read_b32 v9, v1 offset:4

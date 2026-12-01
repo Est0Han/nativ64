@@ -3087,9 +3087,123 @@ impl<'a> Tr<'a> {
         });
     }
 
+    // RDNA2 DS integer dword operations with a native SPIR-V atomic. The _rtn
+    // forms return the value before the update; both forms only affect EXEC lanes.
+    fn ds_atomic32_op(name: &str) -> Option<Op> {
+        let rest = name.strip_prefix("ds_")?;
+        let signed = rest.ends_with("_i32");
+        let rest = rest
+            .strip_suffix("_u32")
+            .or_else(|| rest.strip_suffix("_i32"))
+            .or_else(|| rest.strip_suffix("_b32"))?;
+        match rest.strip_suffix("_rtn").unwrap_or(rest) {
+            "add" => Some(Op::AtomicIAdd),
+            "sub" => Some(Op::AtomicISub),
+            "min" if signed => Some(Op::AtomicSMin),
+            "max" if signed => Some(Op::AtomicSMax),
+            "min" => Some(Op::AtomicUMin),
+            "max" => Some(Op::AtomicUMax),
+            "and" => Some(Op::AtomicAnd),
+            "or" => Some(Op::AtomicOr),
+            "xor" => Some(Op::AtomicXor),
+            "wrxchg" => Some(Op::AtomicExchange),
+            _ => None,
+        }
+    }
+
+    fn ds_atomic32(&mut self, c: &Ctx<Gen>, op: Op) -> R<Vec<Opd<Gen>>> {
+        let i = &c.inst.instr;
+        if i.mem.gds {
+            return refuse(&format!("{} on GDS", i.name()));
+        }
+        if c.srcs.len() != 2 || c.srcs.iter().any(|s| s.len() != 1) || c.inst.dsts.len() > 1 {
+            return bad("a 32-bit DS atomic with the wrong operand width");
+        }
+        let (var, n) = self.lds()?;
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let addr = self.bits_of(c.srcs[0][0]);
+        let data = self.bits_of(c.srcs[1][0]);
+        // DS uses a byte address plus the complete 16-bit offset, wrapping at u32.
+        let offset = self.g.k(i.mem.offset as u32 & 0xffff);
+        let byte = self.g.op(Op::IAdd, tu, &[addr, offset]);
+        let two = self.g.k(2);
+        let idx = self.g.op(Op::ShiftRightLogical, tu, &[byte, two]);
+        let len = self.g.k(n);
+        let valid = self.g.op(Op::ULessThan, tb, &[idx, len]);
+        let ok = self.and(valid, c.active);
+        let tmp = self.tmp_var();
+        let zero = self.g.k(0);
+        self.g.store(tmp, zero);
+        self.guarded(Some(ok), |t| {
+            let old = if t.wide_lds() {
+                // A qword-backed LDS cannot alias a u32 pointer. Update only this
+                // half with the same CAS loop as dword writes, preserving its neighbour.
+                let (ptr, shift) = t.lds_dword_ptr(var, idx);
+                let ty = t.t64();
+                let mask = t.k64(0xffff_ffff);
+                let mask = t.g.op(Op::ShiftLeftLogical, ty, &[mask, shift]);
+                let keep = t.g.op(Op::Not, ty, &[mask]);
+                let old = t.lds_update(ptr, |t, pair| {
+                    let old = t.g.op(Op::ShiftRightLogical, ty, &[pair, shift]);
+                    let old = t.g.op(Op::UConvert, tu, &[old]);
+                    let new = match op {
+                        Op::AtomicIAdd => t.g.op(Op::IAdd, tu, &[old, data]),
+                        Op::AtomicISub => t.g.op(Op::ISub, tu, &[old, data]),
+                        Op::AtomicAnd => t.g.op(Op::BitwiseAnd, tu, &[old, data]),
+                        Op::AtomicOr => t.g.op(Op::BitwiseOr, tu, &[old, data]),
+                        Op::AtomicXor => t.g.op(Op::BitwiseXor, tu, &[old, data]),
+                        Op::AtomicExchange => data,
+                        _ => {
+                            let (a, b, cmp) = match op {
+                                Op::AtomicSMin | Op::AtomicSMax => {
+                                    let ti = t.g.m.global(Op::TypeInt, None, &[32, 1]);
+                                    (
+                                        t.g.op(Op::Bitcast, ti, &[old]),
+                                        t.g.op(Op::Bitcast, ti, &[data]),
+                                        Op::SLessThan,
+                                    )
+                                }
+                                _ => (old, data, Op::ULessThan),
+                            };
+                            let less = t.g.op(cmp, tb, &[a, b]);
+                            let (a, b) = if matches!(op, Op::AtomicSMax | Op::AtomicUMax) {
+                                (data, old)
+                            } else {
+                                (old, data)
+                            };
+                            t.g.select(less, a, b)
+                        }
+                    };
+                    let new = t.zext(new);
+                    let new = t.g.op(Op::ShiftLeftLogical, ty, &[new, shift]);
+                    let pair = t.g.op(Op::BitwiseAnd, ty, &[pair, keep]);
+                    t.g.op(Op::BitwiseOr, ty, &[pair, new])
+                });
+                let old = t.g.op(Op::ShiftRightLogical, ty, &[old, shift]);
+                t.g.op(Op::UConvert, tu, &[old])
+            } else {
+                let pt = t.g.t_ptr(StorageClass::Workgroup, tu);
+                let ptr = t.g.op(Op::AccessChain, pt, &[var, idx]);
+                let (scope, sem) = (t.g.k(2), t.g.k(0)); // Workgroup, relaxed
+                t.g.op(op, tu, &[ptr, scope, sem, data])
+            };
+            t.g.store(tmp, old);
+            Ok(())
+        })?;
+        if c.inst.dsts.is_empty() {
+            Ok(Vec::new())
+        } else {
+            let old = self.g.load(tu, tmp);
+            Ok(vec![self.lane_result(c, 0, old)])
+        }
+    }
+
     fn ds_atomic(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
+        if let Some(op) = Self::ds_atomic32_op(name) {
+            return self.ds_atomic32(c, op).map(Some);
+        }
         let Some(op) = Self::ds_atomic_op(name) else {
             if name.starts_with("ds_") && (name.contains("_src2_") || name.contains("condxchg")) {
                 return refuse(&format!(

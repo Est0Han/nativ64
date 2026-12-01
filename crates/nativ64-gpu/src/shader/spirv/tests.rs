@@ -6576,6 +6576,377 @@ pub(crate) mod stage {
         }
     }
 
+    #[test]
+    fn buffer_atomic_umin_uses_the_existing_guarded_unsigned_device_atomic() {
+        for line in [
+            "buffer_atomic_umin v2, off, s[12:15], 0 offset:16",
+            "buffer_atomic_umin v2, v1, s[12:15], 0 offen offset:16 glc",
+            "buffer_atomic_umin v2, v[0:1], s[12:15], 0 idxen offen glc",
+        ] {
+            let mut lines = CS_BUFFER.to_vec();
+            lines.extend(["v_mov_b32 v1, 0", "v_mov_b32 v2, -1", line]);
+            lines.push("buffer_store_dword v2, off, s[12:15], 0 offset:256");
+            let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [64, 1, 1])), None);
+            let ops = insts(&t.words);
+            let atomics: Vec<_> = ops.iter().filter(|(op, _)| *op == 237).collect();
+            assert_eq!(atomics.len(), 1, "{line}"); // OpAtomicUMin, not signed min
+            let a = &atomics[0].1;
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[3], 1]));
+            assert!(ops.iter().any(|(op, o)| *op == 43 && o[1..] == [a[4], 0]));
+            assert!(count_op(&t.words, 250) > 0);
+        }
+    }
+
+    // (operation, suffix, SPIR-V opcode, initial, data, expected)
+    const DS32_VALUES: [(&str, &str, u32, u32, u32, u32); 13] = [
+        ("add", "u32", 234, 0xffff_ffff, 2, 1),
+        ("sub", "u32", 235, 0, 1, 0xffff_ffff),
+        ("min", "i32", 236, 0x8000_0000, 7, 0x8000_0000),
+        ("max", "i32", 238, 0xffff_ffff, 7, 7),
+        ("min", "u32", 237, 0x8000_0000, 7, 7),
+        ("max", "u32", 239, 0xffff_ffff, 7, 0xffff_ffff),
+        ("min", "i32", 236, 7, 0xffff_ffff, 0xffff_ffff),
+        ("max", "i32", 238, 7, 0x8000_0000, 7),
+        ("min", "u32", 237, 7, 0xffff_ffff, 7),
+        ("and", "b32", 240, 0xaaff_55ff, 0x1234_5678, 0x0234_5478),
+        ("or", "b32", 241, 0xaaff_5500, 0x1234_5678, 0xbaff_5778),
+        ("xor", "b32", 242, 0xaaff_5500, 0x1234_5678, 0xb8cb_0378),
+        ("wrxchg", "b32", 229, 0xffff_ffff, 7, 7),
+    ];
+
+    fn ds32_line(op: &str, suffix: &str, ret: bool, offset: u32) -> String {
+        let rtn = if ret { "_rtn" } else { "" };
+        let dst = if ret { "v6, " } else { "" };
+        format!("ds_{op}{rtn}_{suffix} {dst}v1, v2 offset:{offset}")
+    }
+
+    fn ds32_value_program(
+        op: &str,
+        suffix: &str,
+        initial: u32,
+        data: u32,
+        ret: bool,
+        wide: bool,
+    ) -> ParsedShader {
+        let mut lines: Vec<String> = CS_BUFFER.iter().map(|s| s.to_string()).collect();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0".into(),
+            format!("v_mov_b32 v2, {initial:#x}"),
+            "ds_write_b32 v1, v2".into(),
+            "s_barrier".into(),
+        ]);
+        if wide {
+            // Force qword storage without touching the values under test. The
+            // last four bytes are a valid dword even though not a complete qword.
+            lines.extend([
+                "v_mov_b32 v3, 0".into(),
+                "v_mov_b32 v4, 0".into(),
+                "v_mov_b32 v5, 0".into(),
+                "ds_add_u64 v3, v[4:5] offset:0".into(),
+                "s_barrier".into(),
+            ]);
+        }
+        lines.extend([
+            format!("v_mov_b32 v2, {data:#x}"),
+            "v_mov_b32 v6, 0x11".into(),
+            // offset uses both bytes; lanes 0..63 cover both halves in wide mode.
+            ds32_line(op, suffix, ret, 260),
+            "s_barrier".into(),
+            "ds_read_b32 v8, v1 offset:260".into(),
+            "buffer_store_dword v6, v1, s[12:15], 0 offen".into(),
+            "buffer_store_dword v8, v1, s[12:15], 0 offen offset:256".into(),
+        ]);
+        // Initialize the actual target separately, before the atomic.
+        lines.insert(6, "ds_write_b32 v1, v2 offset:260".into());
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 516;
+        cs_blob(&lines.iter().map(String::as_str).collect::<Vec<_>>(), &c)
+    }
+
+    #[test]
+    fn lds_32_bit_atomics_validate_with_dword_and_qword_backing() {
+        for &(op, suffix, opcode, initial, data, _) in &DS32_VALUES {
+            for ret in [false, true] {
+                if op == "wrxchg" && !ret {
+                    continue;
+                }
+                for wide in [false, true] {
+                    let p = ds32_value_program(op, suffix, initial, data, ret, wide);
+                    let t = translate_full(&p, None);
+                    let ops = insts(&t.words);
+                    assert_eq!(ops.iter().filter(|(o, a)| *o == 59 && a[2] == 4).count(), 1);
+                    if wide {
+                        assert!(count_op(&t.words, 230) > 0); // CAS preserves neighbouring half
+                    } else {
+                        assert_eq!(count_op(&t.words, opcode), 1, "{op}_{suffix}");
+                        assert!(!ops.iter().any(|(o, a)| *o == 17 && a == &[12]));
+                        let a = &ops.iter().find(|(o, _)| *o == opcode).unwrap().1;
+                        assert!(ops.iter().any(|(o, a2)| *o == 43 && a2[1..] == [a[3], 2]));
+                        assert!(ops.iter().any(|(o, a2)| *o == 43 && a2[1..] == [a[4], 0]));
+                        let host = crate::shader::spirv::Host {
+                            shared_int64: false,
+                            ..Default::default()
+                        };
+                        validate(
+                            &io::translate_stage_on(&p, &[], None, 64, host)
+                                .unwrap()
+                                .words,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lds_32_bit_atomics_refuse_gds_and_absent_lds() {
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 512;
+        let lines = [
+            "s_mov_b32 m0, -1",
+            "v_mov_b32 v1, 0",
+            "v_mov_b32 v2, 1",
+            "ds_add_u32 v1, v2 offset:0 gds",
+        ];
+        assert!(refused_cs(&cs_blob(&lines, &c)).1.contains("on GDS"));
+        c.lds = 0;
+        assert!(refused_cs(&cs_blob(
+            &[
+                "v_mov_b32 v1, 0",
+                "v_mov_b32 v2, 1",
+                "ds_add_u32 v1, v2 offset:0"
+            ],
+            &c
+        ))
+        .1
+        .contains("no LDS"));
+    }
+
+    #[test]
+    fn dispatch_runs_32_bit_lds_atomics_in_both_backing_widths() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for &(op, suffix, _, initial, data, expected) in &DS32_VALUES {
+            for ret in [false, true] {
+                if op == "wrxchg" && !ret {
+                    continue;
+                }
+                for wide in [false, true] {
+                    if wide && !g.shared_int64 {
+                        continue;
+                    }
+                    let t = translate_full(
+                        &ds32_value_program(op, suffix, initial, data, ret, wide),
+                        None,
+                    );
+                    let (out, _) = g
+                        .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
+                        .unwrap();
+                    for lane in 0..64 {
+                        assert_eq!(
+                            out[lane],
+                            if ret { initial } else { 0x11 },
+                            "{op}_{suffix}, return {ret}, wide {wide}, old lane {lane}"
+                        );
+                        assert_eq!(
+                            out[64 + lane],
+                            expected,
+                            "{op}_{suffix}, wide {wide}, new lane {lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn ds32_masked_and_partial(wide: bool) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_add_nc_u32 v2, 100, v0",
+            "ds_write_b32 v1, v2",
+            "s_barrier",
+        ]);
+        if wide {
+            lines.extend([
+                "v_mov_b32 v3, 0",
+                "v_mov_b32 v4, 0",
+                "v_mov_b32 v5, 0",
+                "ds_add_u64 v3, v[4:5] offset:0",
+                "s_barrier",
+            ]);
+        }
+        lines.extend([
+            "v_mov_b32 v2, 1",
+            "v_mov_b32 v6, 0x11",
+            "v_and_b32 v10, 1, v0",
+            "[w64] v_cmp_eq_u32 vcc, 1, v10",
+            "s_and_saveexec_b64 s[10:11], vcc",
+            "ds_add_rtn_u32 v6, v1, v2 offset:0",
+            "s_mov_b64 exec, s[10:11]",
+            "s_barrier",
+            "ds_read_b32 v8, v1",
+            "buffer_store_dword v6, v1, s[12:15], 0 offen",
+            "buffer_store_dword v8, v1, s[12:15], 0 offen offset:256",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 252;
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn lds_32_bit_masked_and_out_of_bounds_atomics_validate() {
+        for wide in [false, true] {
+            translate_full(&ds32_masked_and_partial(wide), None);
+        }
+    }
+
+    #[test]
+    fn dispatch_preserves_inactive_32_bit_lds_results_and_drops_out_of_bounds_updates() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for wide in [false, true] {
+            if wide && !g.shared_int64 {
+                continue;
+            }
+            let t = translate_full(&ds32_masked_and_partial(wide), None);
+            let (out, _) = g
+                .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
+                .unwrap();
+            for lane in 0..64 {
+                let active = lane % 2 == 1;
+                let old = if lane == 63 { 0 } else { 100 + lane as u32 };
+                assert_eq!(
+                    out[lane],
+                    if active { old } else { 0x11 },
+                    "wide {wide}, old lane {lane}"
+                );
+                assert_eq!(
+                    out[64 + lane],
+                    if lane == 63 {
+                        0
+                    } else {
+                        old + u32::from(active)
+                    },
+                    "wide {wide}, new lane {lane}"
+                );
+            }
+        }
+    }
+
+    fn ds32_contended(wide: bool) -> ParsedShader {
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0",
+            "v_mov_b32 v2, 0",
+            "ds_write_b32 v1, v2",
+            "s_barrier",
+            "v_mov_b32 v1, 0",
+            "v_mov_b32 v2, 1",
+        ]);
+        if wide {
+            lines.extend([
+                "v_mov_b32 v3, 0",
+                "ds_add_u64 v1, v[2:3] offset:0",
+                "s_barrier",
+            ]);
+        }
+        lines.extend([
+            "ds_add_rtn_u32 v6, v1, v2 offset:0",
+            "s_barrier",
+            "ds_read_b32 v8, v1",
+            "ds_read_b32 v9, v1 offset:4",
+            "v_lshlrev_b32 v1, 2, v0",
+            "buffer_store_dword v6, v1, s[12:15], 0 offen",
+            "buffer_store_dword v8, v1, s[12:15], 0 offen offset:256",
+            "buffer_store_dword v9, v1, s[12:15], 0 offen offset:512",
+        ]);
+        let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+        c.lds = 256;
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn lds_32_bit_contended_fixtures_validate() {
+        for wide in [false, true] {
+            translate_full(&ds32_contended(wide), None);
+        }
+    }
+
+    #[test]
+    fn dispatch_serializes_32_bit_lds_adds_and_shares_values_with_qword_atomics() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for wide in [false, true] {
+            if wide && !g.shared_int64 {
+                continue;
+            }
+            let t = translate_full(&ds32_contended(wide), None);
+            let (out, _) = g
+                .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 192)
+                .unwrap();
+            let base = if wide { 64 } else { 0 };
+            let mut returned = out[..64].to_vec();
+            returned.sort_unstable();
+            assert_eq!(returned, (base..base + 64).collect::<Vec<_>>());
+            for lane in 0..64 {
+                assert_eq!(out[64 + lane], base + 64);
+                assert_eq!(out[128 + lane], 0); // untouched neighbouring dword
+            }
+        }
+    }
+
+    fn buffer_umin_values(initial: u32, data: u32, ret: bool) -> ParsedShader {
+        let mut lines: Vec<String> = CS_BUFFER.iter().map(|s| s.to_string()).collect();
+        lines.extend([
+            "v_lshlrev_b32 v1, 2, v0".into(),
+            format!("v_mov_b32 v2, {initial:#x}"),
+            "buffer_store_dword v2, v1, s[12:15], 0 offen".into(),
+            "s_waitcnt vmcnt(0)".into(),
+            format!("v_mov_b32 v2, {data:#x}"),
+            format!(
+                "buffer_atomic_umin v2, v1, s[12:15], 0 offen{}",
+                if ret { " glc" } else { "" }
+            ),
+            "s_waitcnt vmcnt(0)".into(),
+            "buffer_load_dword v3, v1, s[12:15], 0 offen".into(),
+            "s_waitcnt vmcnt(0)".into(),
+            "buffer_store_dword v2, v1, s[12:15], 0 offen offset:256".into(),
+            "buffer_store_dword v3, v1, s[12:15], 0 offen offset:512".into(),
+        ]);
+        cs_blob(
+            &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            &CsSpec::new(4 << 1, [64, 1, 1]),
+        )
+    }
+
+    #[test]
+    fn buffer_atomic_umin_numeric_fixtures_validate() {
+        for (initial, data) in [(0xffff_ffff, 7), (7, 0xffff_ffff)] {
+            for ret in [false, true] {
+                translate_full(&buffer_umin_values(initial, data, ret), None);
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_buffer_atomic_umin_compares_unsigned_and_only_returns_with_glc() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (initial, data) in [(0xffff_ffff, 7), (7, 0xffff_ffff)] {
+            for ret in [false, true] {
+                let t = translate_full(&buffer_umin_values(initial, data, ret), None);
+                let (out, _) = g
+                    .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 192)
+                    .unwrap();
+                for lane in 0..64 {
+                    assert_eq!(out[64 + lane], if ret { initial } else { data });
+                    assert_eq!(out[128 + lane], 7);
+                }
+            }
+        }
+    }
+
     // (operation, suffix, native SPIR-V opcode; CAS loop when zero)
     const DS64_OPS: [(&str, &str, u32); 15] = [
         ("add", "u64", 234),
