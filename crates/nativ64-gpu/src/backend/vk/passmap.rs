@@ -34,7 +34,7 @@ use crate::d3d12::rootsig::Binding;
 /// Rows an image is sampled at (images with fewer rows are read whole).
 pub(super) const ROWS: u32 = 32;
 /// Most passes one frame's map describes.
-const MAX_PASSES: u32 = 6000;
+const MAX_PASSES: u32 = 40_000;
 /// Most bytes of image samples one submission holds.
 const MAX_BYTES: u64 = 768 << 20;
 /// Most descriptors read of one range, and of an unbounded one.
@@ -277,8 +277,8 @@ pub(super) struct PassMap {
     seen: HashSet<Place>,
     held: u64,
     chunks: Vec<Chunk>,
-    /// Descriptor pages already looked up: whether they are committed (the lookup walks the
-    /// whole allocation, and a frame reads hundreds of thousands of descriptors).
+    /// Descriptor pages already looked up: whether they are mapped (a frame reads hundreds of
+    /// thousands of descriptors).
     pages: HashMap<u64, bool>,
     /// Why the command being recorded was skipped.
     skipped: Option<String>,
@@ -313,6 +313,14 @@ impl PassMap {
             ImageKey::Placed((a, _)) => format!("img{n} (placed {a:#x})"),
         }
     }
+}
+
+/// Whether the page at `page` is mapped. A descriptor heap is not always title memory, so the
+/// memory table of the title cannot tell.
+fn mapped(page: u64) -> bool {
+    let mut v = 0u8;
+    // SAFETY: `mincore` only reports on the page, whatever its address.
+    unsafe { libc::mincore(page as *mut libc::c_void, 1, &mut v) == 0 }
 }
 
 fn is_work(c: &Command) -> bool {
@@ -429,9 +437,7 @@ impl VkBackend<'_> {
         // Descriptors are 32 bytes at a 32 byte alignment: none straddles a page.
         let mut read = |at: u64| {
             let page = at & !4095;
-            let ok = *pages
-                .entry(page)
-                .or_insert_with(|| committed(page as usize, 4096));
+            let ok = *pages.entry(page).or_insert_with(|| mapped(page));
             ok.then(|| view(at)).flatten()
         };
         match &pd.root {
@@ -1108,6 +1114,9 @@ impl VkBackend<'_> {
                     },
                 })
                 .collect();
+            if self.pm.next >= MAX_PASSES {
+                self.pm.text("cut: the pass cap was reached".into());
+            }
             self.pm.text("present".into());
             let gpu = self.gpu;
             if let Err(e) =
@@ -1218,6 +1227,13 @@ mod tests {
             to_rgb8(vk::Format::R16G16B16A16_SFLOAT, &t),
             [255, 0, 127, 255]
         );
+    }
+
+    #[test]
+    fn host_pages_are_mapped_and_wild_ones_are_not() {
+        let b = Box::new([0u8; 32]);
+        assert!(mapped(b.as_ptr() as u64 & !4095));
+        assert!(!mapped(0x1000));
     }
 
     #[test]

@@ -661,7 +661,7 @@ for that submission: compiling its misses one after the other can hold it for te
   pass, inputs before their first read of the frame) and reported as `ALL ZERO` or with the count
   of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
   present line lists the planes. Pass numbers written in the arm file keep every row of those
-  passes and write their images as PNGs. At most 6000 passes and 768 MiB of samples a submission.
+  passes and write their images as PNGs. At most 40000 passes and 768 MiB of samples a submission.
 - `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
   skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
   `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which
