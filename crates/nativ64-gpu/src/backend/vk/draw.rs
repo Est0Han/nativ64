@@ -451,6 +451,12 @@ const QUADS: u32 = 19;
 /// The rectangle list: three corners per rectangle, the fourth made by a geometry stage.
 const RECTANGLES: u32 = 17;
 
+/// The area a rendering instance covers once `next` joins the attachments covering `area`: all
+/// of them must hold it (a depth buffer smaller than the colour target faults the GPU).
+fn shared_extent(area: Option<(u32, u32)>, next: (u32, u32)) -> (u32, u32) {
+    area.map_or(next, |a| (a.0.min(next.0), a.1.min(next.1)))
+}
+
 /// 0 points, 1 lines, 2 triangles.
 fn class_of(t: vk::PrimitiveTopology) -> u8 {
     use vk::PrimitiveTopology as T;
@@ -839,7 +845,10 @@ impl<'g> VkBackend<'g> {
             let Some(view) = self.image_view(v.resource, img, mip, layer, false) else {
                 return skip(Skip::Target("no image view".into()));
             };
-            extent.get_or_insert((mip_size(img.width, mip), mip_size(img.height, mip)));
+            extent = Some(shared_extent(
+                extent,
+                (mip_size(img.width, mip), mip_size(img.height, mip)),
+            ));
             color_views.push((i, view));
         }
         let mut depth_att = None;
@@ -856,7 +865,10 @@ impl<'g> VkBackend<'g> {
             let Some(view) = self.image_view(v.resource, img, mip, layer, true) else {
                 return skip(Skip::Target("no depth view".into()));
             };
-            extent.get_or_insert((mip_size(img.width, mip), mip_size(img.height, mip)));
+            extent = Some(shared_extent(
+                extent,
+                (mip_size(img.width, mip), mip_size(img.height, mip)),
+            ));
             depth_att = Some(view);
         }
         let Some(extent) = extent else {
@@ -1239,6 +1251,16 @@ pub(super) mod tests {
     use crate::d3d12::pipeline::{create_stream, PIPELINE_IIDS};
     use crate::shader::spirv::tests::stage;
     use nativ64::api_ms_win_core_memory as table;
+
+    #[test]
+    fn rendering_covers_no_more_than_the_smallest_attachment() {
+        let colour = super::shared_extent(None, (1920, 1080));
+        assert_eq!(colour, (1920, 1080));
+        assert_eq!(
+            super::shared_extent(Some(colour), (1280, 1440)),
+            (1280, 1080)
+        );
+    }
 
     pub(in crate::backend::vk) const BLUE: [u8; 4] = [0, 0, 255, 255];
 
