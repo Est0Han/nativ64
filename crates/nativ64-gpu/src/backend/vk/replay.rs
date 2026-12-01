@@ -538,6 +538,7 @@ impl<'g> VkBackend<'g> {
                         | Command::Dispatch { .. }
                         | Command::DispatchMesh { .. }
                         | Command::DispatchMeshX { .. }
+                        | Command::ExecuteIndirect { .. }
                 )
             })
             .count();

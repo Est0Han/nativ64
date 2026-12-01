@@ -303,6 +303,14 @@ impl<'g> DrawState<'g> {
                     Command::Draw { .. } | Command::DrawIndexed { .. } => (false, false),
                     Command::DispatchMesh { .. } | Command::DispatchMeshX { .. } => (false, true),
                     Command::Dispatch { .. } => (true, false),
+                    Command::ExecuteIndirect { signature, .. } => {
+                        match super::indirect::signature_kind(*signature) {
+                            Some(super::indirect::Kind::Dispatch) => (true, false),
+                            Some(super::indirect::Kind::Mesh) => (false, true),
+                            Some(_) => (false, false),
+                            None => continue,
+                        }
+                    }
                     _ => continue,
                 };
                 let ptr = state.pipeline;

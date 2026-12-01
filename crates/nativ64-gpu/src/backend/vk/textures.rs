@@ -2062,6 +2062,46 @@ mod tests {
     }
 
     #[test]
+    fn a_submission_of_indirect_draws_alone_syncs_the_textures_they_sample() {
+        use super::super::indirect::tests::{arguments, signature};
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let d = desc(8, 8, 1, 28, 0, 0);
+        let (red, blue) = (vec![255, 0, 0, 255], vec![0, 0, 255, 255]);
+        let a = resource_at(tiled_memory(&d, |_, _, _, _| red.clone()), d);
+        let c = resource_at(tiled_memory(&d, |_, _, _, _| blue.clone()), d);
+        let pipe = sampling_pipeline(SAMPLING());
+        let target = texture(16, 8, 28, TARGET);
+        let handle = rtv(target);
+        let (t1, t2) = (table(), table());
+        srv(a, None, t1 + 0x20);
+        srv(c, None, t2 + 0x20);
+        // one record of three vertices, one instance
+        let indirect = || Command::ExecuteIndirect {
+            signature: signature(&[[0, 0, 0, 0]], 16),
+            max: 1,
+            arguments: arguments(&[3, 1, 0, 0]),
+            offset: 0,
+            count: 0,
+            count_offset: 0,
+        };
+        let as_indirect = |mut l: Vec<Command>| {
+            assert!(matches!(l.pop(), Some(Command::Draw { .. })));
+            l.push(indirect());
+            l
+        };
+        // no direct draw in the submission: the blue texture, then the red one on top
+        b.execute(&[clear(handle, [0.0, 1.0, 0.0, 1.0])]);
+        let mut list = as_indirect(textured_draw(pipe, handle, t2));
+        list.extend(as_indirect(textured_draw(pipe, handle, t1)));
+        b.execute(&[list]);
+        assert_eq!((b.stats.draws, b.stats.drawn), (2, 2), "{:?}", b.stats);
+        assert_eq!((uploads_of(&b, a), uploads_of(&b, c)), (1, 1));
+        assert!(all_pixels(&b.read_back(target).unwrap(), [255, 0, 0, 255]));
+    }
+
+    #[test]
     fn consecutive_upload_passes_reuse_the_staging_buffer() {
         let _changes = crate::backend::vk::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
