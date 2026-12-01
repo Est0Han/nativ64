@@ -1,17 +1,20 @@
-//! Host stalls: long calls of our own that hold the title up (a submission compiling its
-//! pipelines or importing its memory), which the hardware it was made for does not have.
+//! Host stalls: work of our own that holds the title up (compiling a submission's pipelines,
+//! importing its memory), which the hardware it was made for does not have. Only that work is
+//! marked ([`busy`]), never a wait for the GPU: a title bound by it keeps its sleeps.
 //!
 //! A title's hang detector counts one-second sleeps without progress and stops the process
 //! after enough of them, and forgives a sleep that overran by far (the process was held up as
 //! a whole, e.g. suspended). A host stall is reported to it that way: a one-second `Sleep`
-//! overlapping one returns after more than two seconds. `NATIV64_STALL_SHIM=0` turns this off.
+//! overlapping marked work that lasts half a second or more returns after more than two
+//! seconds, and so does one during which shorter pieces of it took that long in all (traced).
+//! `NATIV64_STALL_SHIM=0` turns this off.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// A call shorter than this is ordinary work, not a stall.
+/// Marked work shorter than this, alone or in all during a sleep, is not a stall.
 const STALL: Duration = Duration::from_millis(500);
 /// How much past twice its duration a stretched sleep returns.
 const MARGIN: Duration = Duration::from_millis(100);
@@ -24,12 +27,25 @@ fn enabled(value: Option<&str>) -> bool {
 /// The stalls of the process.
 static STALLS: Stalls = Stalls::new();
 
-/// Times are milliseconds since `now`'s first call, plus one: 0 means none.
 struct Stalls {
-    /// When the oldest call in progress began.
-    since: AtomicU64,
-    /// When the last stall ended.
-    ended: AtomicU64,
+    /// One lock, so that a reader never sees a call both in progress and ended.
+    state: Mutex<State>,
+    /// Sleeps stretched for the calls they overlapped adding up to a stall.
+    summed: AtomicU64,
+}
+
+/// A busy period runs from the start of a call made while none was in progress until no call
+/// is: calls that overlap, on any threads, count their time once.
+/// Times are milliseconds since `now`'s first call, plus one.
+struct State {
+    /// Calls in progress.
+    calls: u32,
+    /// When the current busy period began (meaningful while `calls` is not 0).
+    since: u64,
+    /// When the last stall ended, 0 when there was none.
+    ended: u64,
+    /// The milliseconds of all the busy periods that ended.
+    total: u64,
 }
 
 fn now() -> u64 {
@@ -37,66 +53,121 @@ fn now() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-impl Stalls {
-    const fn new() -> Self {
-        Stalls {
-            since: AtomicU64::new(0),
-            ended: AtomicU64::new(0),
+impl State {
+    fn begin(&mut self, at: u64) {
+        if self.calls == 0 {
+            self.since = at;
         }
+        self.calls += 1;
     }
 
-    fn busy(&self) -> Busy<'_> {
-        let start = now();
-        // a call made while another is in progress leaves the older start
-        let first = self
-            .since
-            .compare_exchange(0, start, SeqCst, SeqCst)
-            .is_ok();
-        Busy {
-            stalls: self,
-            start,
-            first,
+    fn end(&mut self, at: u64) {
+        self.calls -= 1;
+        if self.calls == 0 {
+            let took = at.saturating_sub(self.since);
+            self.total += took;
+            if took >= STALL.as_millis() as u64 {
+                self.ended = at;
+            }
         }
     }
 
     /// Whether a stall ended at or after `from`, or one is in progress at `at`.
     fn overlap(&self, from: u64, at: u64) -> bool {
-        let since = self.since.load(SeqCst);
-        let ended = self.ended.load(SeqCst);
-        (since != 0 && at.saturating_sub(since) >= STALL.as_millis() as u64)
-            || (ended != 0 && ended >= from)
+        (self.calls != 0 && at.saturating_sub(self.since) >= STALL.as_millis() as u64)
+            || (self.ended != 0 && self.ended >= from)
+    }
+
+    /// The milliseconds spent in calls up to `at`.
+    fn spent(&self, at: u64) -> u64 {
+        let running = if self.calls == 0 {
+            0
+        } else {
+            at.saturating_sub(self.since)
+        };
+        self.total + running
+    }
+}
+
+impl Stalls {
+    const fn new() -> Self {
+        Stalls {
+            state: Mutex::new(State {
+                calls: 0,
+                since: 0,
+                ended: 0,
+                total: 0,
+            }),
+            summed: AtomicU64::new(0),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // the clock is read under the lock, so that the times follow the order of the changes
+    fn busy(&self) -> Busy<'_> {
+        self.state().begin(now());
+        Busy { stalls: self }
+    }
+
+    /// The time, and the milliseconds spent in calls up to it.
+    fn spent(&self) -> (u64, u64) {
+        let state = self.state();
+        let at = now();
+        (at, state.spent(at))
     }
 
     fn sleep(&self, duration: Duration) {
-        let (from, start) = (now(), Instant::now());
+        let start = Instant::now();
+        let (from, before) = self.spent();
         thread::sleep(duration);
-        if self.overlap(from, now()) {
+        let (at, spent, overlap) = {
+            let state = self.state();
+            let at = now();
+            (
+                at,
+                state.spent(at).saturating_sub(before),
+                state.overlap(from, at),
+            )
+        };
+        let stretch = if overlap {
+            true
+        } else if spent >= STALL.as_millis() as u64 {
+            // many short calls: the title is as held up as by one long one
+            let n = self.summed.fetch_add(1, SeqCst) + 1;
+            if n <= 5 || n.is_multiple_of(30) {
+                eprintln!(
+                    "nativ64: stall shim: compiles and imports took {spent} of {} ms of a \
+                     sleep, stretched ({n} so far)",
+                    at - from
+                );
+            }
+            true
+        } else {
+            false
+        };
+        if stretch {
             thread::sleep((duration * 2 + MARGIN).saturating_sub(start.elapsed()));
         }
     }
 }
 
-/// A host call that may stall the title, in progress until it drops.
+/// Host work that may stall the title, in progress until it drops.
 pub struct Busy<'a> {
     stalls: &'a Stalls,
-    start: u64,
-    first: bool,
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        let end = now();
-        // `ended` first: a sleeper never sees neither
-        if end - self.start >= STALL.as_millis() as u64 {
-            self.stalls.ended.store(end, SeqCst);
-        }
-        if self.first {
-            self.stalls.since.store(0, SeqCst);
-        }
+        let mut state = self.stalls.state();
+        state.end(now());
     }
 }
 
-/// Marks a host call during which the title may be held up, until the guard drops.
+/// Marks host work that holds the title up, until the guard drops. Not for waits on the GPU,
+/// nor for anything a title bound by it does all the time.
 pub fn busy() -> Busy<'static> {
     STALLS.busy()
 }
@@ -133,16 +204,62 @@ mod tests {
     #[test]
     fn overlap_needs_a_long_call_in_progress_or_one_ended_in_the_sleep() {
         let min = STALL.as_millis() as u64;
+        let mut state = Stalls::new().state.into_inner().unwrap();
+        assert!(!state.overlap(1, 10 * min));
+        state.begin(1000);
+        assert!(!state.overlap(1000, 1000 + min - 1));
+        assert!(state.overlap(1000, 1000 + min));
+        state.end(1000 + min - 1);
+        assert!(!state.overlap(1000, 6000));
+        state.begin(5000 - min);
+        state.end(5000);
+        assert!(state.overlap(4999, 6000));
+        assert!(state.overlap(5000, 6000));
+        assert!(!state.overlap(5001, 6001));
+    }
+
+    #[test]
+    fn overlapping_calls_count_their_time_once_up_to_the_last_end() {
+        let mut state = Stalls::new().state.into_inner().unwrap();
+        // B starts during A and outlives it: its tail counts
+        state.begin(100);
+        state.begin(200);
+        state.end(300);
+        assert_eq!(state.spent(450), 350);
+        state.end(500);
+        assert_eq!(state.spent(900), 400);
+        // together they were a stall, ended with the last one
+        state.begin(1000);
+        state.begin(1300);
+        state.end(1400);
+        state.end(1600);
+        assert!(state.overlap(1600, 1700));
+        assert_eq!(state.spent(1700), 1000);
+    }
+
+    #[test]
+    fn a_reader_never_counts_a_call_twice() {
         let stalls = Stalls::new();
-        assert!(!stalls.overlap(1, 10 * min));
-        stalls.since.store(1000, SeqCst);
-        assert!(!stalls.overlap(1000, 1000 + min - 1));
-        assert!(stalls.overlap(1000, 1000 + min));
-        stalls.since.store(0, SeqCst);
-        stalls.ended.store(5000, SeqCst);
-        assert!(stalls.overlap(4999, 6000));
-        assert!(stalls.overlap(5000, 6000));
-        assert!(!stalls.overlap(5001, 6001));
+        let (start, from) = (Instant::now(), now());
+        thread::scope(|s| {
+            let calls: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        while start.elapsed() < NAP * 4 {
+                            let _busy = stalls.busy();
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                })
+                .collect();
+            let mut last = 0;
+            while !calls.iter().all(|c| c.is_finished()) {
+                let (at, spent) = stalls.spent();
+                assert!(spent >= last, "{spent} after {last}");
+                assert!(spent <= at - from, "{spent} in {} ms", at - from);
+                last = spent;
+            }
+        });
     }
 
     #[test]
@@ -183,13 +300,59 @@ mod tests {
     }
 
     #[test]
+    fn short_calls_that_add_up_to_a_stall_stretch_the_sleep() {
+        let stalls = Stalls::new();
+        let nap = STALL * 2;
+        let t = Instant::now();
+        thread::scope(|s| {
+            let sleeper = s.spawn(|| stalls.sleep(nap));
+            for _ in 0..4 {
+                let _busy = stalls.busy();
+                thread::sleep(STALL * 2 / 5);
+            }
+            sleeper.join().unwrap();
+        });
+        assert!(t.elapsed() >= nap * 2 + MARGIN);
+        assert_eq!(stalls.summed.load(SeqCst), 1);
+        // the calls before a sleep do not count in it
+        let t = Instant::now();
+        stalls.sleep(NAP);
+        assert!(t.elapsed() < NAP * 2);
+        assert!(stalls.spent().1 >= 4 * (STALL * 2 / 5).as_millis() as u64);
+    }
+
+    #[test]
     fn a_nested_call_leaves_the_older_one_in_progress() {
         let stalls = Stalls::new();
         let outer = stalls.busy();
         thread::sleep(STALL);
         drop(stalls.busy());
-        assert!(stalls.overlap(now() + 1, now()));
+        assert!(stalls.state().overlap(now() + 1, now()));
         drop(outer);
-        assert!(!stalls.overlap(now() + 1, now()));
+        assert!(!stalls.state().overlap(now() + 1, now()));
+    }
+
+    #[test]
+    fn a_gpu_bound_frame_rhythm_keeps_the_sleeps() {
+        let stalls = Stalls::new();
+        let nap = STALL * 2;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        thread::scope(|s| {
+            // frames that wait for the GPU most of the time, with a little marked work
+            s.spawn(|| {
+                while !done.load(SeqCst) {
+                    let busy = stalls.busy();
+                    thread::sleep(Duration::from_millis(2));
+                    drop(busy);
+                    thread::sleep(Duration::from_millis(60));
+                }
+            });
+            let t = Instant::now();
+            stalls.sleep(nap);
+            let took = t.elapsed();
+            done.store(true, SeqCst);
+            assert!(took < nap * 2, "{took:?}");
+        });
+        assert_eq!(stalls.summed.load(SeqCst), 0);
     }
 }

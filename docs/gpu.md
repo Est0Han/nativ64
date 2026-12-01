@@ -612,10 +612,16 @@ for that submission: compiling its misses one after the other can hold it for te
 - **Hang detector** (`nativ64/src/stall.rs`): even so, a cold cache holds the title up for 30 s
   across a few submissions, and our title then stops itself on purpose (a write to address 0):
   its watchdog thread counts 30 `Sleep(1000)` calls without a heartbeat, and restarts the count
-  when one of them took more than 2 s (the process was held up as a whole). Each `execute` is
-  marked busy; a `Sleep(1000)` overlapping one that lasts 500 ms or more returns after 2.1 s.
-  Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns the stretching off. Not
-  covered: executes each under 500 ms that add up to 30 s without a heartbeat (not seen).
+  when one of them took more than 2 s (the process was held up as a whole). Pipeline compiles
+  (`Pipelines::get`, `prefetch`) and memory imports (`GpuMemory::import`) are marked busy,
+  and nothing else; a `Sleep(1000)` overlapping marked work that lasts 500 ms or more returns
+  after 2.1 s. So does one during which shorter pieces of it took 500 ms in all (their time
+  inside the sleep, calls that overlap counted once; the first 5 and then every 30th such
+  stretch are logged as `stall shim`). The wait for the GPU is not marked: a title bound by
+  it would have every such sleep doubled, and a real stall of a watched thread forgiven for
+  as long as it renders. Frames that hold the title up by other means therefore still count
+  towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
+  the stretching off.
 
 ### Validation
 

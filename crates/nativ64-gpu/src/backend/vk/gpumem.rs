@@ -526,6 +526,8 @@ impl<'g> GpuMemory<'g> {
     /// Imports `start..end`, together with the imports overlapping it (see `union`), which it
     /// replaces.
     fn import(&mut self, start: usize, end: usize) -> Option<()> {
+        // a scene's imports add up to a host stall (`nativ64::stall`)
+        let _busy = nativ64::stall::busy();
         let (start, end) = self.widen(start, end);
         let old: Vec<usize> = self
             .overlapping(start, end)

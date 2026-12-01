@@ -118,6 +118,8 @@ impl<'g> Pipelines<'g> {
         let gpu = self.gpu;
         let key = (pd.serial, rect, formats.to_vec(), gpu.subgroups.size);
         self.map.entry(key).or_insert_with(|| {
+            // the title waits for this compile (`nativ64::stall`)
+            let _busy = nativ64::stall::busy();
             let _step = profile::step(profile::Step::Pipeline);
             let t0 = Instant::now();
             let shared = Mutex::new((bindless, samplers));
@@ -160,6 +162,8 @@ impl<'g> Pipelines<'g> {
         if jobs.is_empty() {
             return;
         }
+        // a cold cache holds the title up for tens of seconds here (`nativ64::stall`)
+        let _busy = nativ64::stall::busy();
         let _step = profile::step(profile::Step::Pipeline);
         let t0 = Instant::now();
         // the trace names the one pipeline being built
