@@ -475,10 +475,10 @@ mod tests {
                 assert!(!obj.is_null());
                 assert_eq!(release(obj as *mut SystemObj), 0);
             }
-            // A slot nobody implemented logs and answers E_NOTIMPL (task queue slot 8).
+            // A slot nobody implemented logs and answers E_NOTIMPL (task queue slot 6).
             let mut q = std::ptr::null_mut();
             QueryApiImpl(&xasync::PROVIDER, &xasync::PROVIDER, &mut q);
-            let run: extern "win64" fn(*mut c_void) -> i32 = method(q, 8);
+            let run: extern "win64" fn(*mut c_void) -> i32 = method(q, 6);
             assert_eq!(run(q), E_NOTIMPL);
             let mut obj = std::ptr::null_mut();
             assert_eq!(
