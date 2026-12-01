@@ -143,7 +143,7 @@ pub(crate) unsafe fn present_x(
         return S_OK;
     };
     if let Some(d) = desc_of(res as *mut c_void) {
-        crate::backend::with(|b| b.present(&shown));
+        crate::backend::worker::present(shown);
         if st.frames == 1 || st.frames.is_power_of_two() {
             eprintln!(
                 "nativ64: PresentX frame {} token {token}: {}x{} format {}, {} lists and \

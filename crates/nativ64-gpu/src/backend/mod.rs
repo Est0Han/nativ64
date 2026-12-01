@@ -8,14 +8,15 @@
 
 mod trace;
 pub mod vk;
+pub mod worker;
 
 use crate::d3d12::command::{Command, Rect};
 use nativ64::windowing::{main_window, window_client_size, window_surface};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-/// What the queue and `PresentX` ask of a backend. Every `execute` completes before it
-/// returns (the first synchronisation step of docs/gpu.md).
+/// What the GPU thread (`worker.rs`) asks of a backend. Every `execute` completes before it
+/// returns.
 pub trait Backend: Send {
     fn name(&self) -> &'static str;
     /// Replay `lists` in order.

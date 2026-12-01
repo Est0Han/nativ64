@@ -104,6 +104,22 @@ pub unsafe fn set(this: *mut c_void, value: u64) {
 }
 
 /// Slot 8.
+/// Keeps `this` alive while a queued signal refers to it (`unhold` drops the reference).
+///
+/// # Safety
+/// `this` is a live fence object.
+pub unsafe fn hold(this: *mut c_void) {
+    XObject::<FenceData>::add_ref(this);
+}
+
+/// Drops the reference `hold` took.
+///
+/// # Safety
+/// `this` was held.
+pub unsafe fn unhold(this: *mut c_void) {
+    XObject::<FenceData>::release(this);
+}
+
 unsafe extern "win64" fn get_completed_value(this: *mut c_void) -> u64 {
     data(this).value.load(Ordering::Acquire)
 }

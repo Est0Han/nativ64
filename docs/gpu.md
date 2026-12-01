@@ -297,8 +297,9 @@ distinguishes the generic XDisplay availability flag from output modes.
   `ViewKey`s (address, format, dimensions, swizzle) and cached as `VkImageView`/samplers in a
   bindless array (`VK_EXT_descriptor_indexing`, core in 1.2). Translated shaders look
   descriptors up by index in that array (see Shaders).
-- **Synchronisation:** first, every `ExecuteCommandLists` waits for idle (CPU and GPU never
-  overlap, as in VIctory). Then D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
+- **Synchronisation:** first, every `ExecuteCommandLists` waited for idle (CPU and GPU never
+  overlapped, as in VIctory); now the replay runs on one GPU thread (see "Asynchronous queue"),
+  each item still waiting for idle there. Later D3D12 fences map to Vulkan timeline semaphores (core 1.2), one
   per fence, and queue `Wait`/`Signal` become semaphore waits/signals. One mutex per `VkQueue`.
 - **Shaders: GFX10 ISA → our IR → SPIR-V.** Steps: unpack the container (DXBC parts, `XDAT`,
   zlib) → decode GFX10 (from the AMD RDNA2 ISA reference) → SSA IR → structurise (EXEC masks
@@ -675,6 +676,49 @@ for that submission: compiling its misses one after the other can hold it for te
   as long as it renders. Frames that hold the title up by other means therefore still count
   towards its detector. Time and every other wait are unchanged; `NATIV64_STALL_SHIM=0` turns
   the stretching off.
+
+### Asynchronous queue
+
+Problem: `ExecuteCommandLists` replayed on the title's thread and returned once the GPU was idle,
+so the title's render thread waited for our pipeline compiles (up to tens of seconds on a cold
+cache), its main loop waited for that thread, and its streaming, which runs on real time,
+filled the scene's entity pool (22 500 places) before the once-per-frame release ran. Skipping
+the draws whose pipeline is still compiling drops work (an init dispatch, a culling compute
+that fills indirect arguments) while the fences report it done: rejected.
+
+Design (`backend/worker.rs`): one GPU thread owns the backend and runs, in submission order, a
+FIFO of work items handed over by the title's threads, which return at once:
+
+- `Execute(lists)`: the recorded commands (copied at submission, as before), replayed exactly
+  as before (descriptor sweep, texture sync, pipeline compiles, record, submit, wait for idle).
+  Nothing is skipped or reordered: the GPU thread is the only one that records and submits.
+- `Signal(fence, value)` (queue `Signal`/`SignalX`): the fence moves (and its events fire) when
+  the GPU thread reaches it, i.e. after every earlier item has completed on the GPU. The fence
+  object is referenced while queued.
+- `Present(planes)`: shown after the earlier submissions, as before.
+- Bottom-of-pipe writes land in title memory from the GPU (they are part of `Execute`), after a
+  host barrier at the end of each submission.
+
+Why it is sound: the title may only read what the GPU wrote, or reuse or release what the GPU
+reads (memory, descriptors, objects), once a fence or a bottom-of-pipe marker says the GPU is
+done, as on its console, where the GPU runs behind the CPU; fences are now signalled only when
+the work before them is complete, so every such observation stays correct. The CPU reads we do
+at replay time (descriptors, root arguments, texture contents) happen when the GPU would read
+them. What the title cannot observe through a fence is ordered by draining the queue first:
+`CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
+have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
+empty queue starved the title in its first run), then maps. Queue
+`Wait` keeps its shortcut (one FIFO serves every queue).
+
+Back-pressure: a `Present` blocks the title while `NATIV64_GPU_FRAMES` (default 2) presents are
+already queued, and any item blocks while 256 are queued, so the CPU never runs unboundedly
+ahead (a swap chain's depth). `NATIV64_GPU_SYNC=1` replays on the calling thread as before
+(diagnosis; unit tests do too).
+
+What it changes for compiles: the title's threads no longer wait inside `ExecuteCommandLists`;
+they wait only where they wait for the GPU on the console (a frame fence). Whether that frees
+the main loop from a long compile depends on how far ahead the title lets its CPU run: measured
+in the title run (pool peak, frame time).
 
 ### Validation
 
