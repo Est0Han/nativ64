@@ -51,6 +51,10 @@ pub enum LaneUse {
     MaskFirst,
     /// `v_readlane` of the lane a `FirstSet` found: that invocation's value, in every one.
     ReadHostLane,
+    /// `v_readlane` of a value the lanes may disagree on, at a constant console lane: that
+    /// invocation's value, in every one. The console reads the lane whatever EXEC holds; the
+    /// host reads it among the invocations that run the instruction (0 when it is not one).
+    ReadLane { lane: u8 },
     /// `v_mbcnt_lo(mask, x)` is `x` plus the number of invocations before this one whose bit
     /// is set; `v_mbcnt_hi(mask, x)` right after it adds nothing (the count already covers the
     /// whole wave).
@@ -786,8 +790,10 @@ pub(super) fn lane_use(
         if uniform(src(0)) {
             return Some(LaneUse::Copy);
         }
-        return matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v))
-            .then_some(LaneUse::ReadHostLane);
+        if matches!(src(1), Some(Src::Val(v)) if first_set.contains(&v)) {
+            return Some(LaneUse::ReadHostLane);
+        }
+        return lane_of(src(1)).map(|lane| LaneUse::ReadLane { lane });
     }
     if matches!(
         n,

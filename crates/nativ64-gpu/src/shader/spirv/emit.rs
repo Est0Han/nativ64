@@ -1278,6 +1278,21 @@ impl Tr<'_> {
                     };
                     wave = Wave::Result(Opd::V(self.g.shuffle(x, lane)));
                 }
+                Some(LaneUse::ReadLane { lane }) => {
+                    let Some(x) = dword(&srcs, 0) else {
+                        return bad("a readlane of something that is not a dword");
+                    };
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return bad("a constant lane read in a vertex or pixel program");
+                    };
+                    // the one invocation of the subgroup at that console lane gives its value
+                    let (tb, want, zero) =
+                        (self.g.t_bool(), self.g.k(u32::from(lane)), self.g.k(0));
+                    let is = self.g.op(Op::IEqual, tb, &[me, want]);
+                    let mine = self.g.select(is, x, zero);
+                    let r = self.g.group_op(WaveOp::Or, Scan::Reduce, mine);
+                    wave = Wave::Result(Opd::V(r));
+                }
                 _ => {}
             }
             let mut imps = Vec::new();

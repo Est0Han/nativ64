@@ -342,6 +342,25 @@ fn interp_wave(
                         st.out.insert((reg, false), xs[first]);
                     }
                 }
+                // The invocation of the group at that console lane, whatever its EXEC bit (the
+                // console reads the lane regardless; every lane of the simulation runs the block).
+                Some(LaneUse::ReadLane { lane }) => {
+                    let xs: Vec<u32> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, i.srcs[0][0]).map(as_u32))
+                        .collect::<Result<_, _>>()?;
+                    let wave = if f.wave32 { 32 } else { 64 };
+                    for n in 0..sts.len() {
+                        let g0 = n / host * host;
+                        let end = (g0 + host).min(xs.len());
+                        let x = (g0..end)
+                            .find(|&l| sts[l].lane % wave == u32::from(lane))
+                            .map_or(0, |l| xs[l]);
+                        let (reg, val) = i.dsts[0];
+                        sts[n].env.insert(val, Opd::V(x));
+                        sts[n].out.insert((reg, false), x);
+                    }
+                }
                 Some(u @ (LaneUse::MaskWord { .. } | LaneUse::MaskFirst)) => {
                     let exchange = s.exchange.contains(&i.instr.at);
                     let width = if exchange {
@@ -2960,10 +2979,34 @@ fn readfirstlane_and_readlane_of_a_uniform_value_are_copies() {
         lane_uses(&["[w64] v_readfirstlane_b32 s5, v0"]),
         [LaneUse::FirstLane]
     );
+    // and a constant lane, that lane's
     assert_eq!(
-        first_cross_lane(&["[w64] v_readlane_b32 s5, v0, 5"]),
-        "v_readlane_b32"
+        lane_uses(&["[w64] v_readlane_b32 s5, v0, 5"]),
+        [LaneUse::ReadLane { lane: 5 }]
     );
+}
+
+#[test]
+fn a_constant_lane_read_takes_that_lane_whatever_its_exec_bit() {
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "v_readlane_b32 s8, v0, 31",
+        "v_mov_b32_e32 v5, s8",
+    ];
+    assert_eq!(lane_uses(&lines), [LaneUse::ReadLane { lane: 31 }]);
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    // lane 31 (of each wave) is inactive: v0 is 2 there
+    let v0 = |l: u32| if l % 32 == 31 { 2 + l / 32 } else { 100 + l };
+    let out = lock(&fun, &s, 64, 32, |l| vec![(Reg::V(0), v0(l))]);
+    for (n, o) in out.iter().enumerate() {
+        let n = n as u32;
+        let want = if v0(n) > 3 { v0(n / 32 * 32 + 31) } else { 0 };
+        assert_eq!(get(o, Reg::V(5)), want, "lane {n}");
+    }
+    let e = narrow(&fun, 16).unwrap();
+    assert!(e.contains("read of another lane"), "{e}");
 }
 
 #[test]

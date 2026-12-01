@@ -202,9 +202,10 @@ fn irreducible_graph_is_an_error() {
 
 #[test]
 fn cross_lane_use_names_the_instruction() {
-    // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readlane_b32 s1, v0, 5 ; s_endpgm
-    // (the count of a mask is a ballot; the readlane of a lane-wise value is not)
-    let words = [0x7c020300, 0xbe80106a, 0xd7600001, 0x00010b00, 0xbf810000];
+    // v_cmp_lt_f32 vcc ; s_bcnt1_i32_b64 s0, vcc ; v_readlane_b32 s1, v0, s8 ; s_endpgm
+    // (the count of a mask is a ballot; the readlane of a lane-wise value at a lane a
+    // scalar names is not)
+    let words = [0x7c020300, 0xbe80106a, 0xd7600001, 0x00001100, 0xbf810000];
     let f = func(&words);
     let m = type_masks(&f);
     let names: Vec<_> = m
