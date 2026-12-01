@@ -838,6 +838,87 @@ pub fn refuse_stage_wave(
     refuse_wave(func, st, subgroup_size, host_composes_waves(rec))
 }
 
+/// Prepare a narrow-subgroup stage, retaining the existing cheap path first.
+/// A multi-wave fallback is read-only and has no LDS communication:
+/// no console wave can wait for, or observe a write by, another console wave.
+/// Single-wave workgroups need no such scheduling restriction.
+pub fn prepare_stage_wave(
+    func: &ir::Func,
+    st: &mut structure::Structured,
+    subgroup_size: u32,
+    rec: &Record,
+) -> Result<(), SpirvError> {
+    let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
+        Ok(exchange) => {
+            st.exchange = exchange;
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    if func.wave32 || subgroup_size != 32 {
+        return Err(original);
+    }
+    let lanes = match &rec.data {
+        StageData::Compute(c) => c.group.iter().product(),
+        StageData::Mesh(m) => u32::from(m.group_lanes),
+        _ => return Err(original),
+    };
+    let unsafe_schedule = lanes > 64
+        && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let n = i.instr.name();
+            n.contains("store")
+                || n.contains("atomic")
+                || (i.instr.enc == gfx10::Enc::Ds && n != "ds_swizzle_b32")
+        });
+    // Floating point reductions do not have a proved reassociation here.
+    let float_reduce = st.masks.lanes.values().any(|u| {
+        matches!(
+            u,
+            structure::LaneUse::WaveOut {
+                op: structure::WaveOp::FAdd | structure::WaveOp::FMin | structure::WaveOp::FMax,
+                ..
+            }
+        )
+    });
+    // Reading a lane that was never launched has no value we can reproduce.
+    let absent_lane = lanes % 64 != 0
+        && st.masks.lanes.values().any(|u| match u {
+            structure::LaneUse::ReadLane { lane } => u32::from(*lane) >= lanes % 64,
+            structure::LaneUse::ReadHostLane | structure::LaneUse::WaveOut { .. } => true,
+            structure::LaneUse::Quad { .. } => lanes % 4 != 0,
+            _ => false,
+        });
+    let absent_copy = lanes % 64 != 0 && func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.instr.name() == "v_readlane_b32"
+            && matches!(st.masks.lanes.get(&i.instr.at), Some(structure::LaneUse::Copy))
+            && !matches!(i.srcs.get(1).and_then(|s| s.first()), Some(ir::Src::Const(c)) if c & 63 < lanes % 64)
+    });
+    let rank = st
+        .masks
+        .lanes
+        .values()
+        .any(|u| matches!(u, structure::LaneUse::Rank { .. }));
+    if unsafe_schedule
+        || float_reduce
+        || absent_lane
+        || absent_copy
+        || rank
+        || !structure::cooperative_masks_proved(func, st)
+    {
+        return Err(original);
+    }
+    structure::cooperate_waves(func, st);
+    // All console-indexed operations use workgroup memory in this mode.
+    st.exchange.extend(st.masks.lanes.keys().copied());
+    st.exchange.extend(
+        func.blocks
+            .iter()
+            .filter(|b| matches!(b.term, ir::Term::Branch { .. }))
+            .map(|b| b.at),
+    );
+    Ok(())
+}
+
 /// Translates one vertex, pixel, compute or mesh program to its entry point (`Vertex`,
 /// `Fragment`, `GLCompute`, `MeshEXT`). `targets` are the DXGI formats of the render targets (pixel only; float where
 /// missing). `subgroup_size` is the host's: see `refuse_wave`.
@@ -890,7 +971,7 @@ fn translate_stage_blend_on(
     let regs = EntryRegs::from_stage(rec);
     let func = ir::build(&code, gfx10::ENTRY, rec.wave32(), &regs).map_err(StageError::Ir)?;
     let mut st = structure::structure(&func).map_err(StageError::Structure)?;
-    st.exchange = refuse_stage_wave(&func, &st, subgroup_size, rec).map_err(StageError::Spirv)?;
+    prepare_stage_wave(&func, &mut st, subgroup_size, rec).map_err(StageError::Spirv)?;
     spirv::translate_io(&func, &st, &io, host).map_err(StageError::Spirv)
 }
 

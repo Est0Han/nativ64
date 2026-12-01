@@ -1127,3 +1127,38 @@ f6ff85bf	s_cbranch_scc1 65526
 00011ce200040380	buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256
 00201ce200040180	buffer_store_format_d16_xyzw v[4:5], v0, s[4:7], 0 idxen
 0001e7e900042380	tbuffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256
+9f00827d	[w64] v_cmp_lt_u32 vcc, 31, v0
+0502027e	v_mov_b32_e32 v1, s5
+060060d7000b0002	[w64] v_readlane_b32 s6, v0, s5
+070060d700010102	[w64] v_readlane_b32 s7, v0, 0
+080060d7003f0102	[w64] v_readlane_b32 s8, v0, 31
+090060d700410102	[w64] v_readlane_b32 s9, v0, 32
+0a0060d7007f0102	[w64] v_readlane_b32 s10, v0, 63
+c12584be	[w64] s_or_saveexec_b64 s[4:5], -1
+0003027e	v_mov_b32_e32 v1, v0
+ff03ffbe0000ffff	s_mov_b32 exec_hi, 0xffff0000
+c104febe	[w64] s_mov_b64 exec, -1
+060060d7013f0102	[w64] v_readlane_b32 s6, v1, 31
+070060d7017f0102	[w64] v_readlane_b32 s7, v1, 63
+0602067e	v_mov_b32_e32 v3, s6
+0706064a	v_add_nc_u32_e32 v3, s7, v3
+c103ffbe	s_mov_b32 exec_hi, -1
+0602024a	v_add_nc_u32_e32 v1, s6, v1
+0103087e	v_mov_b32_e32 v4, v1
+03030a7e	v_mov_b32_e32 v5, v3
+000034d800010000	ds_write_b32 v0, v1
+0010c8e001000080	buffer_atomic_add v0, v1, s[0:3], 0 offen
+0702027e	v_mov_b32_e32 v1, s7
+860120f4000000fa	s_buffer_load_dword s6, s[12:15], 0
+0402087e	v_mov_b32_e32 v4, s4
+05020a7e	v_mov_b32_e32 v5, s5
+83001034	v_lshlrev_b32 v8, 3, v0
+001074e008040380	buffer_store_dwordx2 v[4:5], v8, s[12:15], 0 offen
+6b0f84be	s_bcnt1_i32_b32 s4, vcc_hi
+6b0384be	s_mov_b32 s4, vcc_hi
+6a0385be	s_mov_b32 s5, vcc_lo
+041086be	[w64] s_bcnt1_i32_b64 s6, s[4:5]
+010087bf	s_cbranch_vccnz 1
+0502047e	v_mov_b32_e32 v2, s5
+6a8012bf	s_cmp_eq_u64 vcc, 0
+6a7e12bf	s_cmp_eq_u64 vcc, exec

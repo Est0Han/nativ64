@@ -1,0 +1,297 @@
+use super::*;
+
+/// The reference executes the ISA's scalar branch once for the whole console wave.
+/// The host implementation additionally keeps dormant console waves at every barrier.
+fn cooperative_program(lines: &[&str]) -> (Func, Structured, Structured) {
+    let (f, mut reference) = wave_ok(lines);
+    crate::shader::structure::cooperate_waves(&f, &mut reference);
+    reference.exchange.extend(f.blocks.iter().map(|b| b.at));
+    let mut cooperative = reference.clone();
+    cooperative.cooperative = true;
+    cooperative
+        .exchange
+        .extend(cooperative.masks.lanes.keys().copied());
+    (f, reference, cooperative)
+}
+
+#[test]
+fn cooperative_wave64_has_uniform_scalar_flow_and_bounded_console_storage() {
+    let lines = [
+        "[w64] v_cmp_lt_u32 vcc, 31, v0",
+        "[w64] s_and_saveexec_b64 s[2:3], vcc",
+        "s_cbranch_execz 2",
+        "[w64] v_readfirstlane_b32 s5, v0",
+        "v_mov_b32_e32 v1, s5",
+        "[w64] s_mov_b64 exec, s[2:3]",
+    ];
+    let (f, _, s) = cooperative_program(&lines);
+    assert!(s
+        .branches
+        .iter()
+        .flatten()
+        .all(|b| !matches!(b, BranchKind::Lane(_))));
+    assert!(s.guards.iter().flatten().any(|g| *g == Guard::Active));
+    for lanes in [1, 25, 32, 36, 64, 96, 128, 256, 1024] {
+        let p = translate_wave(&f, &s, lanes).unwrap();
+        validate(&p.words);
+        // No physical subgroup lane layout is used by this lowering.
+        let mut words = &p.words[5..];
+        let mut constants = HashMap::new();
+        let mut arrays = HashMap::new();
+        let mut pointers = HashMap::new();
+        let mut shared = 0;
+        while !words.is_empty() {
+            let op = words[0] & 0xffff;
+            assert!(!(333..=366).contains(&op));
+            match op {
+                43 => {
+                    constants.insert(words[2], words[3]);
+                }
+                28 => {
+                    arrays.insert(words[1], constants[&words[3]]);
+                }
+                32 if words[2] == 4 => {
+                    pointers.insert(words[1], words[3]);
+                }
+                59 if words[3] == 4 => {
+                    shared += arrays[&pointers[&words[1]]];
+                }
+                _ => {}
+            }
+            words = &words[(words[0] >> 16) as usize..];
+        }
+        assert_eq!(shared, lanes + 2); // 4 * lanes + 8 bytes, reused after retirement.
+    }
+}
+
+#[test]
+fn cooperative_wave64_operations_match_console_waves_on_a_device() {
+    if !super::gpu::enabled() {
+        return;
+    }
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = Gpu::new().unwrap();
+    let programs = [
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "s_cbranch_execz 2",
+            "[w64] v_readfirstlane_b32 s5, v0",
+            "v_mov_b32_e32 v1, s5",
+            "[w64] s_mov_b64 exec, s[2:3]",
+            "[w64] v_readfirstlane_b32 s6, v0",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "[w64] s_bcnt1_i32_b64 s4, vcc",
+            "[w64] s_ff1_i32_b64 s5, vcc",
+            "[w64] v_readlane_b32 s6, v0, s5",
+            "[w64] v_readlane_b32 s7, v0, 0",
+            "[w64] v_readlane_b32 s8, v0, 31",
+            "[w64] v_readlane_b32 s9, v0, 32",
+            "[w64] v_readlane_b32 s10, v0, 63",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "[w64] s_and_saveexec_b64 s[2:3], vcc",
+            "s_cselect_b32 s7, 1, 0",
+            "[w64] s_mov_b64 exec, s[2:3]",
+            "v_mov_b32_e32 v1, s7",
+        ],
+        LOOP_FIRST.to_vec(),
+        voted_loop(),
+        voted("s_cbranch_vccz 1"),
+        voted("s_cbranch_vccnz 1"),
+        vec![
+            "ds_swizzle_b32 v1, v0 offset:swizzle(QUAD_PERM,1,0,3,2)",
+            "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "[w64] s_ff1_i32_b64 s5, vcc",
+            "v_mov_b32_e32 v2, s5",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "s_cmp_eq_u64 vcc, 0",
+            "s_cselect_b32 s7, 1, 0",
+            "s_cmp_eq_u64 vcc, exec",
+            "s_cselect_b32 s6, 1, 0",
+        ],
+        cooperative_sum_section(),
+    ];
+    for (number, lines) in programs.iter().enumerate() {
+        let (f, reference, s) = cooperative_program(lines);
+        let operations: &[WaveOp] = if number + 1 == programs.len() {
+            &[
+                WaveOp::IAdd,
+                WaveOp::UMin,
+                WaveOp::UMax,
+                WaveOp::SMin,
+                WaveOp::SMax,
+                WaveOp::And,
+                WaveOp::Or,
+                WaveOp::Xor,
+            ]
+        } else {
+            &[WaveOp::IAdd]
+        };
+        for &operation in operations {
+            let (mut reference, mut s) = (reference.clone(), s.clone());
+            if number + 1 == programs.len() {
+                for use_ in reference
+                    .masks
+                    .lanes
+                    .values_mut()
+                    .chain(s.masks.lanes.values_mut())
+                {
+                    if let LaneUse::WaveOut { op, .. } = use_ {
+                        *op = operation;
+                    }
+                }
+            }
+            for lanes in [64, 128] {
+                let p = translate_wave(&f, &s, lanes).unwrap();
+                validate(&p.words);
+                let width = p.outputs.len();
+                let run = gpu
+                    .load(
+                        &p.words,
+                        p.inputs.len() * lanes as usize,
+                        width * lanes as usize,
+                    )
+                    .unwrap();
+                for first in [0, 17, 31, 32, 63, 64] {
+                    // Wave 0 has a possibly empty upper-only EXEC; wave 1 differs from it.
+                    let input = |l: u32| {
+                        if number + 1 == programs.len() {
+                            return vec![(
+                                V0,
+                                [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff, 7, 0x8000_0001]
+                                    [l as usize % 7],
+                            )];
+                        }
+                        vec![(
+                            V0,
+                            if l < 64 {
+                                if l >= first {
+                                    100 + l
+                                } else {
+                                    l % 4
+                                }
+                            } else {
+                                128 + l
+                            },
+                        )]
+                    };
+                    let mut ins = Vec::new();
+                    for lane in 0..lanes {
+                        let values = input(lane);
+                        ins.extend(
+                            p.inputs.iter().map(|r| {
+                                values.iter().find(|(k, _)| k == r).map_or(0, |(_, v)| *v)
+                            }),
+                        );
+                    }
+                    let got = run.go(&ins).unwrap();
+                    for base in (0..lanes).step_by(64) {
+                        let want = lock(&f, &reference, 64, 64, |l| input(base + l));
+                        for (l, output) in want.iter().enumerate() {
+                            for (k, key) in p.outputs.iter().enumerate() {
+                                let Some(&expected) = output.get(key) else {
+                                    continue;
+                                };
+                                // FirstSet is a host index in the old oracle; in wave64 it is
+                                // the console index, except its empty-mask value is explicit.
+                                assert_eq!(
+                                    got[(base as usize + l) * width + k],
+                                    expected,
+                                    "program {number}, {lanes} lanes, first {first}, lane {}, {}",
+                                    base as usize + l,
+                                    key.0
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn cooperative_sum_section() -> Vec<&'static str> {
+    vec![
+        "[w64] s_or_saveexec_b64 s[4:5], -1",
+        "v_mov_b32_e32 v1, v0",
+        "v_mov_b32_dpp v2, v1 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        "v_add_nc_u32_e32 v1, v1, v2",
+        "v_mov_b32_dpp v2, v1 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        "v_add_nc_u32_e32 v1, v1, v2",
+        "v_mov_b32_dpp v2, v1 row_shr:4 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        "v_add_nc_u32_e32 v1, v1, v2",
+        "v_mov_b32_dpp v2, v1 row_shr:8 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        "v_add_nc_u32_e32 v1, v1, v2",
+        "v_permlanex16_b32 v2, v1, -1, -1",
+        "s_mov_b32 exec_lo, 0xffff0000",
+        "s_mov_b32 exec_hi, 0xffff0000",
+        "v_add_nc_u32_e32 v1, v1, v2",
+        "[w64] s_mov_b64 exec, -1",
+        "[w64] v_readlane_b32 s6, v1, 31",
+        "[w64] v_readlane_b32 s7, v1, 63",
+        "v_mov_b32_e32 v3, s6",
+        "v_add_nc_u32_e32 v3, s7, v3",
+        "s_mov_b32 exec_lo, 0",
+        "s_mov_b32 exec_hi, -1",
+        "v_add_nc_u32_e32 v1, s6, v1",
+        "[w64] s_mov_b64 exec, s[4:5]",
+        "v_mov_b32_e32 v4, v1",
+        "v_mov_b32_e32 v5, v3",
+    ]
+}
+
+#[test]
+fn cooperative_wave64_reductions_and_scans_are_proved_from_isa_sections() {
+    let (f, _, s) = cooperative_program(&cooperative_sum_section());
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::IAdd,
+            scan: Scan::Reduce,
+            ..
+        }
+    )));
+    assert!(s.masks.lanes.values().any(|u| matches!(
+        u,
+        LaneUse::WaveOut {
+            op: WaveOp::IAdd,
+            scan: Scan::Inclusive,
+            ..
+        }
+    )));
+    validate(&translate_wave(&f, &s, 128).unwrap().words);
+}
+
+#[test]
+fn cooperative_wave64_requires_canonical_mask_words() {
+    for lines in [
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "s_bcnt1_i32_b32 s4, vcc_hi",
+        ],
+        vec![
+            "[w64] v_cmp_lt_u32 vcc, 31, v0",
+            "s_mov_b32 s4, vcc_hi",
+            "s_mov_b32 s5, vcc_lo",
+            "[w64] s_bcnt1_i32_b64 s6, s[4:5]",
+        ],
+    ] {
+        let f = func(&lines);
+        match structure(&f) {
+            Ok(s) => assert!(!crate::shader::structure::cooperative_masks_proved(&f, &s)),
+            Err(e) => assert!(matches!(
+                e,
+                crate::shader::structure::StructError::CrossLane(_)
+            )),
+        }
+    }
+}

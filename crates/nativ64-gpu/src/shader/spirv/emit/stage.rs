@@ -412,7 +412,13 @@ impl<'a> Tr<'a> {
 
     /// One dword per local invocation, bounded by the workgroup size and reused only
     /// after every reader retires. No subgroup lane ordering is assumed.
-    fn exchange_swizzle(&mut self, x: u32, index: u32, target: u32, active: Option<u32>) -> R<u32> {
+    pub(super) fn exchange_swizzle(
+        &mut self,
+        x: u32,
+        index: u32,
+        target: u32,
+        active: Option<u32>,
+    ) -> R<u32> {
         let lanes = match self.stage.as_ref().map(|s| s.io) {
             Some(StageIo::Compute(c)) => c.group.iter().product(),
             Some(StageIo::Mesh(m)) => m.group_lanes,

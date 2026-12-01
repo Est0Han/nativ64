@@ -11,6 +11,7 @@ use crate::fx::HashMap;
 use std::collections::BTreeMap;
 
 mod code_data;
+mod cooperative;
 mod mesh;
 mod resource;
 mod stage;
@@ -635,6 +636,8 @@ struct Tr<'a> {
     local_id: Option<u32>,
     /// The invocations of a wave probe (`translate_wave`); `None` for one lane or a stage.
     wave_lanes: Option<u32>,
+    /// Uniform console-wave scheduler, private to each participating invocation.
+    cooperative_wave: Option<u32>,
     extra_iface: Vec<u32>,
     /// Read-only native constant arrays, shared by loads of the same byte range.
     code_arrays: HashMap<(u32, u32), u32>,
@@ -817,6 +820,11 @@ fn build<'a>(
             });
         }
     }
+    let cooperative_wave = s.cooperative.then(|| {
+        let v = g.m.global_var(pu, StorageClass::Private, Some(zero));
+        iface.push(v);
+        v
+    });
     let mut t = Tr {
         f,
         s,
@@ -838,6 +846,7 @@ fn build<'a>(
         sg_id: None,
         local_id: None,
         wave_lanes: lanes,
+        cooperative_wave,
         extra_iface: Vec::new(),
         code_arrays: HashMap::default(),
     };
@@ -859,7 +868,11 @@ fn build<'a>(
     // a mesh program's own code is a function the entry point calls, so that the outputs are
     // written after every invocation has returned from it (uniform control flow)
     let mesh = matches!(t.stage.as_ref().map(|s| s.io()), Some(StageIo::Mesh(_)));
-    let code = if mesh { t.g.m.id() } else { main };
+    let code = if mesh || s.cooperative {
+        t.g.m.id()
+    } else {
+        main
+    };
     let mut words = inst(Op::Function, &[tv, code, 0, fnty]);
     words.extend(std::mem::take(&mut t.g.body));
     // the local variables go right after the entry label
@@ -868,12 +881,18 @@ fn build<'a>(
     words.splice(5 + lab_len..5 + lab_len, locals);
     words.extend(inst(Op::FunctionEnd, &[]));
     t.g.m.add_function(&words);
-    if mesh {
+    if mesh || s.cooperative {
         let lab = t.g.m.id();
         t.g.label(lab);
-        let call = t.g.op(Op::FunctionCall, tv, &[code]);
-        t.g.m.name(call, "ran");
-        t.mesh_epilogue()?;
+        if s.cooperative {
+            t.cooperative_calls(code, tv)?;
+        } else {
+            let call = t.g.op(Op::FunctionCall, tv, &[code]);
+            t.g.m.name(call, "ran");
+        }
+        if mesh {
+            t.mesh_epilogue()?;
+        }
         t.g.term(Op::Return, &[]);
         let mut words = inst(Op::Function, &[tv, main, 0, fnty]);
         words.extend(std::mem::take(&mut t.g.body));
@@ -1003,7 +1022,13 @@ impl Tr<'_> {
         })
     }
 
-    fn write(&mut self, reg: Reg, val: Val, o: Opd<Gen>) -> R<()> {
+    fn write(&mut self, reg: Reg, val: Val, mut o: Opd<Gen>) -> R<()> {
+        // SCC is one scalar bit, including when a mask ALU produced it. Resolve it
+        // before any scalar copy or phi can hide its mask provenance.
+        if self.s.cooperative && reg == Reg::Scc && self.s.masks.scc_of.contains_key(&val) {
+            let bit = self.mask_bit(&[o]);
+            o = Opd::B(self.cooperative_any(bit)?);
+        }
         let mask = self.s.masks.is_mask(val);
         let var = self.var(reg, mask)?;
         let x = match (o, mask) {
@@ -1038,6 +1063,28 @@ impl Tr<'_> {
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
+            // Multi-wave cooperation excludes all LDS and device-memory writes. These
+            // rendezvous carry no observable communication; outputs rendezvous in the
+            // mesh wrapper after every console wave has completed.
+            if self.s.cooperative && self.group_lanes()? > 64 && i.instr.name() == "s_barrier" {
+                continue;
+            }
+            if self.s.cooperative
+                && matches!(
+                    i.instr.enc,
+                    crate::shader::gfx10::Enc::Smem
+                        | crate::shader::gfx10::Enc::Mubuf
+                        | crate::shader::gfx10::Enc::Mtbuf
+                        | crate::shader::gfx10::Enc::Mimg
+                        | crate::shader::gfx10::Enc::Flat
+                        | crate::shader::gfx10::Enc::Ds
+                )
+            {
+                // Console lanes issue memory instructions together. A subgroup half must
+                // not read before the other half's preceding memory operation retires.
+                let (wg, semantics) = (self.g.k(2), self.g.k(0x948));
+                self.g.op0(Op::ControlBarrier, &[wg, wg, semantics]);
+            }
             if let Some(values) = self.code_load(i)? {
                 for ((reg, val), value) in i.dsts.iter().zip(values) {
                     self.write(*reg, *val, Opd::V(value))?;
@@ -1055,6 +1102,37 @@ impl Tr<'_> {
                 }));
             }
             let lane_use = self.s.masks.lanes.get(&i.instr.at).copied();
+            if self.s.cooperative
+                && i.instr.name() == "v_readfirstlane_b32"
+                && matches!(
+                    lane_use,
+                    Some(LaneUse::Copy | LaneUse::Waterfall | LaneUse::FirstLane)
+                )
+            {
+                let x = self.read(i.srcs[0][0])?;
+                let x = self.bits_of(x);
+                let pred = self.exec_pred(b, k, i)?;
+                let value = self.cooperative_first(x, pred)?;
+                let (reg, val) = i.dsts[0];
+                self.write(reg, val, Opd::V(value))?;
+                continue;
+            }
+            if self.s.cooperative
+                && i.instr.name() == "v_readlane_b32"
+                && matches!(
+                    lane_use,
+                    Some(LaneUse::Copy | LaneUse::ReadHostLane | LaneUse::ReadLane { .. })
+                )
+            {
+                let x = self.read(i.srcs[0][0])?;
+                let x = self.bits_of(x);
+                let lane = self.read(i.srcs[1][0])?;
+                let lane = self.bits_of(lane);
+                let value = self.cooperative_read(x, lane)?;
+                let (reg, val) = i.dsts[0];
+                self.write(reg, val, Opd::V(value))?;
+                continue;
+            }
             match lane_use {
                 // a spill slot is one scalar variable per lane used; EXEC does not gate it
                 Some(LaneUse::SlotWrite { vgpr, lane }) => {
@@ -1163,7 +1241,11 @@ impl Tr<'_> {
                 Some(LaneUse::WaveOut { op, scan, leaf }) => {
                     let tu = self.g.t_u32();
                     let x = self.g.load(tu, self.leaves[&leaf]);
-                    let r = self.g.group_op(op, scan, x);
+                    let r = if self.s.cooperative {
+                        self.cooperative_group(op, scan, x)?
+                    } else {
+                        self.g.group_op(op, scan, x)
+                    };
                     let (reg, val) = i.dsts[0];
                     self.write(reg, val, Opd::V(r))?;
                     continue;
@@ -1189,9 +1271,13 @@ impl Tr<'_> {
                 };
                 let value = if i.instr.name() == "ds_swizzle_b32" {
                     let active = self.exec_pred(b, k, i)?;
-                    self.ds_swizzle(x, i.instr.mem.offset as u16, active, false)?
+                    self.ds_swizzle(x, i.instr.mem.offset as u16, active, self.s.cooperative)?
                 } else {
-                    self.quad_perm(x, sel)
+                    if self.s.cooperative {
+                        self.cooperative_quad(x, sel)?
+                    } else {
+                        self.quad_perm(x, sel)
+                    }
                 };
                 let r = Opd::V(value);
                 if i.instr.dpp.is_some() {
@@ -1233,7 +1319,11 @@ impl Tr<'_> {
                     };
                     let old = self.read(old)?;
                     let old = self.bits_of(old);
-                    wave = Wave::Result(Opd::V(self.row_shift(x, old, amount, zero)?));
+                    wave = Wave::Result(Opd::V(if self.s.cooperative {
+                        self.cooperative_row(x, old, amount, zero)?
+                    } else {
+                        self.row_shift(x, old, amount, zero)?
+                    }));
                 }
                 Some(LaneUse::MaskDword) => {
                     let bit = self.mask_bit(&srcs[0]);
@@ -1243,14 +1333,28 @@ impl Tr<'_> {
                 Some(LaneUse::BallotCount | LaneUse::FirstSet | LaneUse::Rank { hi: false }) => {
                     let bit = self.mask_bit(&srcs[0]);
                     let bit = self.without_helpers(bit, &i.srcs[0]);
-                    let r = match lane_use {
-                        Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
-                        Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
-                        _ => {
-                            let (Some(x), rank) = (dword(&srcs, 1), self.g.ballot_rank(bit)) else {
-                                return bad("a mask count that does not start from a dword");
-                            };
-                            self.g.ibin(IBin::Add, rank, x)
+                    let r = if self.s.cooperative {
+                        let [lo, hi] = self.mask_words(i)?;
+                        match lane_use {
+                            Some(LaneUse::FirstSet) => self.first_mask_bit([lo, hi]),
+                            Some(LaneUse::BallotCount) => {
+                                let lo = self.g.iun(IUn::BitCount, lo);
+                                let hi = self.g.iun(IUn::BitCount, hi);
+                                self.g.ibin(IBin::Add, lo, hi)
+                            }
+                            _ => return bad("an unproved cooperative mask rank"),
+                        }
+                    } else {
+                        match lane_use {
+                            Some(LaneUse::BallotCount) => self.g.ballot_count(bit),
+                            Some(LaneUse::FirstSet) => self.g.ballot_first(bit),
+                            _ => {
+                                let (Some(x), rank) = (dword(&srcs, 1), self.g.ballot_rank(bit))
+                                else {
+                                    return bad("a mask count that does not start from a dword");
+                                };
+                                self.g.ibin(IBin::Add, rank, x)
+                            }
                         }
                     };
                     wave = Wave::Result(Opd::V(r));
@@ -1262,12 +1366,21 @@ impl Tr<'_> {
                     let same = if matches!(u, LaneUse::MaskZero { .. }) {
                         // the mask against zero: one operand is a mask, the other all zero
                         let bit = self.g.bor(a, b);
-                        let any = self.g.any(bit);
+                        let any = if self.s.cooperative {
+                            self.cooperative_any(bit)?
+                        } else {
+                            self.g.any(bit)
+                        };
                         self.g.bnot(any)
                     } else {
                         let ne = self.g.bxor(a, b);
-                        let e = self.g.bnot(ne);
-                        self.g.all(e)
+                        if self.s.cooperative {
+                            let any = self.cooperative_any(ne)?;
+                            self.g.bnot(any)
+                        } else {
+                            let e = self.g.bnot(ne);
+                            self.g.all(e)
+                        }
                     };
                     let flag = if eq { same } else { self.g.bnot(same) };
                     wave = Wave::Result(Opd::B(flag));
@@ -1327,7 +1440,17 @@ impl Tr<'_> {
             if res.len() != i.dsts.len() {
                 return bad("an instruction returned the wrong number of results");
             }
-            for ((reg, val), o) in i.dsts.iter().zip(res) {
+            for ((reg, val), mut o) in i.dsts.iter().zip(res) {
+                if self.s.cooperative
+                    && i.instr.enc == crate::shader::gfx10::Enc::Smem
+                    && i.instr.name().contains("load")
+                {
+                    // A console scalar load executes once, even when coherent memory
+                    // changes between the host halves' loads. Elect one complete result.
+                    let x = self.bits_of(o);
+                    let zero = self.g.k(0);
+                    o = Opd::V(self.cooperative_read(x, zero)?);
+                }
                 self.write(*reg, *val, o)?;
             }
         }
@@ -1379,6 +1502,19 @@ impl Tr<'_> {
     /// The lanes EXEC lets run vector instruction `k` of block `b`, as a boolean, when the
     /// instruction needs its guard.
     fn exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
+        let original = self.original_exec_pred(b, k, i)?;
+        if self.s.cooperative && i.imps.iter().any(|(r, _)| *r == Reg::ExecLo) {
+            let selected = self.selected_lane();
+            Ok(Some(match original {
+                Some(p) => self.g.band(p, selected),
+                None => selected,
+            }))
+        } else {
+            Ok(original)
+        }
+    }
+
+    fn original_exec_pred(&mut self, b: usize, k: usize, i: &Inst) -> R<Option<u32>> {
         if self.s.guards[b][k] != Guard::Active {
             return Ok(None);
         }
@@ -1524,7 +1660,11 @@ impl Tr<'_> {
             Some(v) => v,
             None => {
                 let width = if self.f.wave32 { 32 } else { 64 };
-                let count = self.g.k(2 * lanes.div_ceil(width));
+                let count = self.g.k(if self.s.cooperative {
+                    2
+                } else {
+                    2 * lanes.div_ceil(width)
+                });
                 let arr = self.g.m.fresh_array(tu, count);
                 let ptr = self.g.t_ptr(StorageClass::Workgroup, arr);
                 let v = self.g.m.global_var(ptr, StorageClass::Workgroup, None);
@@ -1550,7 +1690,11 @@ impl Tr<'_> {
         );
         let wave_shift = if self.f.wave32 { five } else { six };
         let wave = self.g.ibin(IBin::Shr, index, wave_shift);
-        let base = self.g.ibin(IBin::Shl, wave, one);
+        let base = if self.s.cooperative {
+            zero
+        } else {
+            self.g.ibin(IBin::Shl, wave, one)
+        };
         let upper = self.g.ibin(IBin::Add, base, one);
         let ptr = self.g.t_ptr(StorageClass::Workgroup, tu);
         let low_at = self.g.op(Op::AccessChain, ptr, &[array, base]);
@@ -1566,7 +1710,11 @@ impl Tr<'_> {
         let high_half = self.g.bnot(low_half);
         let low_bit = self.g.band(low_half, bits[0]);
         let high_bit = self.g.band(high_half, bits[1]);
-        let bit = self.g.bor(low_bit, high_bit);
+        let mut bit = self.g.bor(low_bit, high_bit);
+        if self.s.cooperative {
+            let selected = self.selected_lane();
+            bit = self.g.band(bit, selected);
+        }
         let value = self.g.ibin(IBin::Shl, one, lane);
         let value = self.g.select(bit, value, zero);
         let slot = self.g.select(low_half, base, upper);
@@ -1574,7 +1722,11 @@ impl Tr<'_> {
         // Lane zero initializes both words, including an unlaunched upper half.
         let mask63 = self.g.k(if self.f.wave32 { 31 } else { 63 });
         let console_lane = self.g.ibin(IBin::And, index, mask63);
-        let leader = self.g.icmp(ICmp::Eq, console_lane, zero);
+        let mut leader = self.g.icmp(ICmp::Eq, console_lane, zero);
+        if self.s.cooperative {
+            let selected = self.selected_lane();
+            leader = self.g.band(leader, selected);
+        }
         let (wg, semantics) = (self.g.k(2), self.g.k(0x108));
         self.guarded(Some(leader), |t| {
             t.g.store(low_at, zero);
@@ -1595,6 +1747,9 @@ impl Tr<'_> {
     /// `LocalInvocationIndex % 64`, so nothing depends on how the host forms its subgroups.
     /// The whole workgroup must get here (`structure::wave_exchanges`).
     fn wave_first_lane(&mut self, x: u32, pred: Option<u32>) -> R<u32> {
+        if self.s.cooperative {
+            return self.cooperative_first(x, pred);
+        }
         let lanes = match self.stage.as_ref().map(|s| s.io()) {
             Some(StageIo::Compute(c)) => c.group.iter().product(),
             Some(StageIo::Mesh(m)) => m.group_lanes,
@@ -1682,6 +1837,13 @@ impl Tr<'_> {
                     self.g.op(Op::INotEqual, tb, &[v, z])
                 }
             };
+            if self.s.cooperative {
+                for &v in &t.vals[1..] {
+                    let operand = self.read(Src::Val(v))?;
+                    let next = self.mask_bit(&[operand]);
+                    bit = self.g.bor(bit, next);
+                }
+            }
             if matches!(k, BranchKind::Wave(_)) {
                 // the wave goes in when any lane does
                 bit = if self.s.exchange.contains(&self.f.blocks[b].at) {
@@ -1895,7 +2057,12 @@ impl Tr<'_> {
             }
             Node::Return => {
                 if self.stage.is_none() {
-                    self.write_outputs()?;
+                    if self.s.cooperative {
+                        let selected = self.selected_lane();
+                        self.guarded(Some(selected), |t| t.write_outputs())?;
+                    } else {
+                        self.write_outputs()?;
+                    }
                 }
                 self.g.term(Op::Return, &[]);
                 Ok(())

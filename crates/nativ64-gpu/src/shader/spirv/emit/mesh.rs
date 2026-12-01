@@ -111,7 +111,11 @@ impl<'a> Tr<'a> {
         let i = self.load_builtin(BuiltIn::LocalInvocationIndex, tu);
         let wave = if self.f.wave32 { 5 } else { 6 };
         let (down, up) = (self.g.k(wave), self.g.k(WAVE_ID_SHIFT));
-        let w = self.g.op(Op::ShiftRightLogical, tu, &[i, down]);
+        let w = if self.s.cooperative {
+            self.g.load(tu, self.cooperative_wave.unwrap())
+        } else {
+            self.g.op(Op::ShiftRightLogical, tu, &[i, down])
+        };
         self.g.op(Op::ShiftLeftLogical, tu, &[w, up])
     }
 
@@ -158,7 +162,17 @@ impl<'a> Tr<'a> {
         };
         let m0 = self.bits_of(m0);
         let var = self.mesh_alloc();
-        self.g.store(var, m0);
+        if self.s.cooperative {
+            let index = self.console_index();
+            let base = self.selected_base();
+            let leader = self.g.icmp(super::ICmp::Eq, index, base);
+            self.guarded(Some(leader), |t| {
+                t.g.store(var, m0);
+                Ok(())
+            })?;
+        } else {
+            self.g.store(var, m0);
+        }
         Ok(())
     }
 

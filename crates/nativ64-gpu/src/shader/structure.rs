@@ -1321,6 +1321,8 @@ pub struct Structured {
     /// go through workgroup memory, the host subgroup being half the wave (`io::refuse_wave`
     /// fills it). All invocations must reach the same dynamic instances of their barriers.
     pub exchange: HashSet<usize>,
+    /// Execute one console wave at a time with the entire workgroup cooperating.
+    pub cooperative: bool,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1357,8 +1359,47 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         demotes,
         tree,
         exchange: HashSet::default(),
+        cooperative: false,
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Restore the ISA's wave-wide scalar control flow. Every invocation participates in
+/// exchanges, including the dormant console waves. The stage gate proves that running
+/// console waves successively cannot reorder inter-wave communication.
+pub fn cooperate_waves(f: &Func, s: &mut Structured) {
+    for branch in &mut s.branches {
+        if let Some(BranchKind::Lane(t)) = branch {
+            *branch = Some(BranchKind::Wave(t.clone()));
+        }
+    }
+    s.guards = guards(f, &s.masks, &s.branches);
+    s.cooperative = true;
+}
+
+/// Whole-mask scalar consumers must retain the console's low/high dword provenance.
+/// A half-word vote or a relocated mask is not interchangeable with a wave-wide vote.
+pub fn cooperative_masks_proved(f: &Func, s: &Structured) -> bool {
+    f.blocks.iter().flat_map(|b| &b.insts).all(|i| {
+        if i.dsts.iter().any(|(r, v)| {
+            *r == Reg::Scc && s.masks.scc_of.get(v).is_some_and(|words| words.len() != 2)
+        }) {
+            return false;
+        }
+        match s.masks.lanes.get(&i.instr.at) {
+            Some(LaneUse::BallotCount | LaneUse::FirstSet) => {
+                i.srcs[0].len() == 2 && uniform::canonical_mask_at(f, &s.masks, i, 0)
+            }
+            Some(LaneUse::MaskZero { .. } | LaneUse::MasksEqual { .. }) => {
+                i.srcs.iter().enumerate().all(|(k, words)| {
+                    words.len() == 2
+                        && (words.iter().all(|x| *x == Src::Const(0))
+                            || uniform::canonical_mask_at(f, &s.masks, i, k))
+                })
+            }
+            _ => true,
+        }
+    })
+}

@@ -190,15 +190,22 @@ fn mask_half(f: &Func, m: &Masks, v: Val, seen: &mut HashSet<Val>) -> Option<u8>
 
 /// Every mask dword still denotes its original console half; zero dwords are allowed.
 fn canonical_mask(f: &Func, m: &Masks, inst: &Inst) -> bool {
-    mask_operand(m, inst, 0)
-        && inst.srcs[0].iter().enumerate().all(|(k, src)| match src {
-            Src::Const(0) => true,
-            Src::Val(v) => {
-                m.uniform.get(v) == Some(&None)
-                    || mask_half(f, m, *v, &mut HashSet::default()) == Some(k as u8)
-            }
-            _ => false,
-        })
+    canonical_mask_at(f, m, inst, 0)
+}
+
+pub(super) fn canonical_mask_at(f: &Func, m: &Masks, inst: &Inst, operand: usize) -> bool {
+    mask_operand(m, inst, operand)
+        && inst.srcs[operand]
+            .iter()
+            .enumerate()
+            .all(|(k, src)| match src {
+                Src::Const(0) => true,
+                Src::Val(v) => {
+                    m.uniform.get(v) == Some(&None)
+                        || mask_half(f, m, *v, &mut HashSet::default()) == Some(k as u8)
+                }
+                _ => false,
+            })
 }
 
 /// Explain why a mask-data consumer was not accepted, without weakening the proof.

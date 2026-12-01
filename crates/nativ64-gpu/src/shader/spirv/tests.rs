@@ -1,3 +1,5 @@
+mod cooperative;
+
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -595,7 +597,8 @@ fn interp_wave(
                             LaneUse::Rank { hi: true } => vals[n],
                             _ => {
                                 // the lane operand is a host lane of the group
-                                let lane = src(&sts[n], 1)? as usize;
+                                let lane =
+                                    src(&sts[n], 1)? as usize & if f.wave32 { 31 } else { 63 };
                                 vals[g0 + lane]
                             }
                         });
@@ -607,6 +610,20 @@ fn interp_wave(
                 _ => {
                     for st in &mut sts {
                         lane_inst(f, s, at, st, None)?;
+                    }
+                }
+            }
+            // ISA SCC is a wave scalar even when its producer is a mask operation.
+            if s.cooperative {
+                for &(reg, val) in &i.dsts {
+                    if reg == Reg::Scc && s.masks.scc_of.contains_key(&val) {
+                        for group in sts.chunks_mut(64) {
+                            let any = group.iter().any(|st| nonzero(st.env[&val]));
+                            for st in group {
+                                st.env.insert(val, Opd::V(u32::from(any)));
+                                st.out.insert((reg, false), u32::from(any));
+                            }
+                        }
                     }
                 }
             }
@@ -3389,6 +3406,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 // Stage entry points (chunk 8): synthetic VS and PS blobs, never game bytes
 
 pub(crate) mod stage {
+    mod cooperative;
     use super::super::gpu::StageImage;
     use super::*;
     use crate::shader::container::tests::{container, dxil, sig};
