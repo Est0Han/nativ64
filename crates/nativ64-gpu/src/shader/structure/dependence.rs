@@ -165,6 +165,68 @@ fn full_values(f: &Func) -> Vec<bool> {
     }
 }
 
+/// Whether an instruction combines lane-mask bits (a bitwise scalar operation, a select
+/// between two masks): its result bit n is made of the operands' bit n alone.
+fn bitwise_mask_op(i: &Inst) -> bool {
+    let n = i.instr.name();
+    matches!(i.instr.enc, Enc::Sop1 | Enc::Sop2)
+        && [
+            "s_mov_b",
+            "s_and_",
+            "s_or_",
+            "s_xor_",
+            "s_not_",
+            "s_nand_",
+            "s_nor_",
+            "s_xnor_",
+            "s_andn2_",
+            "s_orn2_",
+            "s_cselect_",
+        ]
+        .iter()
+        .any(|p| n.starts_with(p))
+}
+
+/// The values whose every bit is the same in every lane of every wave: the entry EXEC, 0 and
+/// -1, and bitwise combinations and phis of them. A uniform SGPR is not one: the 64-bit value
+/// is the same in every lane, but its bit n is not. Used as a lane mask (`s_and vcc, exec,
+/// s[2:3]`, the mask of a `v_cndmask`) it hands each lane its own bit.
+fn lane_equal_values(f: &Func, s: &Structured) -> Vec<bool> {
+    let mut le = vec![false; f.vals.len()];
+    loop {
+        let mut changed = false;
+        let ok = |le: &[bool], a: &Src| match a {
+            Src::Const(c) => *c == 0 || *c == u32::MAX,
+            Src::Val(v) => le[v.0 as usize] || s.masks.is_mask(*v),
+            Src::Undef => true,
+            _ => false,
+        };
+        for (n, info) in f.vals.iter().enumerate() {
+            if le[n] {
+                continue;
+            }
+            let now = match info.def {
+                ValDef::Arg => matches!(info.reg, Reg::ExecLo | Reg::ExecHi),
+                ValDef::Phi { block, index } => {
+                    let args = &f.blocks[block].phis[index].args;
+                    !args.is_empty() && args.iter().all(|(_, a)| ok(&le, a))
+                }
+                ValDef::Inst { block, index } => {
+                    let i = &f.blocks[block].insts[index];
+                    bitwise_mask_op(i) && i.srcs.iter().flatten().all(|a| ok(&le, a))
+                }
+            };
+            if now {
+                le[n] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return le;
+        }
+    }
+}
+
 /// Blocks reached in workgroup-uniform control flow, including loop iterations. Wave-uniform
 /// SGPRs and subgroup votes are insufficient: different console waves can skip a barrier or
 /// run it a different number of times. Only constant-derived scalar ALU is proved here.
@@ -181,8 +243,16 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
     let mut divergent = vec![false; f.blocks.len()];
     let lds_clean = super::uniform::clean_lds_reads(f);
     let full = full_values(f);
+    let lane_eq = lane_equal_values(f, s);
     loop {
         let mut changed = false;
+        // What may feed a lane mask: 0, -1, or a lane mask / lane-equal value (a bit of an
+        // arbitrary uniform scalar differs from lane to lane).
+        let mask_source = |a: &Src| match a {
+            Src::Val(v) => lane_eq[v.0 as usize] || s.masks.is_mask(*v),
+            Src::Const(c) => *c == 0 || *c == u32::MAX,
+            _ => false,
+        };
         let uniform = |src: &Src, values: &[bool]| match src {
             Src::Const(_) => true,
             Src::Val(v) => values[v.0 as usize],
@@ -203,8 +273,7 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                     phis[block]
                         && f.blocks[block].phis[index].args.iter().all(|(_, a)| {
                             uniform(a, &values)
-                                && (!s.masks.is_mask(Val(n as u32))
-                                    || !matches!(a, Src::Const(c) if *c != 0 && *c != u32::MAX))
+                                && (!s.masks.is_mask(Val(n as u32)) || mask_source(a))
                         })
                 }
                 ValDef::Inst { block, index } => {
@@ -258,9 +327,12 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                         ]
                         .iter()
                         .any(|p| name.starts_with(p));
+                    // the mask operand of a select or carry: explicit (last source) or VCC
                     let lane_const = takes_lane_mask(name)
-                        && matches!(i.srcs.last().and_then(|d| d.first()),
-                            Some(Src::Const(c)) if *c != 0 && *c != u32::MAX);
+                        && (i.srcs.last().is_some_and(|d| !d.iter().all(&mask_source))
+                            || i.imps.iter().any(|(r, a)| {
+                                matches!(r, Reg::VccLo | Reg::VccHi) && !mask_source(a)
+                            }));
                     let vector_alu = matches!(
                         i.instr.enc,
                         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
@@ -268,11 +340,27 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                         && !lane_const;
                     let lds_read =
                         lds_clean.contains(&(block, index)) || super::uniform::is_sampled_load(i);
-                    let mask = i.dsts.iter().any(|(_, v)| s.masks.is_mask(*v));
-                    // the old value of a written VGPR is only read by the lanes EXEC leaves out
-                    let all_lanes = i.imps.iter().any(|(r, a)| {
-                        matches!(r, Reg::ExecLo) && matches!(a, Src::Val(v) if full[v.0 as usize])
-                    });
+                    // A scalar operation writing a lane mask (VCC / EXEC, or a bitwise one on 64
+                    // bits) combines its operands' bit n; so does any operation whose result is a
+                    // mask, except a compare, whose bit n is that of the lane's own operands.
+                    let mask_scalar = scalar_alu
+                        && (i.dsts.iter().any(|(r, v)| {
+                            s.masks.is_mask(*v)
+                                || matches!(r, Reg::VccLo | Reg::VccHi | Reg::ExecLo | Reg::ExecHi)
+                        }) || (name.ends_with("_b64")
+                            && (bitwise_mask_op(i) || name.starts_with("s_bfm_"))));
+                    let mask = mask_scalar || i.dsts.iter().any(|(_, v)| s.masks.is_mask(*v));
+                    // the old value of a written VGPR is only read by the lanes EXEC leaves out:
+                    // every EXEC dword it is masked by must hold the whole wave
+                    let all_lanes = {
+                        let mut execs = i
+                            .imps
+                            .iter()
+                            .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+                            .peekable();
+                        execs.peek().is_some()
+                            && execs.all(|(_, a)| matches!(a, Src::Val(v) if full[v.0 as usize]))
+                    };
                     let old_ok = |r: &Reg, a: &Src, values: &[bool]| {
                         matches!(r, Reg::V(_)) && (all_lanes || matches!(a, Src::Undef))
                             || uniform(a, values)
@@ -296,9 +384,13 @@ pub fn workgroup_flow(f: &Func, s: &Structured) -> Vec<bool> {
                         } else {
                             i.srcs.iter().flatten().all(|a| {
                                 uniform(a, &values)
-                                    // A constant mask's bits can differ across its lanes.
-                                    && (!mask
-                                        || !matches!(a, Src::Const(c) if *c != 0 && *c != u32::MAX))
+                                    // A constant or scalar mask's bits can differ across its lanes.
+                                    && if mask_scalar {
+                                        mask_source(a)
+                                    } else {
+                                        !mask
+                                            || !matches!(a, Src::Const(c) if *c != 0 && *c != u32::MAX)
+                                    }
                             }) && i.imps.iter().all(|(r, a)| {
                                 old_ok(r, a, &values)
                                     && (!mask

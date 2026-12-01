@@ -802,20 +802,28 @@ a compute program's user SGPRs and thread-group ids (`Structured::uniform_sgprs`
 `prepare_stage_wave`; mesh sets none), scalar ALU and `s_load`/`s_buffer_load` of such values,
 vector ALU and compares of such values under an EXEC that is itself uniform (the old value of
 a destination is read only by lanes EXEC leaves out, so it is ignored under an all-lanes
-EXEC: the entry one, its copies, restores and phis), `v_readfirstlane` already proved a copy,
+EXEC: the entry one, its copies, restores and phis; every EXEC dword the instruction reads,
+high half included, must be such a value), `v_readfirstlane` already proved a copy,
 derivative-free samples/gathers of such operands (a sampled image is read-only during a
 dispatch) and *barrier-ordered LDS reads* (below). Subgroup votes and other first-lane results
-are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
-remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
+are not assumed workgroup-uniform. A lane mask is a different matter: the 64-bit value of
+a uniform SGPR pair is the same everywhere but its bit n is the bit of lane n, so a mask
+built from one (`s_and_b64 vcc, exec, s[2:3]`, `s_bfm_b64 vcc, s2, 0`, the mask operand of a
+`v_cndmask`) is not uniform. A scalar operation that writes VCC/EXEC or combines masks, and
+the mask operand of a select or carry, accept only 0, -1, EXEC, lane masks proved uniform and
+bitwise combinations or phis of those (`lane_equal_values`). Unconditional blocks and
+reconverged joins remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
 with a backedge to the program entry has no induction preheader and stays refused. An
 unproved exchange names the operation, offset and missing workgroup-uniform control flow.
 
 **Barrier-ordered LDS reads** (`uniform::clean_lds_reads`). A `ds_read*` at an address every
 lane holds gives one value per instruction on the console. On subgroups of 32 the halves read
 separately, so the value is taken as uniform only when no LDS write or atomic can precede the
-read since the last `s_barrier` (or the entry) on any path; a write in the same barrier
-interval keeps the read per-lane. A program free of races between barriers cannot change the
-address under the halves otherwise. This turns the `v_readfirstlane` of such a value into a
+read since the last `s_barrier` (or the entry) on any path **and none is reachable after it
+before the next barrier**: a console wave reads then writes in program order without a race,
+but the half that runs second reads what the first wrote. A write in the same barrier
+interval, before or after, keeps the read per-lane. A program free of races between barriers
+cannot change the address under the halves otherwise. This turns the `v_readfirstlane` of such a value into a
 copy, so it needs no exchange and may sit in divergent flow.
 
 **Barrier under a lane-wise branch.** `s_barrier` was refused under any `Lane` branch, even

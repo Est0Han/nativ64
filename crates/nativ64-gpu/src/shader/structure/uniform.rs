@@ -564,12 +564,14 @@ fn is_store(inst: &Inst) -> bool {
     ) && (n.contains("store") || n.contains("atomic") || n.starts_with("image_store"))
 }
 
-/// The workgroup-memory reads that no write of the program can reach between the last
-/// `s_barrier` (or the entry) and the read, on any path: a console wave reads all its lanes in
-/// one instruction, so a read of one address gives every lane one value. On a host that splits
-/// the wave, the halves read separately; nothing may write the address in between. A program
-/// that is free of races between barriers has no such write unless a write precedes the read
-/// in the same barrier interval, which the walk treats as dirtying every read after it.
+/// The workgroup-memory reads that no write of the program can reach, between the last
+/// `s_barrier` (or the entry) and the read, nor between the read and the next barrier, on any
+/// path: a console wave reads all its lanes in one instruction, so a read of one address gives
+/// every lane one value. On a host that splits the wave, the halves read separately; nothing
+/// may write the address in between, neither before the read (a half that ran earlier) nor
+/// after it in program order (a half that runs later reads what the first wrote). A program
+/// that is free of races between barriers has no such write unless one shares the barrier
+/// interval with the read, which the walks treat as dirtying it.
 pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
     let is_read = |i: &Inst| i.instr.enc == Enc::Ds && i.instr.name().starts_with("ds_read");
     // other DS instructions neither touch the memory (swizzles and permutes move registers)
@@ -604,15 +606,49 @@ pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
             break;
         }
     }
+    // Backward: is an LDS write reachable from the start of block b before a barrier? A
+    // console wave reads then writes the address in program order, but a host half that runs
+    // later reads what the half before it wrote.
+    let mut write_in = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in f.blocks.iter().enumerate().rev() {
+            let mut ahead = blk.succs().iter().any(|&s| write_in[s]);
+            for i in blk.insts.iter().rev() {
+                if barrier(i) {
+                    ahead = false;
+                } else if writes(i) {
+                    ahead = true;
+                }
+            }
+            if ahead && !write_in[b] {
+                write_in[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut clean = HashSet::default();
     for (b, blk) in f.blocks.iter().enumerate() {
         let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
+        let mut ahead = vec![false; blk.insts.len()];
+        let mut w = blk.succs().iter().any(|&s| write_in[s]);
+        for (k, i) in blk.insts.iter().enumerate().rev() {
+            ahead[k] = w;
+            if barrier(i) {
+                w = false;
+            } else if writes(i) {
+                w = true;
+            }
+        }
         for (k, i) in blk.insts.iter().enumerate() {
             if barrier(i) {
                 dirty = false;
             } else if writes(i) {
                 dirty = true;
-            } else if is_read(i) && !dirty {
+            } else if is_read(i) && !dirty && !ahead[k] {
                 clean.insert((b, k));
             }
         }

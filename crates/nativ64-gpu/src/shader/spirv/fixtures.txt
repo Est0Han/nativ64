@@ -1361,3 +1361,10 @@ ff0404367f000000	v_and_b32 v2, 127, v2
 7e08ea87	[w64] s_and_b64 vcc, exec, s[8:9]
 6a248abe	[w64] s_and_saveexec_b64 s[10:11], vcc
 060088bf	s_cbranch_execz 6
+05050a7e	[w64] v_readfirstlane_b32 s5, v5
+0000d8d806000005	ds_read_b32 v5, v6
+000034d806040000	ds_write_b32 v6, v4
+000134d806070000	ds_write_b32 v6, v7 offset:256
+058006bf	s_cmp_eq_u32 s5, 0
+8106084a	v_add_nc_u32 v4, 1, v3
+810a0e4a	v_add_nc_u32 v7, 1, v5

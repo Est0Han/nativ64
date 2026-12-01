@@ -434,3 +434,82 @@ fn readfirstlane_of_a_uniform_value_is_a_copy() {
     assert!(type_masks(&f).cross_lane.is_empty());
     assert!(structure(&f).is_ok());
 }
+
+/// Whether `workgroup_flow` proves the block holding the `s_barrier` reached by every
+/// invocation, SGPR s2/s3 being user data (the same value in every invocation).
+fn barrier_in_flow(words: &[u32], wave32: bool) -> bool {
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let regs = EntryRegs::new().with_sgprs(0..16).with_vgprs(0..8);
+    let f = build(&code, 0, wave32, &regs).unwrap();
+    let mut s = structure_with(&f, true).unwrap();
+    s.uniform_sgprs = (0..16).collect();
+    let flow = workgroup_flow(&f, &s);
+    let b = f
+        .blocks
+        .iter()
+        .position(|b| b.insts.iter().any(|i| i.instr.name() == "s_barrier"))
+        .unwrap();
+    flow[b]
+}
+
+#[test]
+fn a_lane_mask_built_from_a_uniform_scalar_is_not_workgroup_uniform() {
+    // The 64-bit value of s[2:3] is the same in every invocation, but bit n of it is the bit
+    // of lane n: `vccz` on it differs between waves (a branch over `s_barrier`).
+    const SKIP: u32 = 0xbf860001; // s_cbranch_vccz +1
+    const BARRIER_END: [u32; 2] = [0xbf8a0000, 0xbf810000];
+    let w32: [(&str, Vec<u32>, bool); 4] = [
+        // s_mov vcc_hi, 0; s_and_b32 vcc_lo, exec_lo, s2
+        ("and", vec![0xbeeb0380, 0x876a027e], false),
+        // s_mov vcc_hi, 0; s_bfm_b32 vcc_lo, s2, 0
+        ("bfm", vec![0xbeeb0380, 0x926a8002], false),
+        // s_mov vcc_hi, 0; v_cndmask_b32 v8, 0, 1, s2; v_cmp_ne_u32 vcc_lo, 0, v8
+        (
+            "cndmask",
+            vec![0xbeeb0380, 0xd5010008, 0x00090280, 0x7d8a1080],
+            false,
+        ),
+        // the same test on `s_cselect_b32 s8, exec_lo, 0` after `s_cmp_eq_u32 s2, 0`
+        (
+            "cselect",
+            vec![0xbeeb0380, 0xbf068002, 0x8508807e, 0x876a087e],
+            true,
+        ),
+    ];
+    for (name, head, want) in w32 {
+        let mut words = head;
+        words.push(SKIP);
+        words.extend(BARRIER_END);
+        assert_eq!(barrier_in_flow(&words, true), want, "wave32 {name}");
+    }
+    let w64: [(&str, Vec<u32>, bool); 2] = [
+        // s_and_b64 vcc, exec, s[2:3]
+        ("and", vec![0x87ea027e], false),
+        // s_bfm_b64 vcc, s2, 0
+        ("bfm", vec![0x92ea8002], false),
+    ];
+    for (name, head, want) in w64 {
+        let mut words = head;
+        words.push(SKIP);
+        words.extend(BARRIER_END);
+        assert_eq!(barrier_in_flow(&words, false), want, "wave64 {name}");
+    }
+}
+
+#[test]
+fn a_vector_value_written_under_a_partial_exec_hi_is_not_workgroup_uniform() {
+    const SKIP: u32 = 0xbf860001;
+    const BARRIER_END: [u32; 2] = [0xbf8a0000, 0xbf810000];
+    // v_mov v9, 5; v_mov v8, v0; [s_mov_b32 exec_hi, 0;] v_mov v8, 5; [s_mov_b64 exec, -1;]
+    // v_cmp_eq_u32 vcc, v9, v8: lanes 32.. keep their lane id when EXEC's high half is empty.
+    let mut partial = vec![
+        0x7e120285, 0x7e100300, 0xbeff0380, 0x7e100285, 0xbefe04c1, 0x7d841109,
+    ];
+    let mut whole = vec![0x7e120285, 0x7e100300, 0x7e100285, 0x7d841109];
+    for words in [&mut partial, &mut whole] {
+        words.push(SKIP);
+        words.extend(BARRIER_END);
+    }
+    assert!(!barrier_in_flow(&partial, false));
+    assert!(barrier_in_flow(&whole, false));
+}

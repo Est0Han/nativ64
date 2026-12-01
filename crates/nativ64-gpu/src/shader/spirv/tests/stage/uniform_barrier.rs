@@ -134,3 +134,53 @@ fn barrier_under_a_branch_on_the_lane_is_refused() {
     let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
     assert!(format!("{e:?}").contains("s_barrier"), "{e:?}");
 }
+
+#[test]
+fn first_lane_of_an_lds_read_that_a_later_write_can_reach_keeps_its_exchange() {
+    // One console wave reads slot 0 and then writes it, in program order: all 64 lanes read the
+    // old value. A host half that runs after the other would read the new one, so the read is
+    // not a copy and the exchange keeps the console value.
+    let mut lines = CS_BUFFER.to_vec();
+    lines.extend([
+        "v_lshlrev_b32 v1, 2, v0",
+        "v_add_nc_u32 v2, 100, v0",
+        "ds_write_b32 v1, v2",
+        "s_waitcnt lgkmcnt(0)",
+        "s_barrier",
+        "v_mov_b32 v6, 0",
+        "ds_read_b32 v3, v6",
+        "s_waitcnt lgkmcnt(0)",
+        "v_add_nc_u32 v4, 1, v3",
+        "ds_write_b32 v6, v4",
+        "[w64] v_readfirstlane_b32 s5, v3",
+        "v_mov_b32 v4, s5",
+        "buffer_store_dword v4, v1, s[12:15], 0 offen",
+    ]);
+    let mut c = CsSpec::new(4 << 1, [64, 1, 1]);
+    c.lds = 1024;
+    let p = cs_blob(&lines, &c);
+    let t = io::translate_stage(&p, &[], None, 32).unwrap();
+    validate(&t.words);
+    let Some(g) = device() else { return };
+    let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 64).unwrap();
+    assert!(out.iter().all(|&v| v == 100), "{out:?}");
+}
+
+#[test]
+fn barrier_under_a_branch_on_an_lds_read_a_later_write_can_reach_is_refused() {
+    let p = barrier_in_branch(&[
+        "s_barrier",
+        "v_mov_b32 v6, 0",
+        "ds_read_b32 v5, v6",
+        "s_waitcnt lgkmcnt(0)",
+        "v_add_nc_u32 v7, 1, v5",
+        "ds_write_b32 v6, v7 offset:256",
+        "[w64] v_readfirstlane_b32 s5, v5",
+        "s_cmp_eq_u32 s5, 0",
+        "[w64] s_cselect_b64 s[8:9], exec, 0",
+        "[w64] s_and_b64 vcc, exec, s[8:9]",
+    ]);
+    let e = io::translate_stage(&p, &[], None, 32).unwrap_err();
+    assert!(format!("{e:?}").contains("s_barrier"), "{e:?}");
+}
