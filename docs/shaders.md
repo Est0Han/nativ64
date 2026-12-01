@@ -1733,7 +1733,16 @@ it says otherwise.
    stores use the existing device-address path; subword and 10:10:10:2 writes use a
    relaxed device-scope compare-exchange loop to preserve neighboring components even
    when different invocations update the same dword. Bounds and EXEC guard each write.
-   Other format-store widths and d16 stores remain refused.
+   Other format-store widths remain refused. `buffer_store_format_d16_xyzw` and
+   its MTBUF form unpack x/y and z/w from two VGPRs before this same conversion:
+   zero extension for UINT, sign extension for SINT, exact f16-to-f32 widening
+   otherwise. Normalized d16 stores multiply the half significand by the integer
+   maximum and round the integer quotient/remainder once. An intermediate f32
+   multiply gives incorrect false ties, e.g. half 0x3801 times 65535. Selection
+   happens on the widened values. The d16 store checks the
+   complete encoded element before writing (RDNA2 8.1.5, formatted accesses are
+   all-or-nothing), then reuses the existing EXEC guard and subword CAS path.
+   No new view record or GPU allocation is needed.
 
    `buffer_load_format_d16_x..xyzw` and the MTBUF forms share the existing load conversion
    and selectors, returning two 16-bit components per VGPR, low half first. UINT/SINT
@@ -2444,6 +2453,123 @@ Tests validate KHR and NV modules for several group shapes, including shapes the
 x/y quad mode cannot represent, plus precise refusals and explicit-sample regressions.
 These are translation and `spirv-val` checks; no GPU execution or corpus result
 is inferred from them.
+
+## Refusal selection on base 111380e
+
+All 19,101 `.dxbc` files were processed with `--spirv --stats --subgroup 32`,
+in 32 sequential batches of at most 600 under `nice -n 19`. Counts below are
+first refusals per program with IR, grouped across stages; structuring and
+subgroup refusals are included. Parser/IR failures and exporter-pair statistics
+are outside this ranking.
+
+| First refusal category on the base | Programs |
+|---|---:|
+| Missing/mismatched FP16 export link | 3007 |
+| Numeric descriptor words | 789 |
+| Subgroup/wave incompatibility | 710 |
+| Implicit compute derivatives without proven complete quads | 589 |
+| Structuring | 544 |
+| Pixel readfirstlane with unproved WQM state | 304 |
+| PC-relative address outside a proven constant load | 256 |
+| SRV/UAV kind unproved | 181 |
+| Computed interpolation barycentrics | 163 |
+| 32-bit LDS integer atomics (separate series) | 85 |
+| image_sample_b | 64 |
+| Barrier under a per-lane branch | 44 |
+| Packed half add/mul/min/max | 36 |
+| v_sub_f16 | 19 |
+| buffer_store_format_d16_xyzw | 15 |
+
+The larger proof and interface refusals remain conservative. FP16 exporter
+linking is unchanged, and the separate LDS atomic series is not included.
+`buffer_store_format_xyzw`, formatted d16 loads and 64-bit unsigned image
+atomics were already implemented on this base. The next directly supported
+families selected here are biased samples, binary packed-half arithmetic and
+the four-component formatted d16 store. `image_sample_d_cl` remains refused:
+the ISA describes an upper LOD clamp, which does not justify replacing it with
+the SPIR-V MinLod operand. This series makes no such substitution.
+
+**Full-corpus result (2026-12-01).** The same ordered 32 batches were run before
+and after the series, with every successful standalone and synthetic/real exporter
+pair checked by `spirv-val --target-env vulkan1.2`. The separate LDS atomic series
+is not included. Standalone totals:
+
+| Stage | Validated before | Validated after | Gain |
+|---|---:|---:|---:|
+| cs | 1117 | 1146 | +29 |
+| mesh | 5877 | 5877 | +0 |
+| ps | 4089 | 4143 | +54 |
+| vs | 1117 | 1117 | +0 |
+| Total | 12200 | 12283 | +83 |
+
+A multiset comparison of (blob hash, stage) preserves every previously validated
+program, not just each stage's count. The decoded-record iterator has one record
+per stage. IR and structuring counts are unchanged. There are no invalid standalone
+or exporter-pair modules. The 19,101 input names and contents have an unchanged
+SHA-256 digest; no corpus bytes or per-program diagnostics are committed.
+The originally gained loop-index program also validates with the port alone.
+Ten pixel programs formerly refused at a biased sample now expose the existing
+FP16-link refusal; no FP16 interface was altered.
+
+The five largest remaining first-refusal categories, with the same grouping as
+above, are:
+
+- missing/mismatched FP16 export link: 3017.
+- numeric descriptor words: 786.
+- subgroup/wave incompatibility: 710.
+- implicit compute derivatives without proven complete quads: 589.
+- structuring: 544.
+
+Top remaining first refusals by stage (up to five, including structuring and subgroup restrictions):
+
+- **cs:** image_sample with implicit compute derivatives: complete lane quads are not proven under
+  EXEC or lane branches (chunk 9) (589); structuring refused (320); PC-relative address not proved
+  (219); subgroup/wave incompatibility (130); numeric descriptor words (94).
+- **mesh:** subgroup/wave incompatibility (580); numeric descriptor words (185); s_barrier under a
+  per-lane branch (chunk 9) (35); structuring refused (4).
+- **ps:** a half-precision pixel input with a missing or mismatched export link (chunk 8) (3017);
+  numeric descriptor words (489); readfirstlane in a pixel program with unproved WQM state (chunk 7)
+  (304); structuring refused (220); interpolation with computed barycentrics (chunk 8) (163).
+- **vs:** numeric descriptor words (18); PC-relative address not proved (8); v_sub_f16 (chunk 6)
+  (6); exp pos1..3 other than clip distances (chunk 8) (1).
+
+Validation: `cargo fmt --all -- --check`, `scripts/fmt.sh --check`,
+`cargo clippy --all-targets -- -D warnings`, and `cargo test` pass. The packed-half
+and d16-store numerical tests also pass with `NATIV64_SPIRV_RUN=1` on llvmpipe.
+Peak child-process RSS during the after corpus run is 924,916 KiB
+(`getrusage(RUSAGE_CHILDREN)` after waiting for the sequential translator processes,
+including validator descendants). No before-RSS comparison or runtime GPU/driver
+memory measurement is claimed.
+
+## Biased sampling and packed half arithmetic
+
+`image_sample_b` uses `OpImageSampleImplicitLod` with the Bias image operand.
+RDNA2 sections 8.2.4-8.2.5 put the full f32 bias before the coordinate body;
+`a16` packs only that body. Dimensions, channel mask, d16 results and sampler
+selection follow the existing sample path. Pixel derivatives stay implicit;
+compute still requires KHR/NV linear derivative groups and proven complete
+quads. Vertex implicit samples and unsupported flags remain refused.
+
+`v_pk_add_f16`, `v_pk_mul_f16`, `v_pk_min_f16` and `v_pk_max_f16` implement
+RDNA2 sections 6.7 and 12.10 as independent half operations. Each result half
+uses its own `op_sel` and negate bits (`neg_lo`, `neg_hi`), with clamp applied
+per half. Inputs widen to f32 and results pack with RNE. A half add/product
+has sufficient intermediate precision for this path; this argument does not
+apply to an FMA, which remains refused. Float inline selectors carry their
+half encoding in the low 16 bits (including 1/(2*pi) = 0x3118), while literals
+and register words stay raw. The inline-selector layout was checked against
+facts in `../VIctory-mirror/crates/victory-shader/src/emit/valu_tests.rs`
+(at `63bcca43c6a00a758510398fa43096ce7e4f7df0`),
+`packed_add_selects_halves_of_inline_constants`; no implementation was copied.
+
+Synthetic tests check the separate bias operand, a16/d16 and dimensions;
+KHR/NV compute feature and EXEC refusals; packed source halves, both sign
+modifiers, RNE ties, subnormals, overflow, signed zeros, NaNs, clamp and inactive
+lanes; d16 store formats, selectors, instruction format overrides and complete
+bounds. All modules run through `spirv-val`. Numerical packed-ALU and d16-store
+tests also ran on llvmpipe with `NATIV64_SPIRV_RUN=1`; these are not measurements
+on RDNA2 hardware. The changes add per-translation instructions and temporaries,
+with no persistent cache or GPU allocation.
 
 ## Open questions
 

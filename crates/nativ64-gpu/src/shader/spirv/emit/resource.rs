@@ -1385,10 +1385,7 @@ impl<'a> Tr<'a> {
     /// Format-store selection is a component-swap rule, rather than the inverse of a load
     /// swizzle. Facts: RDNA2 hardware measurements in AnyPS5's docs/dev/debt/shader.md,
     /// StoreTexel (commit c8b83bac8b); no implementation code used.
-    fn typed_store_channels(&mut self, c: &Ctx<Gen>, format: u32, selectors: u32) -> R<[u32; 4]> {
-        if c.srcs[0].len() != 4 {
-            return bad("a format store with fewer than four data dwords");
-        }
+    fn typed_store_channels(&mut self, data: [u32; 4], format: u32, selectors: u32) -> [u32; 4] {
         let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
         let (zero, one, four, five, seven) = (
             self.g.k(0),
@@ -1397,7 +1394,6 @@ impl<'a> Tr<'a> {
             self.g.k(5),
             self.g.k(7),
         );
-        let data = [0, 1, 2, 3].map(|k| self.bits_of(c.srcs[0][k]));
         let count = self.g.op(Op::BitwiseAnd, tu, &[format, seven]);
         let six = self.g.k(6);
         let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, six]);
@@ -1422,7 +1418,7 @@ impl<'a> Tr<'a> {
         let three = self.g.k(3);
         let vector_ty = self.g.m.global(Op::TypeVector, None, &[tu, 4]);
         let vector = self.g.op(Op::CompositeConstruct, vector_ty, &data);
-        Ok([0, 1, 2, 3].map(|j| {
+        [0, 1, 2, 3].map(|j| {
             let sel = self.g.select(forward, sels[j], sels[3 - j]);
             let index = self.g.op(Op::BitwiseAnd, tu, &[sel, three]);
             let rev = self.g.op(Op::ISub, tu, &[three, index]);
@@ -1443,7 +1439,59 @@ impl<'a> Tr<'a> {
             };
             let value = self.g.select(pair, pair_value, value);
             self.g.select(single, single_value, value)
-        }))
+        })
+    }
+
+    /// Scale an f16 to a normalized integer with one RNE rounding. Multiplying in f32
+    /// first can land on a false tie (e.g. 0x3801 * 65535). The half significand times
+    /// a 16-bit format's maximum fits in 27 bits, with a binary denominator of 2^10..24.
+    fn normalized_half_store(&mut self, half: u32, max: u32, signed: bool) -> u32 {
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let (zero, one, ten) = (self.g.k(0), self.g.k(1), self.g.k(10));
+        let (abs_mask, sign_mask) = (self.g.k(0x7fff), self.g.k(0x8000));
+        let magnitude = self.g.op(Op::BitwiseAnd, tu, &[half, abs_mask]);
+        let infinity = self.g.k(0x7c00);
+        let nan = self.g.op(Op::UGreaterThan, tb, &[magnitude, infinity]);
+        let magnitude = self.g.select(nan, zero, magnitude);
+        let unit = self.g.k(0x3c00);
+        let magnitude = self.g.ext(tu, GL::UMin, &[magnitude, unit]);
+        let sign = self.g.op(Op::BitwiseAnd, tu, &[half, sign_mask]);
+        let negative = self.g.op(Op::INotEqual, tb, &[sign, zero]);
+        let magnitude = if signed {
+            magnitude
+        } else {
+            self.g.select(negative, zero, magnitude)
+        };
+        let exponent = self.g.op(Op::ShiftRightLogical, tu, &[magnitude, ten]);
+        let normal = self.g.op(Op::INotEqual, tb, &[exponent, zero]);
+        let mantissa_mask = self.g.k(0x3ff);
+        let mantissa = self.g.op(Op::BitwiseAnd, tu, &[magnitude, mantissa_mask]);
+        let hidden = self.g.k(0x400);
+        let hidden = self.g.select(normal, hidden, zero);
+        let mantissa = self.g.op(Op::BitwiseOr, tu, &[mantissa, hidden]);
+        let exponent = self.g.ext(tu, GL::UMax, &[exponent, one]);
+        let twenty_five = self.g.k(25);
+        let shift = self.g.op(Op::ISub, tu, &[twenty_five, exponent]);
+        let product = self.g.op(Op::IMul, tu, &[mantissa, max]);
+        let quotient = self.g.op(Op::ShiftRightLogical, tu, &[product, shift]);
+        let denominator = self.g.op(Op::ShiftLeftLogical, tu, &[one, shift]);
+        let mask = self.g.op(Op::ISub, tu, &[denominator, one]);
+        let remainder = self.g.op(Op::BitwiseAnd, tu, &[product, mask]);
+        let midpoint = self.g.op(Op::ShiftRightLogical, tu, &[denominator, one]);
+        let above = self.g.op(Op::UGreaterThan, tb, &[remainder, midpoint]);
+        let tie = self.g.op(Op::IEqual, tb, &[remainder, midpoint]);
+        let odd = self.g.op(Op::BitwiseAnd, tu, &[quotient, one]);
+        let odd = self.g.op(Op::INotEqual, tb, &[odd, zero]);
+        let tie_odd = self.g.band(tie, odd);
+        let up = self.g.bor(above, tie_odd);
+        let up = self.g.select(up, one, zero);
+        let rounded = self.g.op(Op::IAdd, tu, &[quotient, up]);
+        if signed {
+            let negated = self.g.op(Op::ISub, tu, &[zero, rounded]);
+            self.g.select(negative, negated, rounded)
+        } else {
+            rounded
+        }
     }
 
     /// Encode one component using the same descriptor formats as typed_load. Subword
@@ -1455,9 +1503,10 @@ impl<'a> Tr<'a> {
         address: (u32, u32),
         format: u32,
         j: u32,
-        value: u32,
+        source: (u32, bool),
         active: Option<u32>,
     ) -> R<()> {
+        let (value, d16) = source;
         let (off, at) = address;
         let (tu, tb, tf, t64) = (self.g.t_u32(), self.g.t_bool(), self.g.t_f32(), self.t64());
         let field = |t: &mut Self, shift: u32, mask: u32| {
@@ -1503,22 +1552,30 @@ impl<'a> Tr<'a> {
         let min = self.g.op(Op::Not, tu, &[half_max]);
         let sint = self.g.ext(tu, GL::SClamp, &[value, min, half_max]);
         let uint = self.g.ext(tu, GL::UMin, &[value, ones]);
-        let f = self.g.as_f32(value);
-        let (fzero, fone, flow) = (self.g.fconst(0.0), self.g.fconst(1.0), self.g.fconst(-1.0));
-        // NaNs become zero before either normalized conversion.
-        let nan = self.g.op(Op::IsNan, tb, &[f]);
-        let f = self.g.op(Op::Select, tf, &[nan, fzero, f]);
-        let u = self.g.ext(tf, GL::FClamp, &[f, fzero, fone]);
-        let maxf = self.g.op(Op::ConvertUToF, tf, &[ones]);
-        let u = self.g.op(Op::FMul, tf, &[u, maxf]);
-        let u = self.g.ext(tf, GL::RoundEven, &[u]);
-        let unorm = self.g.op(Op::ConvertFToU, tu, &[u]);
-        let sn = self.g.ext(tf, GL::FClamp, &[f, flow, fone]);
-        let maxf = self.g.op(Op::ConvertUToF, tf, &[half_max]);
-        let sn = self.g.op(Op::FMul, tf, &[sn, maxf]);
-        let sn = self.g.ext(tf, GL::RoundEven, &[sn]);
-        let snorm = self.g.op(Op::ConvertFToS, tu, &[sn]);
         let half = self.g.pack_half(value);
+        let (unorm, snorm) = if d16 {
+            (
+                self.normalized_half_store(half, ones, false),
+                self.normalized_half_store(half, half_max, true),
+            )
+        } else {
+            let f = self.g.as_f32(value);
+            let (fzero, fone, flow) = (self.g.fconst(0.0), self.g.fconst(1.0), self.g.fconst(-1.0));
+            // NaNs become zero before either normalized conversion.
+            let nan = self.g.op(Op::IsNan, tb, &[f]);
+            let f = self.g.op(Op::Select, tf, &[nan, fzero, f]);
+            let u = self.g.ext(tf, GL::FClamp, &[f, fzero, fone]);
+            let maxf = self.g.op(Op::ConvertUToF, tf, &[ones]);
+            let u = self.g.op(Op::FMul, tf, &[u, maxf]);
+            let u = self.g.ext(tf, GL::RoundEven, &[u]);
+            let unorm = self.g.op(Op::ConvertFToU, tu, &[u]);
+            let sn = self.g.ext(tf, GL::FClamp, &[f, flow, fone]);
+            let maxf = self.g.op(Op::ConvertUToF, tf, &[half_max]);
+            let sn = self.g.op(Op::FMul, tf, &[sn, maxf]);
+            let sn = self.g.ext(tf, GL::RoundEven, &[sn]);
+            let snorm = self.g.op(Op::ConvertFToS, tu, &[sn]);
+            (unorm, snorm)
+        };
         let is_half = self.g.op(Op::IEqual, tb, &[log2, one]);
         let float = self.g.select(is_half, half, value);
         let mut raw = uint;
@@ -1737,12 +1794,15 @@ impl<'a> Tr<'a> {
         let name = i.name();
         // d16 counts components, while the IR counts packed VGPR dwords.
         let tail = name.strip_prefix('t').unwrap_or(name);
-        let store_format = tail == "buffer_store_format_xyzw";
+        let store_format = matches!(
+            tail,
+            "buffer_store_format_xyzw" | "buffer_store_format_d16_xyzw"
+        );
         let typed = tail.strip_prefix("buffer_load_format_").and_then(|tail| {
             let tail = tail.strip_prefix("d16_").unwrap_or(tail);
             ["x", "xy", "xyz", "xyzw"].iter().position(|&x| x == tail)
         });
-        let d16 = tail.starts_with("buffer_load_format_d16_");
+        let d16 = tail.contains("_format_d16_");
         // the 32-bit read-modify-write atomics with a native SPIR-V operation
         let atomic = match name {
             "buffer_atomic_add" => Some(Op::AtomicIAdd),
@@ -1848,18 +1908,80 @@ impl<'a> Tr<'a> {
                 self.resource_format(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
             };
             if store_format {
+                if c.srcs[0].len() != if d16 { 2 } else { 4 } {
+                    return bad("a format store whose data does not match its width");
+                }
                 let selectors = if i.enc == Enc::Mtbuf {
                     self.g.k(0xfac) // MTBUF uses identity selection
                 } else {
                     self.resource_selectors(&c.inst.srcs[ns - 2], &c.srcs[ns - 2])?
                 };
-                let data = if i.enc == Enc::Mtbuf {
-                    [0, 1, 2, 3].map(|j| self.bits_of(c.srcs[0][j]))
+                let data = if d16 {
+                    // RDNA2 8.1.4: x,y in the first VGPR, z,w in the second.
+                    // Integer formats interpret the halves as u16/i16; other formats
+                    // take f16, widened exactly before the existing store conversion.
+                    let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+                    let (five, seven, two, three, sixteen) = (
+                        self.g.k(5),
+                        self.g.k(7),
+                        self.g.k(2),
+                        self.g.k(3),
+                        self.g.k(16),
+                    );
+                    let numeric = self.g.op(Op::ShiftRightLogical, tu, &[format, five]);
+                    let numeric = self.g.op(Op::BitwiseAnd, tu, &[numeric, seven]);
+                    let uint = self.g.op(Op::IEqual, tb, &[numeric, two]);
+                    let sint = self.g.op(Op::IEqual, tb, &[numeric, three]);
+                    let mask = self.g.k(0xffff);
+                    [0, 1, 2, 3].map(|j| {
+                        let raw = self.bits_of(c.srcs[0][j / 2]);
+                        let raw = if j % 2 == 0 {
+                            raw
+                        } else {
+                            self.g.op(Op::ShiftRightLogical, tu, &[raw, sixteen])
+                        };
+                        let half = self.g.op(Op::BitwiseAnd, tu, &[raw, mask]);
+                        let signed = self.g.op(Op::ShiftLeftLogical, tu, &[half, sixteen]);
+                        let signed = self.g.op(Op::ShiftRightArithmetic, tu, &[signed, sixteen]);
+                        let float = self.g.unpack_half(half);
+                        let value = self.g.select(sint, signed, float);
+                        self.g.select(uint, half, value)
+                    })
                 } else {
-                    self.typed_store_channels(c, format, selectors)?
+                    [0, 1, 2, 3].map(|j| self.bits_of(c.srcs[0][j]))
+                };
+                let data = if i.enc == Enc::Mtbuf {
+                    data
+                } else {
+                    self.typed_store_channels(data, format, selectors)
+                };
+                let active = if d16 {
+                    // A formatted access is all-or-nothing (RDNA2 8.1.5), unlike a
+                    // raw dwordxN store. Check the complete encoded element first.
+                    let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+                    let (three, seven, packed, four, one) = (
+                        self.g.k(3),
+                        self.g.k(7),
+                        self.g.k(PACKED),
+                        self.g.k(4),
+                        self.g.k(1),
+                    );
+                    let count = self.g.op(Op::BitwiseAnd, tu, &[format, seven]);
+                    let log2 = self.g.op(Op::ShiftRightLogical, tu, &[format, three]);
+                    let log2 = self.g.op(Op::BitwiseAnd, tu, &[log2, three]);
+                    let is_packed = self.g.op(Op::IEqual, tb, &[log2, packed]);
+                    let size = self.g.op(Op::ShiftLeftLogical, tu, &[one, log2]);
+                    let size = self.g.op(Op::IMul, tu, &[size, count]);
+                    let size = self.g.select(is_packed, four, size);
+                    let size = self.zext(size);
+                    let end = self.add64(off, size);
+                    let valid = self.g.op(Op::ULessThanEqual, tb, &[end, buf.size]);
+                    Some(self.and(valid, c.active))
+                } else {
+                    c.active
                 };
                 for (j, value) in data.into_iter().enumerate() {
-                    self.typed_store(&buf, (off, base), format, j as u32, value, c.active)?;
+                    self.typed_store(&buf, (off, base), format, j as u32, (value, d16), active)?;
                 }
                 return Ok(Some(out));
             }
@@ -2173,7 +2295,7 @@ impl<'a> Tr<'a> {
         let i = &c.inst.instr;
         let name = i.name();
         let (explicit, zero_lod) = match name {
-            "image_sample" => (false, false),
+            "image_sample" | "image_sample_b" => (false, false),
             "image_sample_l" => (true, false),
             "image_sample_lz" => (true, true),
             // depth compare at level 0
@@ -2187,6 +2309,7 @@ impl<'a> Tr<'a> {
             _ => return Ok(None),
         };
         let grad = name == "image_sample_d";
+        let bias = name == "image_sample_b";
         let gather = matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
         let offset = name == "image_gather4_lz_o";
         let cmp = name == "image_sample_c_lz";
@@ -2226,7 +2349,9 @@ impl<'a> Tr<'a> {
         // compare value and the gradients keep their dwords (16-bit gradients are the `_g16`
         // opcodes; llvm-mc takes 5 dwords for a 2D `image_sample_d ... a16`)
         let extra = usize::from(cmp);
-        let at_coord = usize::from(offset) + extra + 2 * ngrad;
+        // RDNA2 8.2.5: offset, bias, comparison, gradients, then the coordinate body.
+        // Bias remains a full f32 dword even when a16 packs the coordinates.
+        let at_coord = usize::from(offset) + usize::from(bias) + extra + 2 * ngrad;
         let ncl = ncoord + nlod;
         let addr = &c.srcs[ns - 3];
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
@@ -2367,7 +2492,15 @@ impl<'a> Tr<'a> {
                 &[si, coord, dref, 2, lod],
             )
         } else if !explicit {
-            self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
+            if bias {
+                let bits = self.bits_of(addr[usize::from(offset)]);
+                let bias = self.g.as_f32(bits);
+                // ImageOperands Bias: preserve implicit derivatives and sampler clamps.
+                self.g
+                    .op(Op::ImageSampleImplicitLod, v4, &[si, coord, 1, bias])
+            } else {
+                self.g.op(Op::ImageSampleImplicitLod, v4, &[si, coord])
+            }
         } else if grad {
             let mut d = [0; 2];
             for (j, v) in d.iter_mut().enumerate() {

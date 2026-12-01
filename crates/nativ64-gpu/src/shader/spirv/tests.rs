@@ -1275,6 +1275,79 @@ fn float_unary_and_conversions() {
 }
 
 #[test]
+fn packed_half_arithmetic_selects_and_modifies_each_half() {
+    let two = |a, b| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
+    let one = |r| -> Io { Box::leak(Box::new([(V3, r)])) };
+    check(
+        &["v_pk_add_f16 v3, v0, v1"],
+        &[
+            (two(0x4000_3c00, 0xbc00_3800), one(0x3c00_3e00)),
+            // Tie to even on both sides of 1, smallest subnormal and overflow.
+            (two(0x3c01_3c00, 0x1000_1000), one(0x3c02_3c00)),
+            (two(0x7bff_0001, 0x7bff_0001), one(0x7c00_0002)),
+        ],
+    );
+    check(
+        &["v_pk_mul_f16 v3, v0, v1"],
+        &[
+            (two(0xc000_3e00, 0x4200_4000), one(0xc600_4200)),
+            (two(0x0003_0001, 0x3800_3800), one(0x0002_0000)),
+            (two(0x0000_8000, 0xbc00_bc00), one(0x8000_0000)),
+        ],
+    );
+    check(
+        &["v_pk_add_f16 v3, v0, v1 op_sel:[1,0] op_sel_hi:[0,1] neg_lo:[1,0] neg_hi:[0,1]"],
+        &[(two(0x4000_3c00, 0x3800_4200), one(0x3800_3c00))],
+    );
+    check(
+        &["v_pk_mul_f16 v3, v0, v1 clamp"],
+        &[(two(0xc000_4000, 0x4000_4000), one(0x0000_3c00))],
+    );
+    // Float inline constants occupy the low half; op_sel_hi can read it twice.
+    check(
+        &["v_pk_add_f16 v3, 0.15915494, v1"],
+        &[(two(0, 0), one(0x0000_3118))],
+    );
+    check(
+        &["v_pk_add_f16 v3, 0.15915494, v1 op_sel_hi:[0,1]"],
+        &[(two(0, 0), one(0x3118_3118))],
+    );
+    check(
+        &["v_pk_add_f16 v3, 0x31183118, v1"],
+        &[(two(0, 0), one(0x3118_3118))],
+    );
+    check(
+        &["v_pk_mul_f16 v3, v0, 0.5 op_sel_hi:[1,0]"],
+        &[(two(0xc000_4000, 0), one(0xbc00_3c00))],
+    );
+    check(
+        &["v_pk_min_f16 v3, v0, v1"],
+        &[
+            (two(0x0000_7e00, 0x8000_4000), one(0x8000_4000)),
+            (two(0xc000_3c00, 0xbc00_4000), one(0xc000_3c00)),
+        ],
+    );
+    check(
+        &["v_pk_max_f16 v3, v0, v1"],
+        &[
+            (two(0x8000_4000, 0x0000_7e00), one(0x0000_4000)),
+            (two(0xc000_3c00, 0xbc00_4000), one(0xbc00_4000)),
+        ],
+    );
+    check(
+        &[
+            "s_mov_b32 exec_lo, 0",
+            "v_pk_add_f16 v3, v0, v1",
+            "s_mov_b32 exec_lo, -1",
+        ],
+        &[(
+            &[(V0, 0x40003c00), (V1, 0x40003c00), (V3, 0x12345678)],
+            one(0x12345678),
+        )],
+    );
+}
+
+#[test]
 fn half_precision_conversions() {
     let two = |a: u32, b: u32| -> Io { Box::leak(Box::new([(V0, a), (V1, b)])) };
     let one = |r: u32| -> Io { Box::leak(Box::new([(V3, r)])) };
@@ -5099,6 +5172,79 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn biased_samples_keep_the_f32_bias_before_the_coordinate_body() {
+        for sample in [
+            "image_sample_b v[4:7], v[1:2], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D",
+            "image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            "image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D",
+            "image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE",
+            "image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_sample_b v[4:7], v[1:2], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            "image_sample_b v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D d16",
+        ] {
+            let t = translate_full(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])), None);
+            let ops = insts(&t.words);
+            let samples: Vec<_> = ops
+                .iter()
+                .filter(|(op, _)| *op == OP_SAMPLE_IMPLICIT)
+                .collect();
+            assert_eq!(samples.len(), 1, "{sample}");
+            let args = &samples[0].1;
+            assert_eq!(args.len(), 6, "{sample}");
+            assert_eq!(args[4], 1); // ImageOperands Bias
+                                    // Bias must be a bitcast of the whole first dword (v1), including with a16.
+            let bias = ops
+                .iter()
+                .find(|(op, a)| *op == 124 && a[1] == args[5])
+                .unwrap()
+                .1[2];
+            let var = ops
+                .iter()
+                .find(|(op, a)| *op == 61 && a[1] == bias)
+                .unwrap()
+                .1[2];
+            assert!(
+                ops.iter().any(|(op, a)| *op == 5
+                    && a[0] == var
+                    && a[1..] == super::super::builder::string_words("v1")),
+                "{sample}"
+            );
+            assert_eq!(count_op(&t.words, OP_SAMPLE_EXPLICIT), 0);
+            assert_eq!(
+                glsl_ops(&t.words, 62),
+                if sample.ends_with("a16") { 2 } else { 0 }
+            );
+        }
+        let sample = "image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D";
+        let mut lines = TEX_CONST_SAMPLER.to_vec();
+        lines.extend(VREGS);
+        lines.push(sample);
+        lines.extend(VS_EXPORT);
+        assert!(refused(&vs_with(&lines, one_table))
+            .1
+            .contains("vertex stage"));
+        let sample =
+            "image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm";
+        assert!(
+            refused(&ps_tables(&ps_after(&TEX_CONST_SAMPLER, &[sample])))
+                .1
+                .contains("unorm")
+        );
+        let pre = [
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_load_dwordx4 s[12:15], s[8:9], 0x40",
+        ];
+        translate_full(
+            &ps_tables(&ps_after(
+                &pre,
+                &["image_sample_b v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D"],
+            )),
+            None,
+        );
+    }
+
+    #[test]
     fn image_sample_d_samples_with_explicit_gradients() {
         for sample in [
             "image_sample_d v[4:7], v[2:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -5733,10 +5879,6 @@ pub(crate) mod stage {
         for (line, name) in [
             ("global_load_dword v4, v[2:3], off", "global_load_dword"),
             (
-                "image_sample_b v[4:7], v[2:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
-                "image_sample_b",
-            ),
-            (
                 "image_sample v[4:8], v[2:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe",
                 "tfe",
             ),
@@ -5949,6 +6091,57 @@ pub(crate) mod stage {
         let mut c = CsSpec::new(10 << 1, group);
         c.table = Some(8);
         cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn biased_compute_samples_require_complete_quads_and_the_derivative_feature() {
+        use crate::shader::spirv::{ComputeDerivatives, Host};
+        let sample = "image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D";
+        for extension in [ComputeDerivatives::Khr, ComputeDerivatives::Nv] {
+            let p = cs_implicit_sample([4, 4, 1], &["v_mov_b32 v1, 0", sample]);
+            let t = io::translate_stage_on(
+                &p,
+                &[],
+                None,
+                64,
+                Host {
+                    compute_derivatives: Some(extension),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            validate(&t.words);
+        }
+        for (body, host, reason) in [
+            (
+                vec![sample],
+                Host {
+                    compute_derivatives: None,
+                    ..Default::default()
+                },
+                "requires KHR/NV",
+            ),
+            (
+                vec![
+                    "v_cmp_eq_u32 vcc, 0, v0",
+                    "s_and_saveexec_b64 s[10:11], vcc",
+                    sample,
+                    "s_mov_b64 exec, s[10:11]",
+                ],
+                Host::default(),
+                "complete lane quads",
+            ),
+        ] {
+            let mut lines = vec!["v_mov_b32 v1, 0"];
+            lines.extend(body);
+            let p = cs_implicit_sample([4, 4, 1], &lines);
+            match io::translate_stage_on(&p, &[], None, 64, host) {
+                Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                    assert!(u.op.contains(reason), "{}", u.op)
+                }
+                r => panic!("{:?}", r.map(|t| t.words.len())),
+            }
+        }
     }
 
     #[test]
@@ -7483,6 +7676,104 @@ pub(crate) mod stage {
             "v_mov_b32 v6, 0.5",
             "v_mov_b32 v7, 0",
             "buffer_store_format_xyzw v[4:7], v0, s[4:7], 0 idxen",
+        ]);
+        translate_full(&vs_with(&lines, one_table), None);
+    }
+
+    #[test]
+    fn d16_format_stores_widen_packed_float_and_integer_components() {
+        let gpu = device();
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let access = [
+            "buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256",
+            FORMAT_STORE[1],
+            FORMAT_STORE[2],
+            FORMAT_STORE[3],
+        ];
+        for (format, data, expected) in [
+            (56, [0x3c000000, 0x40003800, 0, 0], vec![0xff80ff00]),
+            (60, [0x00220011, 0xffff0100, 0, 0], vec![0xffff2211]),
+            (61, [0xffffff7f, 0x0080007f, 0, 0], vec![0x7f7fff80]),
+            // Exact RNE: f32 scaling would round the first four values one unit high.
+            (
+                65,
+                [0x38023801, 0x38043803, 0, 0],
+                vec![0x803f801f, 0x807f805f],
+            ),
+            (
+                66,
+                [0xb8023801, 0xb8043803, 0, 0],
+                vec![0xbfe1400f, 0xbfc1402f],
+            ),
+            (
+                65,
+                [0x7c007e00, 0x3c00bc00, 0, 0],
+                vec![0xffff0000, 0xffff0000],
+            ),
+            (
+                66,
+                [0x7c007e00, 0x3c00bc00, 0, 0],
+                vec![0x7fff0000, 0x7fff8001],
+            ),
+            (
+                71,
+                [0xc0003c00, 0x00003800, 0, 0],
+                vec![0xc0003c00, 0x00003800],
+            ),
+            (75, [0x0001ffff, 0x80000000, 0, 0], vec![65535, 1, 0, 32768]),
+            (
+                76,
+                [0x7fff8000, 0x0001ffff, 0, 0],
+                vec![(-32768i32) as u32, 32767, u32::MAX, 1],
+            ),
+            (
+                77,
+                [0xc0003c00, 0x00003800, 0, 0],
+                vec![1.0f32.to_bits(), (-2.0f32).to_bits(), 0.5f32.to_bits(), 0],
+            ),
+        ] {
+            let t = translate_full(
+                &cs_format_access(1 << 24 | format << 12 | 0xfac, data, &access),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(&out[..expected.len()], &expected, "format {format}");
+            }
+        }
+        // MUBUF selection happens after widening. MTBUF overrides both V# fields.
+        for (instruction, selectors, expected) in [
+            (access[0], 0x977, 0x11223344),
+            ("tbuffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256", 0, 0x44332211),
+        ] {
+            let mut lines = access;
+            lines[0] = instruction;
+            let t = translate_full(&cs_format_access(1 << 24 | 60 << 12 | selectors, [0x00220011, 0x00440033, 0, 0], &lines), None);
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                assert_eq!(out[0], expected);
+            }
+        }
+        for guard in ["s_mov_b32 s14, 0x103", "s_mov_b64 exec, 0"] {
+            let mut lines = vec![guard, access[0], "s_mov_b64 exec, -1", "s_mov_b32 s14, -1"];
+            lines.extend_from_slice(&access[1..]);
+            let data = [0x00220011, 0x00440033, 0x1234567a, 0x1234567b];
+            let t = translate_full(
+                &cs_format_access(1 << 24 | 60 << 12 | 0xfac, data, &lines),
+                None,
+            );
+            if let Some(g) = gpu {
+                let (out, _) = g.run_stage(&t.words, [1, 1, 1], &[], &[], &[], 68).unwrap();
+                // A short formatted element writes nothing, including its in-range bytes.
+                assert_eq!(&out[..4], &data, "{guard}");
+            }
+        }
+        let lines = vs_lines(&[
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx4 s[4:7], s[8:9], 0x0",
+            "v_mov_b32 v4, 0",
+            "v_mov_b32 v5, 0",
+            "buffer_store_format_d16_xyzw v[4:5], v0, s[4:7], 0 idxen",
         ]);
         translate_full(&vs_with(&lines, one_table), None);
     }

@@ -806,6 +806,48 @@ impl<K: Backend> X<'_, K> {
     fn fk(&mut self, x: f32) -> K::V {
         self.k(x.to_bits())
     }
+
+    /// RDNA2 6.7 and 12.10: two independent half operations, with separate source
+    /// selectors and sign modifiers. Widening a half add/product to f32 before RNE
+    /// packing does not introduce double rounding. This does not extend to an FMA.
+    fn pk_float(&mut self, name: &str) -> R<Res<K>> {
+        // half_src also converts inline float selectors to their low-half encoding;
+        // literal/register bit patterns, including SSA-folded registers, stay raw.
+        let (a, b) = (self.half_src(0)?, self.half_src(1)?);
+        let m = self.mods;
+        let mut halves = [a, b];
+        for (h, (sel, neg)) in [(m.opsel, m.neg), (m.opsel_hi, m.abs)]
+            .into_iter()
+            .enumerate()
+        {
+            let source = |s: &mut Self, raw: K::V, k: u8| {
+                let raw = if sel >> k & 1 != 0 {
+                    s.shr_k(raw, 16)
+                } else {
+                    raw
+                };
+                let x = s.b.unpack_half(raw);
+                if neg >> k & 1 != 0 {
+                    s.fneg(x)
+                } else {
+                    x
+                }
+            };
+            let (x, y) = (source(self, a, 0), source(self, b, 1));
+            let r = match name {
+                "v_pk_add_f16" => self.fb(FBin::Add, x, y),
+                "v_pk_mul_f16" => self.fb(FBin::Mul, x, y),
+                "v_pk_min_f16" => self.fminmax(x, y, false),
+                "v_pk_max_f16" => self.fminmax(x, y, true),
+                _ => return Err(self.un()),
+            };
+            let r = if m.clamp { self.fclamp(r) } else { r };
+            halves[h] = self.b.pack_half(r);
+        }
+        let hi = self.shl_k(halves[1], 16);
+        Ok(Res::v(self.ib(IBin::Or, halves[0], hi)))
+    }
+
     /// The two-source packed 16-bit integer ops: each half of the result takes, per source, the
     /// half op_sel (low result) or op_sel_hi (high result) names. neg_lo / neg_hi are refused.
     fn pk_int(&mut self, name: &str) -> R<Res<K>> {
@@ -1405,6 +1447,10 @@ fn float_result(n: &str) -> bool {
         || n.starts_with("v_cube")
         || n.starts_with("v_cmp")
         || n.starts_with("v_fma_mix")
+        || matches!(
+            n,
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16"
+        )
 }
 
 macro_rules! f1 {
@@ -2357,6 +2403,9 @@ impl<K: Backend> X<'_, K> {
             | "v_pk_mul_lo_u16" | "v_pk_lshlrev_b16" | "v_pk_lshrrev_b16" | "v_pk_ashrrev_i16"
             | "v_pk_min_u16" | "v_pk_max_u16" | "v_pk_min_i16" | "v_pk_max_i16" => {
                 self.pk_int(name)
+            }
+            "v_pk_add_f16" | "v_pk_mul_f16" | "v_pk_min_f16" | "v_pk_max_f16" => {
+                self.pk_float(name)
             }
             // D = S2 + sum of the four byte products (RDNA2 ISA, VOP3P). op_sel does not apply to
             // these opcodes; neg_lo / neg_hi have no integer meaning and are refused.

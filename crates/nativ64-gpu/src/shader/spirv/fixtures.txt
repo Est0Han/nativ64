@@ -1106,3 +1106,24 @@ f9ff85bf	[w64] s_cbranch_scc1 -7
 f9ff85bf	s_cbranch_scc1 65529
 f7ff85bf	s_cbranch_scc1 65527
 f6ff85bf	s_cbranch_scc1 65526
+03400fcc0003021a	v_pk_add_f16 v3, v0, v1
+034010cc0003021a	v_pk_mul_f16 v3, v0, v1
+034011cc0003021a	v_pk_min_f16 v3, v0, v1
+034012cc0003021a	v_pk_max_f16 v3, v0, v1
+034a0fcc00030232	v_pk_add_f16 v3, v0, v1 op_sel:[1,0] op_sel_hi:[0,1] neg_lo:[1,0] neg_hi:[0,1]
+03c010cc0003021a	v_pk_mul_f16 v3, v0, v1 clamp
+03400fccf802021a	v_pk_add_f16 v3, 0.15915494, v1
+03400fccf8020212	v_pk_add_f16 v3, 0.15915494, v1 op_sel_hi:[0,1]
+03400fccff02021a18311831	v_pk_add_f16 v3, 0x31183118, v1
+034010cc00e1010a	v_pk_mul_f16 v3, v0, 0.5 op_sel_hi:[1,0]
+000f94f001046000	image_sample_b v[4:7], v[1:2], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+080f94f001046000	image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+100f94f001046000	image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+180f94f001046000	image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+280f94f001046000	image_sample_b v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+080f94f001046040	image_sample_b v[4:7], v[1:2], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16
+080f94f001046080	image_sample_b v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D d16
+081f94f001046000	image_sample_b v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+00011ce200040380	buffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 offset:256
+00201ce200040180	buffer_store_format_d16_xyzw v[4:5], v0, s[4:7], 0 idxen
+0001e7e900042380	tbuffer_store_format_d16_xyzw v[4:5], off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT] offset:256
