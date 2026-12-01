@@ -827,6 +827,17 @@ translate branch votes, first-lane reads and mask counts on 32 and 64 without ex
 compute/mesh entry points and probe modules pass `spirv-val`. The device test also includes
 repeated first-lane and vote exchanges; GPU execution and full-corpus counts remain unverified here.
 
+**First active lane (`WaveIsFirstLane`).** In a wave32 program, `v_cmp(x)_eq` of
+`s_ff1_i32_b32(EXEC)` and `v_mbcnt_lo(-1, 0)`, where the `s_ff1` reads the very EXEC the compare
+runs under and its result reaches nothing else (copies through phis and preserved old values
+are followed), is `LaneUse::FirstActive`; the `s_ff1` is `Unused` and the `mbcnt` stays the
+console lane index. Emission: the lane's EXEC bit and console lane index, `UMin` reduction of
+the index over the subgroup's invocations whose bit is set, equal to the own index. That is
+the console's first lane in console order whenever the subgroup holds the console wave, which
+the wave rule demands (it is "the first active lane": refused on other widths; wave64 needs
+`v_mbcnt_hi` and both halves, not done). A pixel or vertex program has no lane index and stays
+refused. The pattern guards the atomic of append/reduce code (one lane adds the wave's total).
+
 **Mask first-set indices.** `s_ff1_i32_b32/b64` may also return an index used as data,
 not just as a `v_readlane` operand. Each input dword is balloted separately, then the
 first nonzero dword supplies `findLSB` (plus 32 for the high half); both zero returns

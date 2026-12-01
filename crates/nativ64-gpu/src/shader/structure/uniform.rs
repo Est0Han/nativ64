@@ -4,6 +4,7 @@
 //! `LaneUse` the emitter reads.
 
 use crate::fx::{HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use super::wave::{Scan, WaveOp};
 use super::{classify_branch, is_exec, post_idoms, takes_lane_mask, BranchKind, Masks};
@@ -71,6 +72,13 @@ pub enum LaneUse {
     /// The instruction of a whole-wave section that defines a value the program reads
     /// afterwards: the reduction or prefix (`scan`) by `op` of `leaf` over the lanes.
     WaveOut { op: WaveOp, scan: Scan, leaf: Val },
+    /// `v_cmp(x)_eq` of `s_ff1(EXEC)` and `v_mbcnt_lo(-1, 0)`, EXEC the compare's own, in a
+    /// wave32 program: "this lane is the first EXEC lets run" (HLSL `WaveIsFirstLane`): the
+    /// lowest console lane index among the subgroup's invocations whose EXEC bit is set
+    /// (`first_active_compares`).
+    FirstActive,
+    /// The `s_ff1` of `FirstActive` compares, read by nothing else: no value.
+    Unused,
 }
 
 /// How many times each value is read, and how many of those reads are the lane operand of a
@@ -1113,6 +1121,113 @@ pub(super) fn eq_compares(f: &Func) -> Vec<Vec<Src>> {
         .collect()
 }
 
+/// The compares that ask whether the lane is the first EXEC lets run, and the `s_ff1`
+/// instructions read only by them (byte offsets): `v_cmp(x)_eq_{i32,u32}` of
+/// `s_ff1_i32_b32(e)` and `v_mbcnt_lo_u32_b32(-1, 0)`, where `e` is the EXEC the compare runs
+/// under. Only in wave32 programs (a wave64 index needs `v_mbcnt_hi` and both mask halves).
+fn first_active_compares(f: &Func) -> (Vec<usize>, Vec<usize>) {
+    let def = |s: &Src| match s {
+        Src::Val(v) => match f.vals[v.0 as usize].def {
+            ValDef::Inst { block, index } => Some((*v, &f.blocks[block].insts[index])),
+            _ => None,
+        },
+        _ => None,
+    };
+    // (compare, its s_ff1 value, the s_ff1's offset)
+    let mut pairs: Vec<(usize, Val, usize)> = Vec::new();
+    if !f.wave32 {
+        return (Vec::new(), Vec::new());
+    }
+    for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+        let n = inst.instr.name();
+        let eq = n.starts_with("v_cmp_eq_") || n.starts_with("v_cmpx_eq_");
+        if !eq || !(n.contains("_i32") || n.contains("_u32")) || inst.instr.sdwa.is_some() {
+            continue;
+        }
+        let exec = inst
+            .imps
+            .iter()
+            .find(|(r, _)| *r == Reg::ExecLo)
+            .map(|p| p.1);
+        let [Some(a), Some(b)] = [0, 1].map(|k| inst.srcs.get(k).and_then(|d| d.first())) else {
+            continue;
+        };
+        let pick = |x: &Src, y: &Src| {
+            let (fv, ff1) = def(x)?;
+            let (_, mb) = def(y)?;
+            let ff1_ok = ff1.instr.name() == "s_ff1_i32_b32"
+                && ff1.srcs.first().map(Vec::as_slice) == exec.as_ref().map(std::slice::from_ref);
+            let mb_ok = mb.instr.name() == "v_mbcnt_lo_u32_b32"
+                && mb.srcs.len() == 2
+                && mb.srcs[0].first() == Some(&Src::Const(u32::MAX))
+                && mb.srcs[1].first() == Some(&Src::Const(0));
+            (ff1_ok && mb_ok).then_some((fv, ff1.instr.at))
+        };
+        if let Some((fv, at)) = pick(a, b).or_else(|| pick(b, a)) {
+            pairs.push((inst.instr.at, fv, at));
+        }
+    }
+    // a value read by anything else would still carry a host or console lane number: drop
+    // such pairs until the rest only feed each other's compares
+    loop {
+        let ok: HashSet<usize> = pairs.iter().map(|p| p.0).collect();
+        let before = pairs.len();
+        pairs.retain(|(_, fv, _)| reaches_only(f, *fv, &ok));
+        if pairs.len() == before {
+            break;
+        }
+    }
+    let unused: BTreeSet<usize> = pairs.iter().map(|p| p.2).collect();
+    (
+        pairs.iter().map(|p| p.0).collect(),
+        unused.into_iter().collect(),
+    )
+}
+
+/// Whether every read of `v` is an operand of one of the instructions at `ok`, or carries it
+/// on without looking at it: the preserved old value of a register an instruction writes
+/// (lanes EXEC leaves alone) or a phi, whose own results reach only such reads too.
+fn reaches_only(f: &Func, v: Val, ok: &HashSet<usize>) -> bool {
+    let mut work = vec![v];
+    let mut seen = HashSet::default();
+    while let Some(x) = work.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        let me = Src::Val(x);
+        for blk in &f.blocks {
+            for p in &blk.phis {
+                if p.args.iter().any(|(_, a)| *a == me) {
+                    work.push(p.dst);
+                }
+            }
+            for inst in &blk.insts {
+                if inst.srcs.iter().flatten().any(|s| *s == me) && !ok.contains(&inst.instr.at) {
+                    return false;
+                }
+                for (r, s) in &inst.imps {
+                    if *s != me {
+                        continue;
+                    }
+                    match inst.dsts.iter().find(|(d, _)| d == r) {
+                        Some(&(_, d)) => work.push(d),
+                        None => return false,
+                    }
+                }
+            }
+            if let Term::Branch { cond, .. } = &blk.term {
+                if cond.iter().any(|(_, s)| *s == me) {
+                    return false;
+                }
+            }
+        }
+        if work.len() + seen.len() > 64 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Items 1-4 for every instruction that is cross-lane by nature: the `LaneUse`s found, by the
 /// byte offset of the instruction.
 pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<usize, LaneUse> {
@@ -1157,6 +1272,9 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
             }
         }
     }
+    let (compares, unused) = first_active_compares(f);
+    out.extend(compares.into_iter().map(|at| (at, LaneUse::FirstActive)));
+    out.extend(unused.into_iter().map(|at| (at, LaneUse::Unused)));
     // a ballot numbers the host's lanes: those numbers never meet a console lane index
     if out.values().any(|u| matches!(u, LaneUse::LaneIndex { .. })) {
         out.retain(|_, u| {

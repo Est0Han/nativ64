@@ -1293,3 +1293,8 @@ ff0387beac4f0111	s_mov_b32 s7, 0x11014fac
 02870c7e	v_movrels_b32 v6, v2
 7e037e89	s_xor_b32 exec_lo, exec_lo, s3
 f9ff89bf	s_cbranch_execnz 65529
+010065d7c1000102	v_mbcnt_lo_u32_b32 v1, -1, 0
+7e1384be	s_ff1_i32_b32 s4, exec_lo
+0402847d	v_cmp_eq_u32_e32 vcc_lo, s4, v1
+020001d58002a901	v_cndmask_b32_e64 v2, 0, 1, vcc_lo
+0402067e	v_mov_b32 v3, s4

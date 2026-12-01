@@ -72,7 +72,8 @@ fn needs_the_wave(f: &Func, m: &Masks, inst: &Inst, u: LaneUse) -> Option<&'stat
         | LaneUse::Quad { .. }
         | LaneUse::Swizzle { .. } => None,
         // only feeds the section's results, which are classified below
-        LaneUse::WaveSkip => None,
+        LaneUse::WaveSkip | LaneUse::Unused => None,
+        LaneUse::FirstActive => Some("the first active lane"),
         LaneUse::MaskWord { .. } => Some("a mask dword copied to a VGPR"),
         LaneUse::BallotCount => Some("a lane count of a mask"),
         LaneUse::FirstSet | LaneUse::MaskFirst => Some("the first lane of a mask"),

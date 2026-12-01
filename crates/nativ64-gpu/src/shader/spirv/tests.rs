@@ -312,6 +312,35 @@ fn interp_wave(
                         st.out.insert((reg, false), r);
                     }
                 }
+                Some(LaneUse::Unused) => {
+                    for st in &mut sts {
+                        lane_inst(f, s, at, st, Some(Swap::Result(0)))?;
+                    }
+                }
+                // set in the first lane of the host group whose EXEC bit is set
+                Some(LaneUse::FirstActive) => {
+                    let e = i
+                        .imps
+                        .iter()
+                        .find(|(r, _)| *r == Reg::ExecLo)
+                        .map(|p| p.1)
+                        .unwrap();
+                    let bits: Vec<bool> = sts
+                        .iter()
+                        .map(|st| rd(&st.env, e).map(nonzero))
+                        .collect::<Result<_, _>>()?;
+                    let wave = if f.wave32 { 32 } else { 64 };
+                    for n in 0..sts.len() {
+                        let g0 = n / host * host;
+                        let end = (g0 + host).min(sts.len());
+                        let first = (g0..end)
+                            .filter(|&l| bits[l])
+                            .map(|l| sts[l].lane % wave)
+                            .min();
+                        let flag = u32::from(bits[n] && first == Some(sts[n].lane % wave));
+                        lane_inst(f, s, at, &mut sts[n], Some(Swap::Result(flag)))?;
+                    }
+                }
                 // First lane allowed by EXEC, or lane zero for an empty EXEC.
                 Some(LaneUse::FirstLane) => {
                     let xs: Vec<u32> = sts
@@ -9060,6 +9089,47 @@ fn quad_expect(sel: [usize; 4], lanes: u32, v: impl Fn(u32) -> u32) -> Vec<u32> 
     (0..lanes)
         .map(|n| v((n & !3) + sel[(n & 3) as usize] as u32))
         .collect()
+}
+
+#[test]
+fn first_active_lane_compare_elects_one_lane_per_wave() {
+    // HLSL WaveIsFirstLane: the lane whose console index is the first set bit of EXEC
+    let asm = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "v_mbcnt_lo_u32_b32 v1, -1, 0",
+        "s_ff1_i32_b32 s4, exec_lo",
+        "v_mov_b32 v2, 0",
+        "v_cmp_eq_u32_e32 vcc_lo, s4, v1",
+        "v_cndmask_b32_e64 v2, 0, 1, vcc_lo",
+        "s_mov_b32 exec_lo, s3",
+    ];
+    let f = func(&asm);
+    let st = structure(&f).unwrap();
+    let uses: Vec<LaneUse> = st.masks.lanes.values().copied().collect();
+    assert_eq!(
+        uses.iter().filter(|u| **u == LaneUse::FirstActive).count(),
+        1
+    );
+    assert_eq!(uses.iter().filter(|u| **u == LaneUse::Unused).count(), 1);
+    validate(&translate(&f, &st).unwrap().words);
+    // exact when the host subgroup is the console wave; refused on any other width
+    assert!(crate::shader::io::refuse_wave(&f, &st, 32, false).is_ok());
+    assert!(crate::shader::io::refuse_wave(&f, &st, 64, false).is_err());
+    let out = lock(&f, &st, 64, 32, |l| vec![(Reg::V(0), l % 32)]);
+    for (l, o) in out.iter().enumerate() {
+        assert_eq!(get(o, Reg::V(2)), u32::from(l % 32 == 4), "lane {l}");
+    }
+    // a first-set index read elsewhere keeps both instructions what they were
+    let mut more = asm.to_vec();
+    more.push("v_mov_b32 v3, s4");
+    let f = func(&more);
+    let st = structure(&f);
+    assert!(st.map_or(true, |st| !st
+        .masks
+        .lanes
+        .values()
+        .any(|u| matches!(u, LaneUse::FirstActive | LaneUse::Unused))));
 }
 
 #[test]

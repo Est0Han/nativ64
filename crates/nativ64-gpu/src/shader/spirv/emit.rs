@@ -1445,6 +1445,31 @@ impl Tr<'_> {
                     };
                     wave = Wave::Result(Opd::V(self.g.shuffle(x, lane)));
                 }
+                // no value: what read it is a `FirstActive` compare
+                Some(LaneUse::Unused) => {
+                    wave = Wave::Result(Opd::V(self.g.k(0)));
+                }
+                // the lowest console lane index of the subgroup's invocations whose EXEC bit
+                // is set is this one's
+                Some(LaneUse::FirstActive) => {
+                    let Some(&(_, e)) = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo) else {
+                        return bad("a first-lane compare without EXEC");
+                    };
+                    let Some(me) = self.lane_index(i.instr.wave32)? else {
+                        return Err(SpirvError::Unsupported(alu::Unsupported {
+                            chunk: 7,
+                            op: "the first active lane of a vertex or pixel program".into(),
+                        }));
+                    };
+                    let bit = self.read(e)?;
+                    let bit = self.mask_bit(&[bit]);
+                    let none = self.g.k(u32::MAX);
+                    let mine = self.g.select(bit, me, none);
+                    let first = self.g.group_op(WaveOp::UMin, Scan::Reduce, mine);
+                    let tb = self.g.t_bool();
+                    let is = self.g.op(Op::IEqual, tb, &[me, first]);
+                    wave = Wave::Result(Opd::B(self.g.band(is, bit)));
+                }
                 Some(LaneUse::ReadLane { lane }) => {
                     let Some(x) = dword(&srcs, 0) else {
                         return bad("a readlane of something that is not a dword");
