@@ -2594,10 +2594,10 @@ quads. Vertex implicit samples and unsupported flags remain refused.
 RDNA2 sections 6.7 and 12.10 as independent half operations. Each result half
 uses its own `op_sel` and negate bits (`neg_lo`, `neg_hi`), with clamp applied
 per half. Inputs widen to f32 and results pack with RNE. A half add/product
-has sufficient intermediate precision for this path; this argument does not
-apply to an FMA, which remains refused. Float inline selectors carry their
-half encoding in the low 16 bits (including 1/(2*pi) = 0x3118), while literals
-and register words stay raw. The inline-selector layout was checked against
+has sufficient intermediate precision for this path. This was the initial
+implementation; the mode-aware, single-rounding extension below also handles
+FMA. Float inline selectors carry their half encoding in the low 16 bits
+(including 1/(2*pi) = 0x3118), while literals and register words stay raw. The inline-selector layout was checked against
 facts in `../VIctory-mirror/crates/victory-shader/src/emit/valu_tests.rs`
 (at `63bcca43c6a00a758510398fa43096ce7e4f7df0`),
 `packed_add_selects_halves_of_inline_constants`; no implementation was copied.
@@ -2611,6 +2611,131 @@ tests also ran on llvmpipe with `NATIV64_SPIRV_RUN=1`; these are not measurement
 on RDNA2 hardware. The changes add per-translation instructions and temporaries,
 with no persistent cache or GPU allocation.
 
+## Half VALU in compute and graphics programs
+
+The ALU whitelist was common to all stages. Commit `647bbed` added only packed
+add/multiply/minimum/maximum; packed FMA and scalar half arithmetic still reached
+the common chunk-6 refusal. Pixel acceptance of those four operations did not
+imply compute support for `v_pk_fma_f16` or `v_mul_f16`.
+
+The shared translation now handles:
+
+- `v_pk_{add,mul,min,max,fma}_f16` and `v_pk_fmac_f16`;
+- `v_{add,sub,subrev,mul,fma,fmac,fmamk,fmaak}_f16`;
+- `v_{min,max,min3,max3,med3,ldexp}_f16`;
+- `v_{rcp,sqrt,rsq,log,exp,sin,cos,floor,ceil,trunc,rndne,fract}_f16` and
+  `v_frexp_mant_f16` / `v_frexp_exp_i16_f16`;
+- integer-to-half `v_cvt_f16_{u16,i16}` and the existing f32/half conversion pair.
+
+The same table emits CS, mesh, VS and PS, including guarded EXEC writes. Packed
+results independently select their three source halves with `op_sel` and
+`op_sel_hi`, apply `neg_lo` / `neg_hi`, and clamp each result. Scalar VOP3-only
+operations select source halves and the destination with OPSEL; a partial write
+merges the other word from the old VGPR. RDNA2 section 6.2.5 makes OPSEL inactive
+on VOP1/VOP2 aliases in VOP3: those use their low words, or SDWA's explicit source
+and destination selectors. SDWA retains PAD/SEXT/PRESERVE behavior. Float inline
+selectors have their exact half encoding in the low word, including source 2;
+literals and register dwords retain their raw bits.
+
+`Record::mode` reaches IR and the emitter. FSPX reads FLOAT_MODE (RSRC1 bits
+19:12), DX10_CLAMP (bit 21), IEEE (bit 23) and FP16_OVFL (bit 26, MODE bit 23).
+FSSM records have no decoded initial
+MODE field; their explicit translation contract is the console compiler default
+`0x1c0` (RNE, f32 denormals flushed, half/double denormals preserved, DX10 clamp,
+IEEE off). This default is not claimed to be a newly discovered FSSM field.
+Scalar writes to the half-mode fields, `s_round_mode` and `s_denorm_mode` update
+private invocation state along actual control flow, including branches and loops.
+The emitted f32 arithmetic is the host's, so f32 mode stays at its default: an
+initial MODE with f32 rounding other than to nearest even or f32 denormals kept
+(`mode & 0x33 != 0`) is refused at entry, and so is any write of those bits
+(`s_round_mode` / `s_denorm_mode` with a nonzero f32 field, `s_setreg` covering
+them). FP16_OVFL makes the console clamp overflowing half results to 65504; the
+half path rounds them to infinity, so an initial MODE with bit 23 set and any
+`s_setreg` whose field covers bit 23 are refused (the written value is not known
+at translation time). MODE bits 3:2 select all four half rounding modes; bits 6/7
+independently control input/output denormals. Output flushing follows rounding.
+Exact cancellation produces negative zero under rounding towards minus infinity.
+Clamp observes DX10_CLAMP for NaNs. Output scaling (OMOD `mul:2`, `mul:4`,
+`div:2`) on a half result is refused: the ISA ignores it with IEEE mode or output
+denormals, but what the console does in its default mode (half denormals kept)
+is not established, so the translation does not guess. Exception flags are not
+produced.
+
+Arithmetic uses only f32 and u32, with bit-defined half widening and narrowing.
+It introduces no `Float16`, `Int16` or 16-bit-storage capability, and runs on
+hosts without `shaderFloat16` or storage16 features. Existing interpolated-half
+I/O has its existing, separately checked device requirements. No native half
+fast path, persistent cache, scratch buffer or GPU allocation is added here.
+
+A finite half product fits exactly in f32 (at most 22 significand bits; nonzero
+magnitudes from 2^-48 through less than 2^32). Adding its half addend can still
+lose a bit that determines the final half rounding: for example,
+`0x3e00 * 0x3c01 + 0x8001` must give `0x3e01`, whereas narrowing an f32 FMA gives
+`0x3e02`. The translation orders the sum operands by magnitude, determines the
+sign of its residual with noncontracting operations, and makes a round-to-odd
+f32 intermediate. The subsequent integer half conversion rounds once in the
+requested direction, including subnormals, ties, finite overflow and signed
+zeros. Tests also simulate all four host f32 rounding directions; the residual
+sign does not depend on host ties-to-even. Elementary transcendental operations
+retain the host f32 approximation before half narrowing; exp2 bounds finite
+exponents before evaluation so premature f32 overflow/underflow cannot destroy
+directed half rounding. Sine/cosine reduce turns around the nearest quarter,
+keeping tiny arguments and exact quadrantal values instead of multiplying a
+large argument by an approximate f32 2*pi. Arithmetic zero signs and nonfinite
+cases are selected by integer bits, including exact cancellation under a host
+rounding direction different from the guest's.
+
+`OpQuantizeToF16` alone is **not** an exact half fallback: SPIR-V requires it to
+flush half subnormals, and Vulkan leaves its rounding implementation-defined.
+Using it for the default preserve-denormals MODE would be incorrect. The
+integer conversion implements the quantization explicitly instead of assuming
+that opcode or `PackHalf2x16` supplies the requested semantics.
+
+Semantics sources: AMD [RDNA2 ISA](https://docs.amd.com/v/u/en-US/rdna2-shader-instruction-set-architecture),
+sections 3.5, 6.2.2, 6.2.5, 6.4, 6.7, 6.8 and the opcode tables;
+LLVM [AMDGPU kernel descriptor RSRC1 fields](https://llvm.org/docs/AMDGPUUsage.html#kernel-descriptor);
+Khronos [OpQuantizeToF16](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html#OpQuantizeToF16)
+and [Vulkan SPIR-V precision rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html).
+Only selector-layout and default-mode facts were consulted in the local reference
+implementation; no implementation was copied.
+
+Known approximations, where the translation is not bit-exact with the console:
+
+- NaN results are canonicalised to `0x7e00`: the payload and sign of a NaN
+  operand are lost.
+- `v_rcp_f16`, `v_sqrt_f16`, `v_rsq_f16`, `v_log_f16`, `v_exp_f16`, `v_sin_f16`
+  and `v_cos_f16` evaluate the Vulkan f32 operation (which has its own error
+  bound) before the half rounding; under a directed half rounding mode that error
+  can cross a half boundary, e.g. `v_rcp_f16(2.0)` may give `0x37ff` instead of
+  `0x3800` when rounding towards zero or minus infinity. The result also depends
+  on the driver: on an NVIDIA RTX 2070, `v_sin_f16(2^-24)` gives `0x0003` where
+  the evaluator (host `sin`) gives `0x0006`, so the opt-in device run of the trig
+  test fails there (it was reported passing on llvmpipe).
+- `v_fract_f16(-2^-24)` gives 1.0 (`0x3c00`), like this translation's
+  `v_fract_f32` for its smallest negative input: `x - floor(x)` rounds up to one.
+  A hardware clamp of the result below 1.0 is not modelled.
+
+Synthetic LLVM gfx1013 fixtures check the packed third source, independent
+selectors/signs, inline/literal operands, nonpacked high writes, SDWA, inactive
+lanes, mode writes and branch-dependent modes. The FMA oracle is exact: it decodes
+the halves from their bits (not with the conversion under test), sums the
+product and addend as integers in units of 2^-48 (i128), and rounds that once on
+the half lattice. It checks the finite triples among 4096 random FMA candidates
+for each simulated host f32 rounding direction and all guest half rounding
+modes, plus targeted triples whose exponent gap exceeds f64's 53 bits (a product
+of 2^-48 next to 1024 or 65504, where an f64 sum would drop the product). Another
+2048 f32 candidates (including boundary vectors) exercise every one of the 16
+half-rounding/denormal combinations against a lattice oracle that also decodes
+halves from their bits. Real entry-point modules validate in all four stages,
+without native half types. The opt-in Vulkan vectors execute on llvmpipe; no
+RDNA2 device execution is claimed.
+
+Corpus (`nativ64-shader --spirv --stats --subgroup 32`, all stages): 19066
+programs with IR, 18523 structured, 13006 translated and validated by
+`spirv-val` (CS 1316, mesh 6412, PS 4155, VS 1123), the same counts before and
+after the FP16_OVFL, initial f32 MODE and half OMOD refusals: no corpus program
+loses its translation to them.
+
 ## Open questions
 
 - Unverified ALU semantics (no hardware data, the table follows the ISA text / LLVM): sign of
@@ -2618,11 +2743,13 @@ with no persistent cache or GPU allocation.
   with a NaN (the minimum of the others), `v_cube*` (LLVM's description), `v_frexp_*` of
   denormals (treated like zero), `v_cvt_pk_u8_f32` (truncates, saturates to 255), `v_perm_b32`
   selectors 8..11 (sign bits 15, 31, 47, 63), `v_bfe_i32` with offset + width past 32 (the
-  arithmetic shift fills the field), 16-bit VOP2 ops zeroing the high half of the destination.
+  arithmetic shift fills the field). Half VALU partial writes now preserve the other word
+  (see the half VALU section above).
 - f32 denormals and rounding: the emitted code uses the host's (SPIR-V has no per-instruction
   mode; `DenormPreserve` / `RoundingModeRTE` need `SPV_KHR_float_controls`, core in 1.4).
-  A program that writes the f32 bits of MODE is refused; the default MODE of a stage is not
-  decoded yet. `PackHalf2x16` rounds as the host does (llvmpipe: to nearest even);
+  A program that writes the f32 bits of MODE, or whose initial MODE sets them, is refused;
+  FSPX initial MODE is decoded, while FSSM uses the explicit default contract documented
+  above. `PackHalf2x16` rounds as the host does (llvmpipe: to nearest even);
   `v_mad_f32` / `v_mac_f32` are `OpFMul` + `OpFAdd` without `NoContraction`, so a driver may
   fuse them.
 - `s_wqm` is a move in the probe; in a pixel shader it is a quad-wise OR (chunk 8).
