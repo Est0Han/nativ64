@@ -24,8 +24,8 @@ load through a thin adapter.
 
 The library is not tied to one game: the functions it implements are the same for every
 title. Priorities come from the import map, which reads a game's import tables and shows
-what is done and what is left. The first title measured is a large open-world game; more
-titles can be added to the map, and functions shared by many games come first.
+what is done and what is left. Titles are added to the map one at a time, and functions
+shared by many games come first.
 
 ## Stability first
 
@@ -46,7 +46,7 @@ control.
 ## How it fits
 
 ```
- compatibility layer (the "base": VIctory today, any other tomorrow)
+ compatibility layer (the "base": any of them)
         │  the title calls CreateFileW, VirtualAlloc, AcquireSRWLockExclusive...
    ┌────▼─────┐
    │ adapter   │  small, the only part tied to one base
@@ -71,9 +71,8 @@ control.
 
 Figures and how to regenerate the card: [`docs/status.md`](docs/status.md).
 
-Early, and **not playable yet**. Measured on an **RTX 2070**: the legal screens and intro
-are reached, then the first 3D scene, which renders black. A crash ends long runs (the
-title's own hang watchdog fires when its main thread stalls for 30 s; under investigation),
+Early, and **not playable yet**. Measured on an **RTX 2070**: a test title boots and
+reaches its first 3D frames, which do not render correctly yet; long runs are not stable,
 and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
 
 - **Boots natively.** A native PE loader (`nativ64-run`, [`docs/loader.md`](docs/loader.md))
@@ -94,20 +93,19 @@ and speed is a blocker. See [the run status](docs/gpu.md#reported-run-status).
 - **Memory budget.** At **1080p**, the goal is **under 10 GB RAM and 4 GB VRAM**; runs are
   capped at 10 GB of RAM.
 
-Next: fix the black first scene, find the cause of the crash, and improve speed and memory
-use.
+Next: correct 3D rendering, run stability, then speed and memory use.
 
 <details>
 <summary>Historical import-map coverage cards</summary>
 
 These cards are **historical snapshots**, not current coverage of `main`: nativ64 at
-`ddbb2f7`, and the Linux comparison at VIctory `63bcca4`. Refreshing them needs the title's
+`ddbb2f7`, and a Linux comparison with another compatibility layer. Refreshing them needs the title's
 executable and package DLLs, which are not in this repository
 ([refresh commands](docs/import-map.md#readme-chart)).
 
 ![Historical nativ64 coverage at ddbb2f7](docs/import-map-nativ64.svg)
 
-![Historical Linux-native coverage at VIctory 63bcca4](docs/import-map-linux.svg)
+![Historical Linux-native coverage of another compatibility layer](docs/import-map-linux.svg)
 
 </details>
 
@@ -150,7 +148,7 @@ and the frame, draw and shader dumps for debugging are documented in
 an issue or pull request.
 
 To draw the import map you need your own copy of a game's files and, for the base tabs, a
-VIctory checkout next to this repository. See [`docs/import-map.md`](docs/import-map.md).
+checkout of the base next to this repository. See [`docs/import-map.md`](docs/import-map.md).
 
 ## Architecture
 
@@ -196,8 +194,6 @@ host APIs and a Vulkan path, and is meant to sit under any of them.
 
 | Project | Host | Approach | License |
 |---|---|---|---|
-| [VIctory](https://github.com/Marvisak/VIctory) | Windows | Compatibility layer: the title's x64 code runs natively, console libraries reimplemented, RDNA2 shaders recompiled to DXIL | GPL-3.0 |
-| [DexNom Runtime](https://github.com/DexNom/VIctory) | Windows | Fork of VIctory focused on Radeon rendering and GPU memory | GPL-3.0 |
 | [XCL](https://github.com/xcl-dev/xcl) | Windows | Compatibility layer in the spirit of Wine/Proton: own console libraries, RDNA2 shaders recompiled through HLSL to DXIL | GPL-2.0 |
 | **nativ64** | **Linux** | Windows host APIs rewritten natively, a PE loader, Xbox Direct3D 12 on Vulkan (in progress) | MIT OR Apache-2.0 |
 
