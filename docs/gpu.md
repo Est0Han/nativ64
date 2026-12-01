@@ -645,6 +645,10 @@ for that submission: compiling its misses one after the other can hold it for te
   (a draw the replay skipped prints `not drawn`). The copies stay in host buffers until the
   frame's submission ends (at most 96 and 2 GiB), then are written and freed. Combine with
   `NATIV64_DUMP_FROM` to reach the frame sooner.
+- `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
+  skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
+  `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which
+  refused pipeline costs a scene most (`backend/vk/skiptally.rs`).
 - `NATIV64_DUMP_AFTER_SLOW=<ms>` (with `NATIV64_DUMP_FROM`): once a present comes more than `<ms>`
   after the previous one (a scene load stalls the replay), every later frame is dumped, and
   `NATIV64_DUMP_DRAWS=slow+<n>` names the `n`th frame after that stall. Frame numbers drift by

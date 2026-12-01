@@ -1164,9 +1164,16 @@ impl<'g> VkBackend<'g> {
                 self.stats.mesh_dispatches += 1;
                 self.mesh_command(d, cb, c);
             }
-            C::ExecuteIndirect { .. } => {
+            C::ExecuteIndirect {
+                signature, count, ..
+            } => {
                 self.stats.draws += 1;
                 self.stats.draw_skips.state += 1;
+                super::skiptally::note(
+                    "indirect",
+                    || indirect_shape(*signature, *count),
+                    "ExecuteIndirect is not replayed",
+                );
             }
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
@@ -1838,6 +1845,32 @@ impl Drop for VkBackend<'_> {
             self.tex.ring.destroy(self.gpu);
             self.tex.destroy(&self.gpu.device);
         }
+    }
+}
+
+/// What an `ExecuteIndirect` runs, for the skip tally: its signature's argument types
+/// (`D3D12_INDIRECT_ARGUMENT_TYPE`), record stride and whether a count buffer gives the count.
+fn indirect_shape(signature: usize, count: usize) -> String {
+    use crate::d3d12::signature::CommandSignatureData;
+    use crate::xobj::{Iface, XObject};
+    let ptr = signature as *mut std::ffi::c_void;
+    // SAFETY: the pointer was recorded from the title's live signature object (checked by its
+    // interface before its data is read).
+    let sig = (signature != 0
+        && unsafe { XObject::<CommandSignatureData>::prefix(ptr).iface() }
+            == Iface::CommandSignature)
+        .then(|| unsafe { XObject::<CommandSignatureData>::data(ptr) });
+    match sig {
+        Some(s) => {
+            let types: Vec<String> = s.arguments.iter().map(|a| a[0].to_string()).collect();
+            format!(
+                "[types {} stride {}{}]",
+                types.join(","),
+                s.stride,
+                if count != 0 { " counted" } else { "" }
+            )
+        }
+        None => format!("[signature {signature:#x}]"),
     }
 }
 

@@ -85,6 +85,7 @@ impl Backend for VulkanBackend {
             a.target - b.target,
             a.state - b.state
         )));
+        vk::skiptally::present();
         self.0.present_planes(planes, window);
     }
 }

@@ -33,6 +33,7 @@ mod replay;
 mod residency;
 mod rootblock;
 mod sampler;
+pub(crate) mod skiptally;
 mod staging;
 pub(crate) mod subgroup;
 mod swapchain;

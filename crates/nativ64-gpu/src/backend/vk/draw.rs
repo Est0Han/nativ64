@@ -631,6 +631,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
                 };
                 *n += 1;
+                super::skiptally::note("draw", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("draw skipped: {why}"));
                 if crate::backend::trace::enabled() {
                     // Under NATIV64_TRACE_DRAWS: each (pipeline, reason) once, with the
@@ -664,6 +665,7 @@ impl<'g> VkBackend<'g> {
                 };
                 *n += 1;
                 count(counter, 1);
+                super::skiptally::note("mesh", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("mesh dispatch skipped: {why}"));
             }
         }
