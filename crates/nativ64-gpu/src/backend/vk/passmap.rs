@@ -728,7 +728,7 @@ impl VkBackend<'_> {
             return;
         };
         // A volume is looked at in its middle slice.
-        let z = (img.depth / 2) as i32;
+        let z = (mip_size(img.depth, mip) / 2) as i32;
         let regions: Vec<vk::BufferImageCopy> = rows
             .iter()
             .enumerate()
