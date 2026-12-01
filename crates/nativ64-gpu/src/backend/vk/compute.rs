@@ -81,6 +81,7 @@ impl VkBackend<'_> {
                     Skip::Target(w) | Skip::State(w) => (&mut self.stats.dispatch_skips.state, w),
                 };
                 *n += 1;
+                self.pm.note_skip(&why);
                 super::skiptally::note("dispatch", || self.describe_bound_pipeline(), &why);
                 log_once(format!("dispatch skipped: {why}"));
             }

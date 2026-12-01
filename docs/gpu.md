@@ -653,6 +653,15 @@ for that submission: compiling its misses one after the other can hold it for te
   (a draw the replay skipped prints `not drawn`). The copies stay in host buffers until the
   frame's submission ends (at most 96 and 2 GiB), then are written and freed. Combine with
   `NATIV64_DUMP_FROM` to reach the frame sooner.
+- `NATIV64_PASS_MAP=<dir>`: a map of one frame, pass by pass (`backend/vk/passmap.rs`), to find
+  where a picture is lost. Creating `<dir>/arm` maps the next whole frame into
+  `<dir>/frame_NNNNN_passes.txt`: each dispatch, indirect execution, clear, copy and run of draws
+  on the same attachments, with its pipelines, what was replayed or skipped (and why), and the
+  views its root tables declare. Images are sampled by 64 evenly spread rows (outputs after the
+  pass, inputs before their first read of the frame) and reported as `ALL ZERO` or with the count
+  of non-zero texels per channel; buffers (first MiB) show their state after the submission. The
+  present line lists the planes. Pass numbers written in the arm file keep every row of those
+  passes and write their images as PNGs. At most 6000 passes and 768 MiB of samples a submission.
 - `NATIV64_SKIP_TALLY=<frames>` counts the draws, mesh dispatches and dispatches the replay
   skipped, per (kind, pipeline serial and stage hashes, reason with its numbers folded), and every
   `<frames>` presented frames prints the 25 biggest (`skip tally` lines), then starts over: which

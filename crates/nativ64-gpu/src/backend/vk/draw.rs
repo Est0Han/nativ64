@@ -101,6 +101,16 @@ impl Default for ListState {
 }
 
 impl ListState {
+    /// The render target view handles bound.
+    pub(super) fn targets(&self) -> &[u64] {
+        &self.targets
+    }
+
+    /// The depth view handle bound.
+    pub(super) fn depth(&self) -> Option<u64> {
+        self.depth
+    }
+
     fn apply(&mut self, c: &Command) {
         match c {
             Command::SetPipeline { pipeline } => self.pipeline = *pipeline,
@@ -631,6 +641,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.draw_skips.state, w),
                 };
                 *n += 1;
+                self.pm.note_skip(&why);
                 super::skiptally::note("draw", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("draw skipped: {why}"));
                 if crate::backend::trace::enabled() {
@@ -664,6 +675,7 @@ impl<'g> VkBackend<'g> {
                     Skip::State(w) => (&mut self.stats.mesh_skips.state, w, Count::MeshState),
                 };
                 *n += 1;
+                self.pm.note_skip(&why);
                 count(counter, 1);
                 super::skiptally::note("mesh", || self.describe_bound_pipeline(), &why);
                 log_once_pattern(format!("mesh dispatch skipped: {why}"));

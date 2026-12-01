@@ -212,6 +212,7 @@ impl<'g> VkBackend<'g> {
             let line = self.memory_line();
             eprintln!("{line}");
         }
+        self.pass_map_present(planes);
         let composed = self.compose_planes(planes);
         // Alone, the first plane that has an image (not always plane 0) and its rectangle.
         let (resource, rect) = first_drawn(planes, |r| self.colour_image(r).is_some());

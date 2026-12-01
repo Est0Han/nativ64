@@ -22,6 +22,7 @@ mod mesh;
 #[cfg(test)]
 mod mesh_tests;
 mod parallel;
+mod passmap;
 mod pipecache;
 mod pipeline;
 #[cfg(test)]
