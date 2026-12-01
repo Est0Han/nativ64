@@ -343,11 +343,11 @@ mod trace {
     }
 }
 
-/// The largest SPIR-V module handed to the driver, in words (4 MiB). The NVIDIA compiler
+/// The largest SPIR-V module handed to the driver, in words (8 MiB). The NVIDIA compiler
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
-/// minutes, holding its execute (and the title) the whole time; the largest modules a scene
-/// builds otherwise are under 1 MB.
-const MAX_MODULE_WORDS: usize = 1 << 20;
+/// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
+/// passes that write and read its flags are 4.9 to 7.6 MiB and compile in seconds.
+const MAX_MODULE_WORDS: usize = 2 << 20;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
 fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
@@ -1402,7 +1402,7 @@ mod size_tests {
         let e = fits_the_driver(&[("vertex", &small), ("pixel", &big)]).unwrap_err();
         assert_eq!(
             e,
-            "the pixel module is 8.0 MiB of SPIR-V, above the 4 MiB the driver is given"
+            "the pixel module is 16.0 MiB of SPIR-V, above the 8 MiB the driver is given"
         );
     }
 }

@@ -393,21 +393,24 @@ fn type_masks_with(f: &Func, seeds: &HashSet<Val>) -> Masks {
     // reads "a mask" in the next. Only what is reached from a mask by what defines it, or
     // made of the constants 0 / -1, stays one.
     let optimistic = std::mem::replace(&mut m.masks, ground);
+    let is_const = |s: &Src| matches!(s, Src::Const(0) | Src::Const(u32::MAX) | Src::Undef);
     loop {
         let mut changed = false;
         for c in &cands {
             let (ok, dsts): (bool, Vec<Val>) = match *c {
                 Cand::Phi(b, k) => {
                     let p = &f.blocks[b].phis[k];
-                    let ok = p.args.iter().all(|(_, s)| m.src_ok(s))
-                        && p.args.iter().any(|(_, s)| m.is_mask_src(s));
+                    // the arguments are what the optimistic typing allows; one of them has to
+                    // be grounded already
+                    let ok = p.args.iter().all(|(_, s)| {
+                        is_const(s) || matches!(s, Src::Val(v) if optimistic.contains(v))
+                    }) && p.args.iter().any(|(_, s)| m.is_mask_src(s));
                     (ok, vec![p.dst])
                 }
                 Cand::Op(b, k, op) => {
                     let inst = &f.blocks[b].insts[k];
-                    let ok = mask_srcs(inst, op).all(|s| m.bit_src_ok(&s))
-                        && (mask_srcs(inst, op).any(|s| m.is_mask_src(&s))
-                            || (!op.copy && mask_srcs(inst, op).all(|s| m.src_ok(&s))));
+                    let ok = mask_srcs(inst, op).any(|s| m.is_mask_src(&s))
+                        || (!op.copy && mask_srcs(inst, op).all(|s| is_const(&s)));
                     (ok, mask_dsts(inst).collect())
                 }
             };
