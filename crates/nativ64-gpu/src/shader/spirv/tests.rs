@@ -9880,3 +9880,71 @@ fn first_set_preserves_uniform_scalar_bits_in_unlaunched_halves() {
         }
     }
 }
+
+/// A loop whose trip count is a per-lane value, as compilers lower it: a scalar counter,
+/// `v_cmpx` keeps the lanes that reached their count, `s_andn2` drops them from the lanes
+/// still looping, and the loop goes on while any lane is left.
+const PER_LANE_COUNT_LOOP: [&str; 15] = [
+    "[w64] v_mov_b32 v4, 0",
+    "[w64] s_mov_b64 s[4:5], exec",
+    "[w64] v_cmpx_ne_u32 0, v3",
+    "[w64] s_cbranch_execz 10",
+    "[w64] s_mov_b64 s[18:19], exec",
+    "[w64] s_mov_b32 s7, 0",
+    "[w64] s_branch 1",
+    "[w64] s_and_b64 exec, s[20:21], s[18:19]",
+    "[w64] s_mov_b64 s[20:21], exec",
+    "[w64] v_add_nc_u32 v4, 1, v4",
+    "[w64] s_add_i32 s7, s7, 1",
+    "[w64] v_cmpx_eq_u32 s7, v3",
+    "[w64] s_andn2_b64 s[18:19], s[18:19], exec",
+    "[w64] s_cbranch_scc1 -7",
+    "[w64] s_mov_b64 exec, s[4:5]",
+];
+
+#[test]
+fn a_loop_runs_each_lane_its_own_count() {
+    let (fun, s) = wave_ok(&PER_LANE_COUNT_LOOP);
+    let p = translate(&fun, &s).unwrap();
+    validate(&p.words);
+    for (l, o) in wave(&fun, &s, 64, |l| vec![(V3, l % 5)]).iter().enumerate() {
+        assert_eq!(get(o, V4), l as u32 % 5, "lane {l}");
+    }
+    let run = runner(&p);
+    for n in [0, 1, 7] {
+        let ins = [(V3, n)];
+        let out = interp(&fun, &s, &ins).unwrap();
+        assert_eq!(get(&out, V4), n);
+        on_gpu(&run, &p, &PER_LANE_COUNT_LOOP, &ins, &out);
+    }
+}
+
+#[test]
+fn a_loop_with_a_runaway_count_leaves_at_the_trip_limit() {
+    let (fun, s) = wave_ok(&PER_LANE_COUNT_LOOP);
+    let p = translate(&fun, &s).unwrap();
+    validate(&p.words);
+    // the limit is compared in the module (OpConstant %u32 <id> LOOP_LIMIT)
+    assert!(
+        p.words
+            .windows(4)
+            .any(|w| w[0] == (4 << 16) | spirv::Op::Constant as u32
+                && w[3] == super::emit::LOOP_LIMIT)
+    );
+    // a count no lane would reach for billions of trips: the device leaves the loop at the
+    // limit (the evaluator, which follows the console, would not)
+    let Some(run) = runner(&p) else {
+        return;
+    };
+    let words: Vec<u32> = p
+        .inputs
+        .iter()
+        .map(|r| if *r == V3 { u32::MAX } else { 0 })
+        .collect();
+    let got = {
+        let _l = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        run.go(&words).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let k = p.outputs.iter().position(|k| *k == (V4, false)).unwrap();
+    assert_eq!(got[k], super::emit::LOOP_LIMIT);
+}

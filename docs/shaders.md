@@ -1366,7 +1366,13 @@ it says otherwise.
      mask pair holds the lane's bit in both dwords (a pair is one bit, as the branch tests
      read it); the lane is console lane 0, so a scalar read as a mask is its bit 0.
    * Flow: `Block` and `Loop` are `OpLoopMerge` with a continue block that only goes back;
-     a multi-level `Br` stores a `target` code (block * 2 + kind + 1) in a function variable,
+     a `Loop`'s continue block also counts the invocation's trips and leaves through the
+     merge after `LOOP_LIMIT` (2^20, `emit.rs`), as if the loop had ended. A trip count read
+     from memory the host never wrote, or wrote late, can be billions: one such dispatch
+     (`[1, 1, 1]`, a loop until a scalar counter equals a per-lane count) kept the GPU busy
+     until the device was lost at the title's first autosave. VIctory (`LOOP_LIMIT`, 2^20)
+     and XCL (`LOOP_GUARD`, 2^16) cap their loops the same way. Atomic compare-exchange
+     loops are not capped. A multi-level `Br` stores a `target` code (block * 2 + kind + 1) in a function variable,
      breaks, and the `forwards` re-tests after each merge (reset to 0 where it resolves).
      Phi dsts need no copies: they share the register variable with their inputs; only a
      phi input that is a folded constant is stored, at the end of its predecessor, after the

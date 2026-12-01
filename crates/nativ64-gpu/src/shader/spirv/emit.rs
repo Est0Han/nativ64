@@ -58,6 +58,12 @@ impl From<Unsupported> for SpirvError {
 
 type R<T> = Result<T, SpirvError>;
 
+/// The most times one invocation goes round a translated loop before leaving it as if it had
+/// ended. A trip count read from memory the host never wrote, or wrote late, can be billions
+/// (a loop that runs until its counter equals such a count): that keeps the GPU in one
+/// dispatch until the driver loses the device. A loop that ends by itself never comes near.
+pub(crate) const LOOP_LIMIT: u32 = 1 << 20;
+
 fn bad<T>(s: &str) -> R<T> {
     Err(SpirvError::Malformed(s.to_string()))
 }
@@ -1726,7 +1732,7 @@ impl Tr<'_> {
     }
 
     /// A one-trip (`Block`) or looping (`Loop`) construct: `OpLoopMerge` with a continue block
-    /// that only goes back to the header.
+    /// that goes back to the header; a loop's also leaves after `LOOP_LIMIT` trips.
     fn construct(
         &mut self,
         target: Target,
@@ -1736,6 +1742,18 @@ impl Tr<'_> {
     ) -> R<()> {
         let (hdr, body_l, cont, merge) =
             (self.g.m.id(), self.g.m.id(), self.g.m.id(), self.g.m.id());
+        // A loop's trip counter, reset each time the loop is entered (see `LOOP_LIMIT`).
+        let trips = looping.then(|| {
+            let tu = self.g.t_u32();
+            let pf = self.g.t_ptr(StorageClass::Function, tu);
+            let v = self.g.m.id();
+            self.g
+                .locals
+                .extend(inst(Op::Variable, &[pf, v, StorageClass::Function as u32]));
+            let z = self.g.k(0);
+            self.g.store(v, z);
+            v
+        });
         self.g.branch(hdr);
         self.g.label(hdr);
         self.g.op0(Op::LoopMerge, &[merge, cont, 0]);
@@ -1754,7 +1772,19 @@ impl Tr<'_> {
             self.g.branch(if looping { cont } else { merge });
         }
         self.g.label(cont);
-        self.g.branch(hdr);
+        match trips {
+            Some(v) => {
+                let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+                let n = self.g.load(tu, v);
+                let one = self.g.k(1);
+                let n = self.g.op(Op::IAdd, tu, &[n, one]);
+                self.g.store(v, n);
+                let limit = self.g.k(LOOP_LIMIT);
+                let again = self.g.op(Op::ULessThan, tb, &[n, limit]);
+                self.g.term(Op::BranchConditional, &[again, hdr, merge]);
+            }
+            None => self.g.branch(hdr),
+        }
         self.g.label(merge);
         for &t in forwards {
             self.forward(t)?;

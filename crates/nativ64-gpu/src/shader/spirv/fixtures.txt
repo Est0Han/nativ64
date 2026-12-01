@@ -1083,3 +1083,18 @@ c102047e	v_mov_b32 v2, 0xffffffff
 001170e001080380	buffer_store_dword v8, v1, s[12:15], 0 offen offset:256
 001270e001090380	buffer_store_dword v9, v1, s[12:15], 0 offen offset:512
 0400d8d801000009	ds_read_b32 v9, v1 offset:4
+8002087e	[w64] v_mov_b32 v4, 0
+7e0484be	[w64] s_mov_b64 s[4:5], exec
+8006aa7d	[w64] v_cmpx_ne_u32 0, v3
+0a0088bf	[w64] s_cbranch_execz 10
+7e0492be	[w64] s_mov_b64 s[18:19], exec
+800387be	[w64] s_mov_b32 s7, 0
+010082bf	[w64] s_branch 1
+1412fe87	[w64] s_and_b64 exec, s[20:21], s[18:19]
+7e0494be	[w64] s_mov_b64 s[20:21], exec
+8108084a	[w64] v_add_nc_u32 v4, 1, v4
+07810781	[w64] s_add_i32 s7, s7, 1
+0706a47d	[w64] v_cmpx_eq_u32 s7, v3
+127e928a	[w64] s_andn2_b64 s[18:19], s[18:19], exec
+f9ff85bf	[w64] s_cbranch_scc1 -7
+0404febe	[w64] s_mov_b64 exec, s[4:5]
