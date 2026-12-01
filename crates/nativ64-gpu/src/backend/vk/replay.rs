@@ -281,6 +281,9 @@ pub struct VkBackend<'g> {
     /// The title memory the GPU wrote in the submission (copies, fills, value writes): the
     /// write watch does not see it, so the textures over it are looked at again afterwards.
     gpu_written: Vec<(usize, usize)>,
+    /// Tests: every staging buffer request fails.
+    #[cfg(test)]
+    no_staging: bool,
     /// The device memory of `images` and `placed`.
     heap: ImageHeap,
     pub(super) tex: TexState,
@@ -516,6 +519,8 @@ impl<'g> VkBackend<'g> {
             images: HashMap::default(),
             placed: HashMap::default(),
             gpu_written: Vec::new(),
+            #[cfg(test)]
+            no_staging: false,
             tex: TexState::default(),
             draw: super::draw::DrawState::new(gpu),
             stats: ReplayStats::default(),
@@ -1167,6 +1172,10 @@ impl<'g> VkBackend<'g> {
     }
 
     fn staging(&self, data: &[u8], staging: &mut Vec<Staging>) -> Result<vk::Buffer> {
+        #[cfg(test)]
+        if self.no_staging {
+            return Err(super::VkError::NoMemoryType);
+        }
         stage_bytes(self.gpu, data, staging)
     }
 
@@ -1479,8 +1488,14 @@ impl<'g> VkBackend<'g> {
             true => match self.staging(&vec![0; len as usize], staging) {
                 Ok(b) => Some(b),
                 Err(e) => {
-                    log_once(format!("no staging for an overlapping copy: {e}"));
-                    self.stats.skipped += 1;
+                    // the CPU does the memmove now (out of GPU order, like the other
+                    // fallback): dropping the copy would leave the destination stale
+                    log_once(format!(
+                        "no staging for an overlapping copy, on the CPU: {e}"
+                    ));
+                    // SAFETY: the caller checked both ranges lie in committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+                    self.stats.copies += 1;
                     return;
                 }
             },
@@ -2389,6 +2404,25 @@ pub(super) mod tests {
         assert_eq!(&page[0x200..0x20a], &[9, 8, 7, 6, 9, 8, 7, 6, 9, 8]);
         assert_eq!(b.stats.copies, 2);
         assert_eq!(b.stats.skipped, 1);
+    }
+
+    #[test]
+    fn an_overlapping_copy_without_staging_runs_on_the_cpu() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        b.no_staging = true;
+        let a = super::super::draw::tests::title_memory(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        b.execute(&[vec![Command::CopyMemory {
+            dst: a + 4,
+            src: a,
+            len: 8,
+            flags: 0,
+        }]]);
+        // SAFETY: the page is committed.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 12) };
+        assert_eq!(page, &[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!((b.stats.copies, b.stats.skipped), (1, 0));
     }
 
     #[test]
