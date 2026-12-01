@@ -1274,7 +1274,13 @@ in the record and convert in the shader (chunk 9).
 **Instructions.** SMEM `s_load*`/`s_buffer_load*` → BDA loads (bounds-checked against the
 record size: out of range reads 0, as RDNA2 robust buffers do **[spec]**); MUBUF
 `buffer_load/store_dword*` (`offen`/`idxen`, `inst_offset`, `soffset`) → BDA with the same
-check; MIMG `image_sample*` → `OpImageSample*` on `OpSampledImage(textures[i], samplers[j])`
+check. A raw store of 2 or 4 dwords is one vector `OpStore` (`Aligned` 8 or 16) when the
+whole access is in range at an address aligned to its size, else one checked store per dword
+(as 3-dword stores always are). Title memory is imported host memory, and the width decides
+the GPU time: on an RTX 2070 (PCIe 3 x8), 518,400 invocations writing 16 bytes each took
+85 ms in four 4-byte stores, 40 ms in two 8-byte ones and 1.2 ms in one 16-byte one; a 16-byte
+store declared `Aligned` 4 was no better than four. Loads of the same memory cost the same
+at either width **[seen]**. MIMG `image_sample*` → `OpImageSample*` on `OpSampledImage(textures[i], samplers[j])`
 (`_l`, `_b`, `_d`, `_c`, `_o`, `_lz` variants), `image_load/store` → `OpImageRead/Write` on
 `images[i]`, `image_get_resinfo` → `OpImageQuerySize(Lod)`; `dmask`, `dim`, `a16`, `d16`
 shape the operands. FLAT/GLOBAL → BDA at the address. DS → a `Workgroup` u32 array of the

@@ -1162,3 +1162,11 @@ c103ffbe	s_mov_b32 exec_hi, -1
 0502047e	v_mov_b32_e32 v2, s5
 6a8012bf	s_cmp_eq_u64 vcc, 0
 6a7e12bf	s_cmp_eq_u64 vcc, exec
+ff038ebe80000000	s_mov_b32 s14, 128
+8102087e	v_mov_b32 v4, 1
+83020c7e	v_mov_b32 v6, 3
+84020e7e	v_mov_b32 v7, 4
+180078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:24
+300074e000040380	buffer_store_dwordx2 v[4:5], off, s[12:15], 0 offset:48
+3c0074e000060380	buffer_store_dwordx2 v[6:7], off, s[12:15], 0 offset:60
+780078e000040380	buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:120

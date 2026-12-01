@@ -2051,6 +2051,14 @@ impl<'a> Tr<'a> {
             }
             return Ok(Some(out));
         }
+        if !load && matches!(n, 2 | 4) {
+            let Some(data) = c.srcs[0].get(..n) else {
+                return bad("a buffer store with too few data dwords");
+            };
+            let data: Vec<u32> = data.iter().map(|&d| self.bits_of(d)).collect();
+            self.wide_store(&buf, (off, base), &data, c.active)?;
+            return Ok(Some(out));
+        }
         for j in 0..n {
             let valid = self.in_range(&buf, off, j as u64);
             let a = self.add_k64(base, 4 * j as u64);
@@ -2071,6 +2079,53 @@ impl<'a> Tr<'a> {
             }
         }
         Ok(Some(out))
+    }
+
+    /// Stores `data` (2 or 4 dwords) at byte `off` of `buf` (address `base`): one vector
+    /// store when the whole of it is inside the buffer at an address aligned to its size,
+    /// else dword by dword, each one checked. Title memory is imported host memory, where the
+    /// NVIDIA GPU measured wrote 16 aligned bytes at once tens of times faster than the same
+    /// bytes in four stores (loads cost the same either way).
+    fn wide_store(
+        &mut self,
+        buf: &Buf,
+        (off, base): (u32, u32),
+        data: &[u32],
+        active: Option<u32>,
+    ) -> R<()> {
+        let n = data.len() as u32;
+        let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+        let last = self.in_range(buf, off, u64::from(n - 1));
+        let low = self.g.op(Op::UConvert, tu, &[base]);
+        let (mask, zero) = (self.g.k(4 * n - 1), self.g.k(0));
+        let low = self.g.op(Op::BitwiseAnd, tu, &[low, mask]);
+        let aligned = self.g.op(Op::IEqual, tb, &[low, zero]);
+        let whole = self.and(last, Some(aligned));
+        let whole = self.and(whole, active);
+        let (wide, narrow, merge) = (self.g.m.id(), self.g.m.id(), self.g.m.id());
+        self.g.op0(Op::SelectionMerge, &[merge, 0]);
+        self.g.term(Op::BranchConditional, &[whole, wide, narrow]);
+        self.g.label(wide);
+        let tv = self.g.m.global(Op::TypeVector, None, &[tu, n]);
+        let p = self.g.t_ptr(StorageClass::PhysicalStorageBuffer, tv);
+        let ptr = self.g.op(Op::ConvertUToPtr, p, &[base]);
+        let v = self.g.op(Op::CompositeConstruct, tv, data);
+        // MemoryAccess Aligned
+        self.g.op0(Op::Store, &[ptr, v, 2, 4 * n]);
+        self.g.branch(merge);
+        self.g.label(narrow);
+        for (j, &d) in data.iter().enumerate() {
+            let valid = self.in_range(buf, off, j as u64);
+            let ok = self.and(valid, active);
+            let a = self.add_k64(base, 4 * j as u64);
+            self.guarded(Some(ok), |t| {
+                t.bda_store_u32(a, d);
+                Ok(())
+            })?;
+        }
+        self.g.branch(merge);
+        self.g.label(merge);
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------

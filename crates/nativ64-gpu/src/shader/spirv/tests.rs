@@ -6390,6 +6390,44 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn multi_dword_stores_are_whole_when_aligned_and_checked_when_not() {
+        let mut lines: Vec<&str> = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_mov_b32 s14, 128",
+            "v_mov_b32 v4, 1",
+            "v_mov_b32 v5, 2",
+            "v_mov_b32 v6, 3",
+            "v_mov_b32 v7, 4",
+            // 16-aligned, 8-aligned only, 4-aligned only, and across the end of 128 bytes
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:24",
+            "buffer_store_dwordx2 v[4:5], off, s[12:15], 0 offset:48",
+            "buffer_store_dwordx2 v[6:7], off, s[12:15], 0 offset:60",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0 offset:120",
+        ]);
+        let t = translate_full(&cs_blob(&lines, &CsSpec::new(4 << 1, [1, 1, 1])), None);
+        let stores: Vec<u32> = insts(&t.words)
+            .iter()
+            .filter(|(op, o)| *op == 62 && o.len() == 4 && o[2] == 2)
+            .map(|(_, o)| o[3])
+            .collect();
+        let of = |a: u32| stores.iter().filter(|&&s| s == a).count();
+        assert_eq!((of(16), of(8)), (3, 2), "{stores:?}");
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (out, _) = g
+            .run_stage(&t.words, [1, 1, 1], &[], &[], &[], 128)
+            .unwrap();
+        let mut want = [0u32; 32];
+        want[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        want[6..10].copy_from_slice(&[1, 2, 3, 4]);
+        want[12..14].copy_from_slice(&[1, 2]);
+        want[15..17].copy_from_slice(&[3, 4]);
+        want[30..32].copy_from_slice(&[1, 2]);
+        assert_eq!(&out[..32], &want);
+    }
+
+    #[test]
     fn image_loads_and_stores_use_the_slot_kind() {
         let t = translate_full(&cs_image_copy(&[]), None);
         let w = &t.words;
