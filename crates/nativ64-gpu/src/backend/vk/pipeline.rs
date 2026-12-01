@@ -346,7 +346,8 @@ mod trace {
 /// The largest SPIR-V module handed to the driver, in words (8 MiB). The NVIDIA compiler
 /// did not finish a 22 MB module (a compute program of 333 KB of native code) in ten
 /// minutes, holding its execute (and the title) the whole time; the upscaler's three wave64
-/// passes that write and read its flags are 4.9 to 7.6 MiB and compile in seconds.
+/// passes that write and read its flags are 4.9 to 7.6 MiB and take 40 to 70 seconds
+/// on their first compilation (subsequent runs use the pipeline cache).
 const MAX_MODULE_WORDS: usize = 2 << 20;
 
 /// Refuses a pipeline whose modules the driver would take too long to compile.
@@ -357,7 +358,18 @@ fn fits_the_driver(modules: &[(&str, &[u32])]) -> Result<(), String> {
             (w.len() * 4) as f64 / f64::from(1 << 20),
             (MAX_MODULE_WORDS * 4) >> 20
         )),
-        None => Ok(()),
+        None => {
+            let total = modules
+                .iter()
+                .fold(0usize, |n, (_, w)| n.saturating_add(w.len()));
+            if total > MAX_MODULE_WORDS {
+                return Err(format!(
+                    "the pipeline modules total {:.1} MiB of SPIR-V, above the 8 MiB the driver is given",
+                    total as f64 * 4.0 / f64::from(1 << 20)
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1389,6 +1401,19 @@ mod a8_tests {
 #[cfg(test)]
 mod size_tests {
     use super::*;
+
+    #[test]
+    fn combined_modules_must_fit_the_pipeline_cap() {
+        let half = vec![0u32; MAX_MODULE_WORDS / 2];
+        let extra = [0u32];
+        assert_eq!(
+            fits_the_driver(&[("vertex", &half), ("pixel", &half)]),
+            Ok(())
+        );
+        let e = fits_the_driver(&[("vertex", &half), ("pixel", &half), ("geometry", &extra)])
+            .unwrap_err();
+        assert!(e.starts_with("the pipeline modules total"));
+    }
 
     #[test]
     fn a_module_above_the_cap_is_refused_by_name() {
