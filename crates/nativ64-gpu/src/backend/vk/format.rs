@@ -67,9 +67,11 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         26 => info(F::B10G11R11_UFLOAT_PACK32, COLOR, 4),
         27 | 28 => info(F::R8G8B8A8_UNORM, COLOR, 4),
         29 => info(F::R8G8B8A8_SRGB, COLOR, 4),
+        30 => info(F::R8G8B8A8_UINT, COLOR, 4),
         31 => info(F::R8G8B8A8_SNORM, COLOR, 4),
         33 | 34 => info(F::R16G16_SFLOAT, COLOR, 4),
         35 => info(F::R16G16_UNORM, COLOR, 4),
+        36 => info(F::R16G16_UINT, COLOR, 4),
         37 => info(F::R16G16_SNORM, COLOR, 4),
         39 if ds => info(F::D32_SFLOAT, DEPTH, 4),
         39 | 41 => info(F::R32_SFLOAT, COLOR, 4),
@@ -123,7 +125,13 @@ pub(super) fn is_integer(format: vk::Format) -> bool {
     use vk::Format as F;
     matches!(
         format,
-        F::R32G32B32A32_UINT | F::R32G32_UINT | F::R32_UINT | F::R16_UINT | F::R8_UINT
+        F::R32G32B32A32_UINT
+            | F::R32G32_UINT
+            | F::R32_UINT
+            | F::R16G16_UINT
+            | F::R16_UINT
+            | F::R8G8B8A8_UINT
+            | F::R8_UINT
     )
 }
 
@@ -300,6 +308,8 @@ mod tests {
             (17, vk::Format::R32G32_UINT, 8),
             (57, vk::Format::R16_UINT, 2),
             (62, vk::Format::R8_UINT, 1),
+            (30, vk::Format::R8G8B8A8_UINT, 4),
+            (36, vk::Format::R16G16_UINT, 4),
         ] {
             let f = lookup(dxgi, FLAG_RENDER_TARGET).unwrap();
             assert_eq!((f.format, f.aspect, f.bytes), (format, COLOR, bytes));

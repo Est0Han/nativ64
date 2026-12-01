@@ -2228,6 +2228,7 @@ pub(super) mod tests {
         let mut b = VkBackend::new(&g);
         let wide = texture(8, 4, 17, 1);
         let depth = texture(8, 4, 118, 2);
+        let (bytes, shorts) = (texture(8, 4, 30, 1), texture(8, 4, 36, 1));
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(wide),
@@ -2241,10 +2242,24 @@ pub(super) mod tests {
                 stencil: 1,
                 rects: vec![],
             },
+            Command::ClearRenderTarget {
+                handle: rtv(bytes),
+                color: [1.0, 2.0, 200.0, 255.0],
+                rects: vec![],
+            },
+            Command::ClearRenderTarget {
+                handle: rtv(shorts),
+                color: [300.0, 65535.0, 0.0, 0.0],
+                rects: vec![],
+            },
         ]]);
-        assert_eq!((b.stats.clears, b.stats.skipped), (2, 0));
+        assert_eq!((b.stats.clears, b.stats.skipped), (4, 0));
         let r = b.read_back(wide).unwrap();
         assert!(r.bytes.chunks(8).all(|p| p == [3, 0, 0, 0, 7, 0, 0, 0]));
+        let r = b.read_back(bytes).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == [1, 2, 200, 255]));
+        let r = b.read_back(shorts).unwrap();
+        assert!(r.bytes.chunks(4).all(|p| p == [44, 1, 255, 255]));
     }
 
     #[test]
