@@ -1909,6 +1909,9 @@ impl<'a> Tr<'a> {
             "buffer_atomic_and" => Some(Op::AtomicAnd),
             "buffer_atomic_or" => Some(Op::AtomicOr),
             "buffer_atomic_xor" => Some(Op::AtomicXor),
+            "buffer_atomic_cmpswap" if matches!(self.io(), StageIo::Compute(_)) => {
+                Some(Op::AtomicCompareExchange)
+            }
             _ => None,
         };
         let (load, n) = match name {
@@ -1970,6 +1973,16 @@ impl<'a> Tr<'a> {
                 return bad("a buffer atomic without data");
             };
             let data = self.bits_of(data);
+            // RDNA2 BUFFER_ATOMIC_CMPSWAP uses VDATA = {replacement, comparison}.
+            // Its result (with GLC) replaces only the first VGPR, as lowered by the IR.
+            let compare = if op == Op::AtomicCompareExchange {
+                if c.srcs[0].len() != 2 || c.inst.dsts.len() != usize::from(m.glc) {
+                    return bad("a buffer compare-exchange with the wrong operand width");
+                }
+                Some(self.bits_of(c.srcs[0][1]))
+            } else {
+                None
+            };
             let tu = self.g.t_u32();
             let tmp = self.tmp_var();
             let zero = self.g.k(0);
@@ -1981,7 +1994,11 @@ impl<'a> Tr<'a> {
                 let ptr = t.g.op(Op::ConvertUToPtr, pt, &[base]);
                 // Device scope, relaxed, as for image atomics. glc only controls the result.
                 let (scope, sem) = (t.g.k(1), t.g.k(0));
-                let old = t.g.op(op, tu, &[ptr, scope, sem, data]);
+                let old = if let Some(compare) = compare {
+                    t.g.op(op, tu, &[ptr, scope, sem, sem, data, compare])
+                } else {
+                    t.g.op(op, tu, &[ptr, scope, sem, data])
+                };
                 t.g.store(tmp, old);
                 Ok(())
             })?;

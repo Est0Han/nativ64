@@ -1206,3 +1206,7 @@ ff038ebe80000000	s_mov_b32 s14, 128
 04048abe	[w64] s_mov_b64 s[10:11], s[4:5]
 080484be	[w64] s_mov_b64 s[4:5], s[8:9]
 0a0488be	[w64] s_mov_b64 s[8:9], s[10:11]
+c102067e	v_mov_b32 v3, 0xffffffff
+8702067e	v_mov_b32 v3, 0x7
+0010c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen
+0050c4e001020380	buffer_atomic_cmpswap v[2:3], v1, s[12:15], 0 offen glc
