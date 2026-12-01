@@ -247,6 +247,8 @@ struct Call {
     context: usize,
     identity: usize,
     done: Mutex<bool>,
+    /// Set once the status of the done call is in the block; waiters wait for this.
+    published: Mutex<bool>,
     finished: Condvar,
 }
 
@@ -326,6 +328,7 @@ pub extern "win64" fn XAsyncBegin(
         context: context as usize,
         identity: identity as usize,
         done: Mutex::new(false),
+        published: Mutex::new(false),
         finished: Condvar::new(),
     });
     lock(&CALLS)
@@ -394,11 +397,23 @@ pub extern "win64" fn XAsyncComplete(
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    if result < 0 || required_size == 0 {
-        release(block);
+    let over = result < 0 || required_size == 0;
+    if over {
+        call.provide(OP_CLEANUP, block, 0, std::ptr::null_mut());
     }
-    size.store(required_size, Ordering::Release);
-    status.store(result as u32 as usize, Ordering::Release);
+    {
+        // Published and removed under one lock: a waiter either finds the call and waits, or
+        // finds none and reads the final status.
+        let mut calls = lock(&CALLS);
+        size.store(required_size, Ordering::Release);
+        status.store(result as u32 as usize, Ordering::Release);
+        if over {
+            if let Some(calls) = calls.as_mut() {
+                calls.remove(&(block as usize));
+            }
+        }
+    }
+    *lock(&call.published) = true;
     call.finished.notify_all();
     if routine.is_some() {
         let task = Task::new(block.cast(), complete);
@@ -414,8 +429,8 @@ pub extern "win64" fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRE
     }
     if wait {
         if let Some(call) = call(block) {
-            let done = lock(&call.done);
-            drop(call.finished.wait_while(done, |d| !*d));
+            let published = lock(&call.published);
+            drop(call.finished.wait_while(published, |p| !*p));
         }
     }
     status(block)
@@ -842,6 +857,48 @@ mod tests {
             XTaskQueueCloseHandle(q);
         }
         crate::process::clear_thread_hooks();
+    }
+
+    #[test]
+    fn a_waiter_sees_the_result_while_the_call_is_completing() {
+        // `XAsyncGetStatus(wait)` from another thread during the provider's cleanup, which
+        // runs after the call is marked done and before its status is published.
+        static SEEN: Mutex<Option<std::sync::mpsc::Receiver<HRESULT>>> = Mutex::new(None);
+        static EARLY: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            if op == OP_CLEANUP {
+                // SAFETY: valid provider data.
+                let block = unsafe { (*data).block } as usize;
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    tx.send(XAsyncGetStatus(block as *mut AsyncBlock, true))
+                });
+                // The waiter must still be waiting.
+                if rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+                    EARLY.store(1, Ordering::SeqCst);
+                }
+                *lock(&SEEN) = Some(rx);
+            }
+            S_OK
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut b = block(q);
+        assert_eq!(
+            XAsyncBegin(
+                &mut b,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        XAsyncComplete(&mut b, S_OK, 0);
+        assert_eq!(EARLY.load(Ordering::SeqCst), 0);
+        let rx = lock(&SEEN).take().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(S_OK));
+        XTaskQueueCloseHandle(q);
     }
 
     #[test]
