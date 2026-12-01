@@ -1533,6 +1533,63 @@ fn sweep(asm: &str, want: impl Fn(u32, u32, u32) -> u32) {
 }
 
 #[test]
+fn v_movrels_reads_the_register_m0_past_its_source() {
+    let (v2, v3, v5, v7) = (Reg::V(2), Reg::V(3), Reg::V(5), Reg::V(7));
+    let ins = |m0: u32| {
+        [
+            (Reg::S(0), m0),
+            (v2, 20),
+            (v3, 30),
+            (Reg::V(4), 40),
+            (v5, 50),
+            (Reg::V(6), 60),
+            (v7, 70),
+        ]
+    };
+    let (a, b, c, d) = (ins(0), ins(1), ins(5), ins(9));
+    check(
+        &["s_mov_b32 m0, s0", "v_movrels_b32 v7, v2"],
+        &[
+            (&a, &[(v7, 20)]),
+            (&b, &[(v7, 30)]),
+            (&c, &[(v7, 70)]),
+            // past every register the program has: no value (undefined on the console)
+            (&d, &[(v7, 0)]),
+        ],
+    );
+}
+
+#[test]
+fn v_movrels_in_a_waterfall_loop_reads_each_lanes_own_index() {
+    // the compiler's dynamic register indexing: one pass per distinct index
+    let asm = [
+        "s_mov_b32 s4, exec_lo",
+        "v_readfirstlane_b32 s2, v1",
+        "v_cmp_eq_u32_e32 vcc_lo, s2, v1",
+        "s_and_saveexec_b32 s3, vcc_lo",
+        "s_mov_b32 m0, s2",
+        "v_movrels_b32 v6, v2",
+        "s_xor_b32 exec_lo, exec_lo, s3",
+        "s_cbranch_execnz 65529",
+        "s_mov_b32 exec_lo, s4",
+    ];
+    let ins = |k: u32| {
+        [
+            (Reg::V(1), k),
+            (Reg::V(2), 7),
+            (Reg::V(3), 8),
+            (Reg::V(4), 9),
+        ]
+    };
+    let (a, b, c) = (ins(0), ins(1), ins(2));
+    let v6 = Reg::V(6);
+    check(
+        &asm,
+        &[(&a, &[(v6, 7)]), (&b, &[(v6, 8)]), (&c, &[(v6, 9)])],
+    );
+}
+
+#[test]
 fn v_swap_exchanges_two_registers_in_the_active_lanes() {
     let asm = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",

@@ -239,8 +239,12 @@ SSA over 32-bit register dwords, one function per program:
   defined the register). Folded instructions leave no `Inst`; their SCC folds too. Phis go on
   the iterated dominance frontier of the registers that are read somewhere, then trivial and
   dead phis are removed. `Func` carries `idom` and `rpo` for chunks 4-5. Encodings the decoder
-  does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movrel*`, scalar atomics,
-  MUBUF-to-LDS are typed `IrError`s.
+  does not read, and `s_setpc/swappc/rfe/call`, `s_movrel*`, `v_movreld*`/`v_movrelsd*`,
+  scalar atomics, MUBUF-to-LDS are typed `IrError`s. `v_movrels_b32 vD, vS` (`vD = v[S + M0]`,
+  a compiler's dynamic indexing of a register array, inside a waterfall loop on the index)
+  reads M0 and every VGPR from S to 255 (`MOVREL_VGPRS`; one never written reads `undef`); the
+  emitter selects among them by M0, an index past them reads 0 (the console's value there is
+  unspecified **[unverified]**), and the result is never uniform.
   **Chunk 4b** (`ir.rs`): MIMG, MTBUF, DS, VOP3P and FLAT/GLOBAL/SCRATCH are lowered. Data dwords
   follow the decoder (dmask channels, halved by d16, plus one dword for tfe or lwe, which only
   loads accept); NSA address lists name each register; resource and sampler are SGPR quads

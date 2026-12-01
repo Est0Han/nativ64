@@ -2893,6 +2893,44 @@ impl<K: Backend> X<'_, K> {
         match name {
             // -- moves and bit operations
             "v_mov_b32" | "v_readfirstlane_b32" | "v_readlane_b32" => Ok(Res::v(self.v(0)?)),
+            // `v[S + M0]`: the IR reads v[S] as the source and v[S+1..] as implicit reads
+            // (`ir.rs`); an index past them reads 0
+            "v_movrels_b32" => {
+                if self.mods != Mods::default() || self.i.sdwa.is_some() || self.i.dpp.is_some() {
+                    return Err(self.un());
+                }
+                let base = match self.c.inst.srcs[0].first() {
+                    Some(_) => match self.i.operands.last() {
+                        Some(Operand::Reg { code, .. }) if *code >= 256 => *code - 256,
+                        _ => return Err(self.un()),
+                    },
+                    None => return Err(self.un()),
+                };
+                let Some(m0) = self.c.imps.iter().find(|(r, _)| *r == Reg::M0).map(|p| p.1) else {
+                    return Err(self.un());
+                };
+                let index = self.as_v(m0);
+                let mut regs: Vec<(u16, Opd<K>)> = self
+                    .c
+                    .imps
+                    .iter()
+                    .filter_map(|(r, o)| match r {
+                        Reg::V(n) if *n > base => Some((*n - base, *o)),
+                        _ => None,
+                    })
+                    .collect();
+                regs.sort_by_key(|r| r.0);
+                regs.dedup_by_key(|r| r.0);
+                let mut out = self.k(0);
+                let first = self.v(0)?;
+                for (k, o) in std::iter::once((0, Opd::V(first))).chain(regs) {
+                    let v = self.as_v(o);
+                    let at = self.k(u32::from(k));
+                    let hit = self.b.icmp(ICmp::Eq, index, at);
+                    out = self.b.select(hit, v, out);
+                }
+                Ok(Res::v(out))
+            }
             // the destination gets the source and the source the destination's old value
             "v_swap_b32" => Ok(Res {
                 data: vec![Opd::V(self.v(0)?), Opd::V(self.v(1)?)],

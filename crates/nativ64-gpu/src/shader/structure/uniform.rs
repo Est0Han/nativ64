@@ -748,6 +748,7 @@ fn inst_uniform(
     if (load && after_store)
         || !(alu || load)
         || n.starts_with("v_mbcnt")
+        || n.starts_with("v_movrel")
         || n.starts_with("v_permlane")
         || n.starts_with("v_writelane")
         || n.starts_with("v_readlane")

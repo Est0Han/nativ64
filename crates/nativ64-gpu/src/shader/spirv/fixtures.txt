@@ -1284,3 +1284,12 @@ ff0387beac4f0111	s_mov_b32 s7, 0x11014fac
 810200f4600000fa	s_load_dword s10, s[2:3], 0x60
 0a02067e	v_mov_b32 v3, s10
 00007ce000010180	buffer_store_dwordx3 v[1:3], off, s[4:7], 0
+0003fcbe	s_mov_b32 m0, s0
+02870e7e	v_movrels_b32 v7, v2
+7e0384be	s_mov_b32 s4, exec_lo
+0105047e	v_readfirstlane_b32 s2, v1
+0202847d	v_cmp_eq_u32_e32 vcc_lo, s2, v1
+0203fcbe	s_mov_b32 m0, s2
+02870c7e	v_movrels_b32 v6, v2
+7e037e89	s_xor_b32 exec_lo, exec_lo, s3
+f9ff89bf	s_cbranch_execnz 65529
