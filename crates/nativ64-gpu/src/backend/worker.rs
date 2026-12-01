@@ -71,9 +71,13 @@ impl<W> Fifo<W> {
         let present = (self.is_present)(&w);
         let frames = (self.frames)().max(1);
         let mut s = self.lock();
+        // blocked on the GPU thread: its compiles and imports now hold the title up
+        let mut held = None;
         while s.items.len() >= MAX_QUEUED || (present && s.presents >= frames) {
+            held.get_or_insert_with(nativ64::stall::waiting);
             s = self.wait(s);
         }
+        drop(held);
         if present {
             s.presents += 1;
         }
@@ -86,7 +90,9 @@ impl<W> Fifo<W> {
     pub(crate) fn drain(&self) {
         let mut s = self.lock();
         let target = s.pushed;
+        let mut held = None;
         while s.done < target {
+            held.get_or_insert_with(nativ64::stall::waiting);
             s = self.wait(s);
         }
     }
@@ -140,6 +146,8 @@ fn fifo() -> Option<&'static Fifo<Work>> {
         let spawned = std::thread::Builder::new()
             .name("nativ64-gpu".into())
             .spawn(|| loop {
+                // idempotent: marks this thread's compiles and imports as the GPU thread's
+                nativ64::stall::mark_gpu_thread();
                 if !FIFO.serve_one(&mut run) {
                     // Going on would let the signals after the lost item advance fences over
                     // work that never ran: the title would read results that are not there.

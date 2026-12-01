@@ -8,6 +8,10 @@
 //! overlapping marked work that lasts half a second or more returns after more than two
 //! seconds, and so does one during which shorter pieces of it took that long in all (traced).
 //! `NATIV64_STALL_SHIM=0` turns this off.
+//!
+//! Work marked on the GPU thread ([`mark_gpu_thread`]) holds the title up only while a title
+//! thread is blocked on that thread ([`waiting`]): the title otherwise runs on, and its
+//! sleeps are not stretched for work it does not wait for.
 
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -38,8 +42,12 @@ struct Stalls {
 /// is: calls that overlap, on any threads, count their time once.
 /// Times are milliseconds since `now`'s first call, plus one.
 struct State {
-    /// Calls in progress.
+    /// Calls in progress on title threads.
     calls: u32,
+    /// Calls in progress on the GPU thread: a stall only while `waiters` is not 0.
+    deferred: u32,
+    /// Title threads blocked on the GPU thread.
+    waiters: u32,
     /// When the current busy period began (meaningful while `calls` is not 0).
     since: u64,
     /// When the last stall ended, 0 when there was none.
@@ -54,36 +62,50 @@ fn now() -> u64 {
 }
 
 impl State {
-    fn begin(&mut self, at: u64) {
-        if self.calls == 0 {
-            self.since = at;
-        }
-        self.calls += 1;
+    /// Whether the title is held up now.
+    fn active(&self) -> bool {
+        self.calls != 0 || (self.deferred != 0 && self.waiters != 0)
     }
 
-    fn end(&mut self, at: u64) {
-        self.calls -= 1;
-        if self.calls == 0 {
-            let took = at.saturating_sub(self.since);
-            self.total += took;
-            if took >= STALL.as_millis() as u64 {
-                self.ended = at;
+    /// Applies `change`, opening or closing the busy period if it flips `active`.
+    fn change(&mut self, at: u64, change: impl FnOnce(&mut State)) {
+        let before = self.active();
+        change(self);
+        match (before, self.active()) {
+            (false, true) => self.since = at,
+            (true, false) => {
+                let took = at.saturating_sub(self.since);
+                self.total += took;
+                if took >= STALL.as_millis() as u64 {
+                    self.ended = at;
+                }
             }
+            _ => {}
         }
+    }
+
+    #[cfg(test)]
+    fn begin(&mut self, at: u64) {
+        self.change(at, |s| s.calls += 1);
+    }
+
+    #[cfg(test)]
+    fn end(&mut self, at: u64) {
+        self.change(at, |s| s.calls -= 1);
     }
 
     /// Whether a stall ended at or after `from`, or one is in progress at `at`.
     fn overlap(&self, from: u64, at: u64) -> bool {
-        (self.calls != 0 && at.saturating_sub(self.since) >= STALL.as_millis() as u64)
+        (self.active() && at.saturating_sub(self.since) >= STALL.as_millis() as u64)
             || (self.ended != 0 && self.ended >= from)
     }
 
     /// The milliseconds spent in calls up to `at`.
     fn spent(&self, at: u64) -> u64 {
-        let running = if self.calls == 0 {
-            0
-        } else {
+        let running = if self.active() {
             at.saturating_sub(self.since)
+        } else {
+            0
         };
         self.total + running
     }
@@ -94,6 +116,8 @@ impl Stalls {
         Stalls {
             state: Mutex::new(State {
                 calls: 0,
+                deferred: 0,
+                waiters: 0,
                 since: 0,
                 ended: 0,
                 total: 0,
@@ -107,9 +131,23 @@ impl Stalls {
     }
 
     // the clock is read under the lock, so that the times follow the order of the changes
-    fn busy(&self) -> Busy<'_> {
-        self.state().begin(now());
-        Busy { stalls: self }
+    fn busy(&self, deferred: bool) -> Busy<'_> {
+        self.state().change(now(), |s| {
+            if deferred {
+                s.deferred += 1
+            } else {
+                s.calls += 1
+            }
+        });
+        Busy {
+            stalls: self,
+            deferred,
+        }
+    }
+
+    fn waiting(&self) -> Waiting<'_> {
+        self.state().change(now(), |s| s.waiters += 1);
+        Waiting { stalls: self }
     }
 
     /// The time, and the milliseconds spent in calls up to it.
@@ -157,19 +195,54 @@ impl Stalls {
 /// Host work that may stall the title, in progress until it drops.
 pub struct Busy<'a> {
     stalls: &'a Stalls,
+    deferred: bool,
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         let mut state = self.stalls.state();
-        state.end(now());
+        let deferred = self.deferred;
+        state.change(now(), |s| {
+            if deferred {
+                s.deferred -= 1
+            } else {
+                s.calls -= 1
+            }
+        });
     }
+}
+
+/// A title thread blocked on the GPU thread, until it drops.
+pub struct Waiting<'a> {
+    stalls: &'a Stalls,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.stalls.state().change(now(), |s| s.waiters -= 1);
+    }
+}
+
+thread_local! {
+    static GPU_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Declares the calling thread the GPU thread: what it marks with [`busy`] holds the title up
+/// only while a title thread is [`waiting`] for it.
+pub fn mark_gpu_thread() {
+    GPU_THREAD.with(|g| g.set(true));
+}
+
+/// A title thread is about to block on the GPU thread (a full queue, a drain), until the guard
+/// drops: marked work on the GPU thread counts as a stall meanwhile. Not for any other wait.
+pub fn waiting() -> Waiting<'static> {
+    STALLS.waiting()
 }
 
 /// Marks host work that holds the title up, until the guard drops. Not for waits on the GPU,
 /// nor for anything a title bound by it does all the time.
 pub fn busy() -> Busy<'static> {
-    STALLS.busy()
+    STALLS.busy(GPU_THREAD.with(std::cell::Cell::get))
 }
 
 /// `thread::sleep(duration)`, stretched past twice `duration` when a stall overlaps it.
@@ -246,7 +319,7 @@ mod tests {
                 .map(|_| {
                     s.spawn(|| {
                         while start.elapsed() < NAP * 4 {
-                            let _busy = stalls.busy();
+                            let _busy = stalls.busy(false);
                             thread::sleep(Duration::from_millis(1));
                         }
                     })
@@ -267,15 +340,15 @@ mod tests {
         let stalls = Stalls::new();
         assert!(timed(&stalls) < NAP * 2);
         // a short call is not a stall, during the sleep or before it
-        drop(stalls.busy());
-        let _short = stalls.busy();
+        drop(stalls.busy(false));
+        let _short = stalls.busy(false);
         assert!(timed(&stalls) < NAP * 2);
     }
 
     #[test]
     fn a_sleep_during_a_stall_runs_past_twice_its_duration() {
         let stalls = Stalls::new();
-        let busy = stalls.busy();
+        let busy = stalls.busy(false);
         thread::sleep(STALL);
         assert!(timed(&stalls) >= NAP * 2 + MARGIN);
         drop(busy);
@@ -284,7 +357,7 @@ mod tests {
     #[test]
     fn a_stall_ending_inside_a_sleep_stretches_it() {
         let stalls = Stalls::new();
-        let busy = stalls.busy();
+        let busy = stalls.busy(false);
         thread::sleep(STALL);
         let t = Instant::now();
         thread::scope(|s| {
@@ -307,7 +380,7 @@ mod tests {
         thread::scope(|s| {
             let sleeper = s.spawn(|| stalls.sleep(nap));
             for _ in 0..4 {
-                let _busy = stalls.busy();
+                let _busy = stalls.busy(false);
                 thread::sleep(STALL * 2 / 5);
             }
             sleeper.join().unwrap();
@@ -322,11 +395,31 @@ mod tests {
     }
 
     #[test]
+    fn work_on_the_gpu_thread_stalls_only_while_a_title_thread_waits() {
+        let stalls = Stalls::new();
+        let busy = stalls.busy(true);
+        thread::sleep(STALL);
+        // nobody waits for it: the sleep keeps its duration
+        assert!(timed(&stalls) < NAP * 2);
+        assert_eq!(stalls.spent().1, 0);
+        let waiting = stalls.waiting();
+        thread::sleep(STALL);
+        assert!(timed(&stalls) >= NAP * 2 + MARGIN);
+        assert!(stalls.spent().1 >= STALL.as_millis() as u64);
+        drop(waiting);
+        // the wait ended with the work still going on: ordinary again
+        assert!(!stalls.state().active());
+        thread::sleep(STALL / 2);
+        assert!(timed(&stalls) < NAP * 2);
+        drop(busy);
+    }
+
+    #[test]
     fn a_nested_call_leaves_the_older_one_in_progress() {
         let stalls = Stalls::new();
-        let outer = stalls.busy();
+        let outer = stalls.busy(false);
         thread::sleep(STALL);
-        drop(stalls.busy());
+        drop(stalls.busy(false));
         assert!(stalls.state().overlap(now() + 1, now()));
         drop(outer);
         assert!(!stalls.state().overlap(now() + 1, now()));
@@ -341,7 +434,7 @@ mod tests {
             // frames that wait for the GPU most of the time, with a little marked work
             s.spawn(|| {
                 while !done.load(SeqCst) {
-                    let busy = stalls.busy();
+                    let busy = stalls.busy(false);
                     thread::sleep(Duration::from_millis(2));
                     drop(busy);
                     thread::sleep(Duration::from_millis(60));
