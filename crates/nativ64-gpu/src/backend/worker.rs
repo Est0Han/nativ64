@@ -91,9 +91,9 @@ impl<W> Fifo<W> {
         }
     }
 
-    /// Runs the next item (waiting for one) with `run`; a panic is logged, not propagated, so
-    /// that the queue keeps serving.
-    pub(crate) fn serve_one(&self, run: &mut impl FnMut(W)) {
+    /// Runs the next item (waiting for one) with `run`: false when it panicked (the item is
+    /// counted as done; the caller decides, the GPU thread aborts).
+    pub(crate) fn serve_one(&self, run: &mut impl FnMut(W)) -> bool {
         let w = {
             let mut s = self.lock();
             loop {
@@ -105,15 +105,13 @@ impl<W> Fifo<W> {
         };
         let present = (self.is_present)(&w);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w)));
-        if r.is_err() {
-            eprintln!("nativ64-gpu: a GPU thread item panicked; the queue goes on");
-        }
         let mut s = self.lock();
         s.done += 1;
         if present {
             s.presents -= 1;
         }
         self.cv.notify_all();
+        r.is_ok()
     }
 }
 
@@ -142,7 +140,12 @@ fn fifo() -> Option<&'static Fifo<Work>> {
         let spawned = std::thread::Builder::new()
             .name("nativ64-gpu".into())
             .spawn(|| loop {
-                FIFO.serve_one(&mut run);
+                if !FIFO.serve_one(&mut run) {
+                    // Going on would let the signals after the lost item advance fences over
+                    // work that never ran: the title would read results that are not there.
+                    eprintln!("nativ64-gpu: a GPU thread item panicked; aborting");
+                    std::process::abort();
+                }
             });
         if let Err(e) = spawned {
             panic!("nativ64-gpu: no GPU thread: {e}");
@@ -291,16 +294,19 @@ mod tests {
     }
 
     #[test]
-    fn a_panicking_item_does_not_stop_the_queue() {
+    fn a_panicking_item_is_reported_to_the_caller_that_aborts() {
         let q = fifo(|| 1);
         q.push((0, true));
         q.push((1, false));
         let mut seen = Vec::new();
-        q.serve_one(&mut |_| panic!("item"));
-        q.serve_one(&mut |(id, _)| seen.push(id));
+        assert!(
+            !q.serve_one(&mut |_| panic!("item")),
+            "the panic is reported"
+        );
+        assert!(q.serve_one(&mut |(id, _)| seen.push(id)));
         q.drain();
         assert_eq!(seen, vec![1]);
-        // the panicked present left the frames in flight: another one is queued at once
+        // the panicked present no longer counts as in flight: another one is queued at once
         q.push((2, true));
         q.serve_one(&mut |(id, _)| seen.push(id));
         assert_eq!(seen, vec![1, 2]);
