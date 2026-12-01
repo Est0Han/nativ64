@@ -29,8 +29,7 @@ use super::rootblock::{self, RootArgs};
 use super::sampler::SamplerCache;
 use super::{log_once, log_once_pattern, Gpu};
 use crate::d3d12::command::{Command, IndexView, Rect, VertexView};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
-use crate::d3d12::info::get_descriptor_increment_size;
+use crate::d3d12::descriptor::TargetRecord;
 use crate::d3d12::pipeline::PipelineData;
 use crate::fx::{HashMap, HashSet};
 use crate::xobj::{Iface, XObject};
@@ -75,8 +74,9 @@ pub(super) struct ListState {
     stencil_ref: u32,
     index: Option<IndexView>,
     pub(super) vertex: BTreeMap<u32, VertexView>,
-    targets: Vec<u64>,
-    depth: Option<u64>,
+    /// The views `OMSetRenderTargets` bound, read when it was recorded.
+    targets: Vec<Option<TargetRecord>>,
+    depth: Option<TargetRecord>,
     pub(super) root: RootArgs,
     /// The arguments of the compute root signature (dispatches).
     pub(super) croot: RootArgs,
@@ -102,13 +102,13 @@ impl Default for ListState {
 }
 
 impl ListState {
-    /// The render target view handles bound.
-    pub(super) fn targets(&self) -> &[u64] {
+    /// The render target views bound, as recorded.
+    pub(super) fn targets(&self) -> &[Option<TargetRecord>] {
         &self.targets
     }
 
-    /// The depth view handle bound.
-    pub(super) fn depth(&self) -> Option<u64> {
+    /// The depth view bound, as recorded.
+    pub(super) fn depth(&self) -> Option<TargetRecord> {
         self.depth
     }
 
@@ -142,22 +142,10 @@ impl ListState {
                 }
             }
             Command::RenderTargets {
-                count,
-                handles,
-                single_range,
-                depth,
+                views, depth_view, ..
             } => {
-                // SAFETY: the function reads nothing (its object is ignored).
-                let step =
-                    u64::from(unsafe { get_descriptor_increment_size(std::ptr::null_mut(), 2) });
-                self.targets = match (single_range, handles.first()) {
-                    (true, Some(&first)) => {
-                        (0..u64::from(*count)).map(|i| first + i * step).collect()
-                    }
-                    (true, None) => Vec::new(),
-                    (false, _) => handles.clone(),
-                };
-                self.depth = *depth;
+                self.targets.clone_from(views);
+                self.depth = *depth_view;
             }
             _ => {
                 self.root.apply(c);
@@ -819,23 +807,23 @@ impl<'g> VkBackend<'g> {
         // Targets: the images of the bound views, in the formats the pipeline was made for.
         // Making an image records a barrier, which cannot happen inside a rendering instance.
         let list = &self.draw.list;
-        let colors: Vec<(usize, u64)> = built
+        let colors: Vec<(usize, Option<TargetRecord>)> = built
             .color
             .iter()
             .enumerate()
             .filter(|(_, (f, _))| *f != 0)
-            .map(|(i, _)| (i, list.targets.get(i).copied().unwrap_or(0)))
+            .map(|(i, _)| (i, list.targets.get(i).copied().flatten()))
             .collect();
-        let depth_handle = built.depth.map(|_| list.depth.unwrap_or(0));
+        let depth_bound = built.depth.map(|_| list.depth);
         let mut resources = Vec::new();
-        for &(_, h) in &colors {
-            match render_target_view(h) {
+        for &(_, v) in &colors {
+            match v {
                 Some(v) => resources.push(v),
                 None => return skip(Skip::Target("a render target slot has no view".into())),
             }
         }
-        let depth_view = match depth_handle {
-            Some(h) => match depth_stencil_view(h) {
+        let depth_view = match depth_bound {
+            Some(v) => match v {
                 Some(v) => Some(v),
                 None => return skip(Skip::Target("the depth target has no view".into())),
             },
@@ -1408,12 +1396,7 @@ pub(super) mod tests {
     pub(in crate::backend::vk) fn state(pipe: usize, target: u64) -> Vec<Command> {
         vec![
             Command::SetPipeline { pipeline: pipe },
-            Command::RenderTargets {
-                count: 1,
-                handles: vec![target],
-                single_range: false,
-                depth: None,
-            },
+            crate::d3d12::list_state::render_targets_command(1, vec![target], false, None),
             Command::Topology(4),
         ]
     }
@@ -1422,6 +1405,7 @@ pub(super) mod tests {
         vec![
             Command::ClearRenderTarget {
                 handle,
+                view: crate::d3d12::descriptor::render_target_view(handle),
                 color,
                 rects: vec![],
             },
@@ -1672,12 +1656,7 @@ pub(super) mod tests {
         list.extend([root(not_memory.as_ptr() as u64), draw(3)]);
         // no render target bound
         list.extend([
-            Command::RenderTargets {
-                count: 0,
-                handles: vec![],
-                single_range: false,
-                depth: None,
-            },
+            crate::d3d12::list_state::render_targets_command(0, vec![], false, None),
             root(verts),
             draw(3),
         ]);
@@ -1732,6 +1711,7 @@ pub(super) mod tests {
         let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
         list.push(Command::ClearDepthStencil {
             handle: dhandle,
+            view: crate::d3d12::descriptor::depth_stencil_view(dhandle),
             flags: 1,
             depth: 1.0,
             stencil: 0,
@@ -1739,12 +1719,7 @@ pub(super) mod tests {
         });
         list.push(Command::SetPipeline { pipeline: pipe });
         list.extend([
-            Command::RenderTargets {
-                count: 1,
-                handles: vec![handle],
-                single_range: false,
-                depth: Some(dhandle),
-            },
+            crate::d3d12::list_state::render_targets_command(1, vec![handle], false, Some(dhandle)),
             Command::Topology(4),
             // the near triangle is red, then the far one (drawn second) is green
             root(near),

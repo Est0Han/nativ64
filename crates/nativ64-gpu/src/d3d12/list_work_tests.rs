@@ -353,11 +353,25 @@ fn barriers_clears_discards_and_queries() {
 
         let mut rects = [[1i32, 2, 3, 4]];
         let color = [1.0f32, 0.5, 0.25, 0.0];
+        let rtv = Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64;
+        let dsv = Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64;
+        crate::d3d12::descriptor::create_render_target_view(
+            std::ptr::null_mut(),
+            0x55 as *mut c_void,
+            std::ptr::null(),
+            rtv,
+        );
+        crate::d3d12::descriptor::create_depth_stencil_view(
+            std::ptr::null_mut(),
+            0x56 as *mut c_void,
+            std::ptr::null(),
+            dsv,
+        );
         call!(
             l,
             52,
             (u64, *const [f32; 4], u32, *const Rect),
-            0x70,
+            rtv,
             &color,
             1,
             rects.as_ptr()
@@ -368,7 +382,7 @@ fn barriers_clears_discards_and_queries() {
             l,
             52,
             (u64, *const [f32; 4], u32, *const Rect),
-            0x70,
+            rtv,
             std::ptr::null(),
             0,
             std::ptr::null()
@@ -377,7 +391,7 @@ fn barriers_clears_discards_and_queries() {
             l,
             51,
             (u64, u32, f32, u8, u32, *const Rect),
-            0x78,
+            dsv,
             3,
             1.0,
             7,
@@ -487,7 +501,8 @@ fn barriers_clears_discards_and_queries() {
         assert_eq!(
             rec[2],
             Command::ClearRenderTarget {
-                handle: 0x70,
+                handle: rtv,
+                view: crate::d3d12::descriptor::render_target_view(rtv),
                 color,
                 rects: vec![[1, 2, 3, 4]]
             }
@@ -495,7 +510,8 @@ fn barriers_clears_discards_and_queries() {
         assert_eq!(
             rec[3],
             Command::ClearDepthStencil {
-                handle: 0x78,
+                handle: dsv,
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv),
                 flags: 3,
                 depth: 1.0,
                 stencil: 7,

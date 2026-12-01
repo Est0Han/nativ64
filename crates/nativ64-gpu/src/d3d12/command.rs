@@ -6,6 +6,8 @@
 //! that memory as soon as the call returns. Objects (resources, pipelines, root signatures,
 //! heaps, query heaps, command signatures) are `usize` pointers: identity only.
 
+use crate::d3d12::descriptor::TargetRecord;
+
 /// A resource barrier, decoded from the 32-byte `D3D12_RESOURCE_BARRIER`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Barrier {
@@ -226,13 +228,18 @@ pub enum Command {
     },
 
     // Clears.
+    /// `view` is the render target view at `handle` when the title recorded the clear: D3D12
+    /// consumes a view then, and the title may overwrite its descriptor before the replay.
     ClearRenderTarget {
         handle: u64,
+        view: Option<TargetRecord>,
         color: [f32; 4],
         rects: Vec<Rect>,
     },
     ClearDepthStencil {
         handle: u64,
+        /// The depth view at `handle`, read when recorded (see `ClearRenderTarget`).
+        view: Option<TargetRecord>,
         /// 1 depth, 2 stencil.
         flags: u32,
         depth: f32,
@@ -273,12 +280,16 @@ pub enum Command {
         views: Vec<StreamView>,
     },
     /// `handles` as given; with `single_range` it holds only the first of `count` consecutive
-    /// descriptors.
+    /// descriptors. `views` are the render target views of the `count` slots and `depth_view`
+    /// the depth view, read when recorded (D3D12 consumes them at this call, and the title may
+    /// overwrite the descriptors before the replay).
     RenderTargets {
         count: u32,
         handles: Vec<u64>,
         single_range: bool,
         depth: Option<u64>,
+        views: Vec<Option<TargetRecord>>,
+        depth_view: Option<TargetRecord>,
     },
     Predication {
         buffer: usize,

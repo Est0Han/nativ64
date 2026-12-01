@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 
 use crate::d3d12::command::{Barrier, Command, CopyLocation, Rect};
+use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
 use crate::d3d12::list::{record, upload_memory};
 use crate::d3d12::list_state::copy_items;
 use crate::xobj::SlotTable;
@@ -525,6 +526,7 @@ unsafe extern "win64" fn clear_render_target(
         this,
         Command::ClearRenderTarget {
             handle,
+            view: render_target_view(handle),
             color,
             rects: copy_items(rects, count),
         },
@@ -545,6 +547,7 @@ unsafe extern "win64" fn clear_depth_stencil(
         this,
         Command::ClearDepthStencil {
             handle,
+            view: depth_stencil_view(handle),
             flags,
             depth,
             stencil,

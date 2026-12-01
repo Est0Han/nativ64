@@ -2286,6 +2286,9 @@ mod tests {
         let depth = texture(16, 8, 40, 2);
         let mut list = vec![Command::ClearDepthStencil {
             handle: super::super::replay::tests::dsv(depth),
+            view: crate::d3d12::descriptor::depth_stencil_view(super::super::replay::tests::dsv(
+                depth,
+            )),
             flags: 1,
             depth: 0.5,
             stencil: 0,

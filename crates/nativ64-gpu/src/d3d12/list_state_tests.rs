@@ -1,6 +1,10 @@
 //! Tests of the methods in `list_state.rs`, recorded through the list's vtable.
 
 use crate::d3d12::command::*;
+use crate::d3d12::descriptor::{
+    create_depth_stencil_view, create_render_target_view, depth_stencil_view, render_target_view,
+};
+use crate::d3d12::info::get_descriptor_increment_size;
 use crate::d3d12::list::{recorded, test_support::*};
 use std::ffi::c_void;
 
@@ -78,8 +82,30 @@ fn buffers_and_targets() {
             filled_size_address: 3,
         }];
         call!(l, 49, (u32, u32, *const StreamView), 0, 1, so.as_ptr());
-        let handles = [0x10u64, 0x20];
-        let depth = 0x30u64;
+        let step = u64::from(get_descriptor_increment_size(std::ptr::null_mut(), 2));
+        let base =
+            Box::leak(vec![0u8; 4 * step as usize + 128].into_boxed_slice()).as_mut_ptr() as u64;
+        let (h0, h1) = (base, base + step);
+        create_render_target_view(
+            std::ptr::null_mut(),
+            0x51 as *mut c_void,
+            std::ptr::null(),
+            h0,
+        );
+        create_render_target_view(
+            std::ptr::null_mut(),
+            0x52 as *mut c_void,
+            std::ptr::null(),
+            h1,
+        );
+        let depth = Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64;
+        create_depth_stencil_view(
+            std::ptr::null_mut(),
+            0x53 as *mut c_void,
+            std::ptr::null(),
+            depth,
+        );
+        let handles = [h0, h1];
         call!(
             l,
             50,
@@ -133,21 +159,27 @@ fn buffers_and_targets() {
                 },
                 Command::RenderTargets {
                     count: 2,
-                    handles: vec![0x10, 0x20],
+                    handles: vec![h0, h1],
                     single_range: false,
-                    depth: Some(0x30)
+                    depth: Some(depth),
+                    views: vec![render_target_view(h0), render_target_view(h1)],
+                    depth_view: depth_stencil_view(depth),
                 },
                 Command::RenderTargets {
                     count: 4,
-                    handles: vec![0x10],
+                    handles: vec![h0],
                     single_range: true,
-                    depth: None
+                    depth: None,
+                    views: vec![render_target_view(h0), render_target_view(h1), None, None],
+                    depth_view: None,
                 },
                 Command::RenderTargets {
                     count: 0,
                     handles: vec![],
                     single_range: false,
-                    depth: None
+                    depth: None,
+                    views: vec![],
+                    depth_view: None,
                 },
             ]
         );
@@ -275,6 +307,68 @@ fn heaps_and_root_arguments() {
                     address
                 }
             );
+        }
+    }
+}
+
+#[test]
+fn views_are_read_when_recorded_not_when_replayed() {
+    unsafe {
+        let l = new_test_list();
+        let n = std::ptr::null_mut();
+        let slot = Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64;
+        create_render_target_view(n, 0x61 as *mut c_void, std::ptr::null(), slot);
+        let depth_slot = Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64;
+        create_depth_stencil_view(n, 0x62 as *mut c_void, std::ptr::null(), depth_slot);
+        call!(
+            l,
+            50,
+            (u32, *const u64, i32, *const u64),
+            1,
+            &slot,
+            0,
+            &depth_slot
+        );
+        let color = [0.0f32; 4];
+        call!(
+            l,
+            52,
+            (u64, *const [f32; 4], u32, *const Rect),
+            slot,
+            &color,
+            0,
+            std::ptr::null()
+        );
+        call!(
+            l,
+            51,
+            (u64, u32, f32, u8, u32, *const Rect),
+            depth_slot,
+            1,
+            1.0,
+            0,
+            0,
+            std::ptr::null()
+        );
+        // the title reuses the descriptors right after recording
+        create_render_target_view(n, 0x71 as *mut c_void, std::ptr::null(), slot);
+        create_depth_stencil_view(n, 0x72 as *mut c_void, std::ptr::null(), depth_slot);
+        let rec = recorded(l);
+        let resource = |v: &Option<crate::d3d12::descriptor::TargetRecord>| v.map(|v| v.resource);
+        match (&rec[0], &rec[1], &rec[2]) {
+            (
+                Command::RenderTargets {
+                    views, depth_view, ..
+                },
+                Command::ClearRenderTarget { view, .. },
+                Command::ClearDepthStencil { view: dview, .. },
+            ) => {
+                assert_eq!(resource(&views[0]), Some(0x61));
+                assert_eq!(resource(depth_view), Some(0x62));
+                assert_eq!(resource(view), Some(0x61));
+                assert_eq!(resource(dview), Some(0x62));
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 }

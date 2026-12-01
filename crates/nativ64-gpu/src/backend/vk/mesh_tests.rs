@@ -450,17 +450,18 @@ fn a_mesh_pipeline_without_a_pixel_stage_writes_depth() {
     list.extend(args(pipeline(&mesh_blob(), true, false), target, memory()));
     list.push(Command::ClearDepthStencil {
         handle: view,
+        view: crate::d3d12::descriptor::depth_stencil_view(view),
         flags: 1,
         depth: 1.0,
         stencil: 0,
         rects: vec![],
     });
-    list.push(Command::RenderTargets {
-        count: 1,
-        handles: vec![target],
-        single_range: false,
-        depth: Some(view),
-    });
+    list.push(crate::d3d12::list_state::render_targets_command(
+        1,
+        vec![target],
+        false,
+        Some(view),
+    ));
     list.push(direct(1));
     b.execute(&[list]);
     assert_eq!(
@@ -480,12 +481,12 @@ fn a_mesh_pipeline_without_a_pixel_stage_writes_depth() {
         position[2] = 0.5;
     }
     let mut far = state(far_pipeline, target);
-    far.push(Command::RenderTargets {
-        count: 1,
-        handles: vec![target],
-        single_range: false,
-        depth: Some(view),
-    });
+    far.push(crate::d3d12::list_state::render_targets_command(
+        1,
+        vec![target],
+        false,
+        Some(view),
+    ));
     far.push(Command::RootView {
         compute: false,
         slot: 0,

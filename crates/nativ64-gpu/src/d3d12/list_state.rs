@@ -8,6 +8,8 @@
 use std::ffi::c_void;
 
 use crate::d3d12::command::{Command, IndexView, RootView, StreamView, VertexView};
+use crate::d3d12::descriptor::{depth_stencil_view, render_target_view};
+use crate::d3d12::info::get_descriptor_increment_size;
 use crate::d3d12::list::record;
 use crate::xobj::SlotTable;
 
@@ -272,21 +274,46 @@ unsafe extern "win64" fn render_targets(
     single_range: i32,
     depth: *const u64,
 ) {
-    let single_range = single_range != 0;
-    let handles = if single_range {
-        copy_items(handles, count.min(1))
-    } else {
-        copy_items(handles, count)
-    };
     record(
         this,
-        Command::RenderTargets {
+        render_targets_command(
             count,
-            handles,
-            single_range,
-            depth: depth.as_ref().copied(),
-        },
+            copy_items(
+                handles,
+                if single_range != 0 {
+                    count.min(1)
+                } else {
+                    count
+                },
+            ),
+            single_range != 0,
+            depth.as_ref().copied(),
+        ),
     );
+}
+
+/// `OMSetRenderTargets` as recorded: the views are read now, as D3D12 consumes them now.
+pub(crate) fn render_targets_command(
+    count: u32,
+    handles: Vec<u64>,
+    single_range: bool,
+    depth: Option<u64>,
+) -> Command {
+    // SAFETY: the function reads nothing (its object is ignored).
+    let step = u64::from(unsafe { get_descriptor_increment_size(std::ptr::null_mut(), 2) });
+    let slots: Vec<u64> = match (single_range, handles.first()) {
+        (true, Some(&first)) => (0..u64::from(count)).map(|i| first + i * step).collect(),
+        (true, None) => Vec::new(),
+        (false, _) => handles.clone(),
+    };
+    Command::RenderTargets {
+        count,
+        views: slots.iter().map(|&h| render_target_view(h)).collect(),
+        depth_view: depth.and_then(depth_stencil_view),
+        handles,
+        single_range,
+        depth,
+    }
 }
 
 /// Slot 70 (older 68): `OMSetDepthBounds(min, max)`.

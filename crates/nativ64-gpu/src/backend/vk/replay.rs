@@ -23,7 +23,7 @@ use super::rgb9e5;
 use super::textures::TexState;
 use super::{log_once, vk_try, Gpu, Result, VkError};
 use crate::d3d12::command::{Command, CopyLocation, Rect};
-use crate::d3d12::descriptor::{depth_stencil_view, render_target_view, view, View};
+use crate::d3d12::descriptor::{view, View};
 use crate::d3d12::resource::{info_of, ResourceDesc};
 use crate::fx::{HashMap, HashSet};
 use crate::texture::Layout;
@@ -1221,11 +1221,9 @@ impl<'g> VkBackend<'g> {
             C::ExecuteIndirect { .. } => self.indirect_command(d, cb, c),
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
-                handle,
-                color,
-                rects,
+                view, color, rects, ..
             } => {
-                let Some(v) = render_target_view(*handle) else {
+                let Some(v) = *view else {
                     return self.skip(c, "no render target view at the handle");
                 };
                 let Some(img) = self.image(d, cb, v.resource) else {
@@ -1285,13 +1283,14 @@ impl<'g> VkBackend<'g> {
                 self.clear_uav(d, cb, c, res, desc, (*float, *values), rects);
             }
             C::ClearDepthStencil {
-                handle,
+                view,
                 flags,
                 depth,
                 stencil,
                 rects,
+                ..
             } => {
-                let Some(v) = depth_stencil_view(*handle) else {
+                let Some(v) = *view else {
                     return self.skip(c, "no depth view at the handle");
                 };
                 let Some(img) = self.image(d, cb, v.resource) else {
@@ -2184,6 +2183,7 @@ pub(super) mod tests {
         let handle = rtv(res);
         let clear = |color| Command::ClearRenderTarget {
             handle,
+            view: crate::d3d12::descriptor::render_target_view(handle),
             color,
             rects: vec![],
         };
@@ -2491,11 +2491,13 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(res),
+                view: crate::d3d12::descriptor::render_target_view(rtv(res)),
                 color: [0.0; 4],
                 rects: vec![],
             },
             Command::ClearRenderTarget {
                 handle: rtv(res),
+                view: crate::d3d12::descriptor::render_target_view(rtv(res)),
                 color: [1.0; 4],
                 rects: vec![[0, 0, 4, 4], [8, 6, 100, 100]],
             },
@@ -2518,11 +2520,13 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(wide),
+                view: crate::d3d12::descriptor::render_target_view(rtv(wide)),
                 color: [3.0, 7.0, 0.0, 0.0],
                 rects: vec![],
             },
             Command::ClearDepthStencil {
                 handle: dsv(depth),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(depth)),
                 flags: 3,
                 depth: 0.5,
                 stencil: 1,
@@ -2722,6 +2726,7 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearDepthStencil {
                 handle: dsv(res),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(res)),
                 flags: 1,
                 depth: 0.5,
                 stencil: 0,
@@ -2729,6 +2734,7 @@ pub(super) mod tests {
             },
             Command::ClearRenderTarget {
                 handle: Box::leak(Box::new([0u8; 128])).as_mut_ptr() as u64,
+                view: None,
                 color: [0.0; 4],
                 rects: vec![],
             },
@@ -2790,6 +2796,7 @@ pub(super) mod tests {
         let res = texture(6, 4, 28, 1);
         b.execute(&[vec![Command::ClearRenderTarget {
             handle: rtv(res),
+            view: crate::d3d12::descriptor::render_target_view(rtv(res)),
             color: [0.0, 0.0, 1.0, 1.0],
             rects: vec![],
         }]]);
@@ -2831,6 +2838,7 @@ pub(super) mod tests {
         let mut frame = |i: usize| {
             b.execute(&[vec![Command::ClearRenderTarget {
                 handle: views[i % 2],
+                view: crate::d3d12::descriptor::render_target_view(views[i % 2]),
                 color: [0.0; 4],
                 rects: vec![],
             }]]);

@@ -703,8 +703,11 @@ Why it is sound: the title may only read what the GPU wrote, or reuse or release
 reads (memory, descriptors, objects), once a fence or a bottom-of-pipe marker says the GPU is
 done, as on its console, where the GPU runs behind the CPU; fences are now signalled only when
 the work before them is complete, so every such observation stays correct. The CPU reads we do
-at replay time (descriptors, root arguments, texture contents) happen when the GPU would read
-them. What the title cannot observe through a fence is ordered by draining the queue first:
+at replay time (shader descriptors, root arguments, texture contents) happen when the GPU would
+read them. Render target and depth views are the exception: D3D12 consumes them at
+`OMSetRenderTargets` / `Clear*View`, and a title may overwrite those descriptors right after, so
+the recorder reads them then and stores the records in the command (`views`, `depth_view`,
+`view`). What the title cannot observe through a fence is ordered by draining the queue first:
 `CopyPageMappingsBatchX` (queue-ordered page remaps) waits until the items submitted before it
 have run (a count, not an empty queue, which the render thread keeps filling: waiting for an
 empty queue starved the title in its first run), then maps. Queue

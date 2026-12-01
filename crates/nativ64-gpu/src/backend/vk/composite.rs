@@ -489,11 +489,13 @@ mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(scene),
+                view: crate::d3d12::descriptor::render_target_view(rtv(scene)),
                 color: [1.0, 0.0, 0.0, 1.0],
                 rects: vec![],
             },
             Command::ClearRenderTarget {
                 handle: rtv(ui),
+                view: crate::d3d12::descriptor::render_target_view(rtv(ui)),
                 color: [0.0, 0.0, 0.5, 0.5],
                 rects: vec![],
             },
