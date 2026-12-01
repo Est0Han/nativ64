@@ -10721,6 +10721,68 @@ fn ds_quad_swizzles_remain_supported_in_lane_regions_and_their_join() {
 }
 
 #[test]
+fn ds_swizzles_after_the_join_with_the_entry_exec_restored_are_supported() {
+    // The shape of a reduction ladder: store from a few lanes under a lane-wise branch, then
+    // restore EXEC and swizzle across the whole wave again.
+    for (swizzle, expected) in [
+        (
+            "ds_swizzle_b32 v1, v0 offset:16415",
+            (0..32).map(|l| l ^ 16).collect::<Vec<u32>>(),
+        ),
+        (
+            "ds_swizzle_b32 v1, v0 offset:49184",
+            (1..32).chain([0]).collect(),
+        ),
+        (
+            "ds_swizzle_b32 v1, v0 offset:57344",
+            vec![
+                0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13,
+                29, 3, 19, 11, 27, 7, 23, 15, 31,
+            ],
+        ),
+    ] {
+        let lines = [
+            "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+            "s_and_saveexec_b32 s4, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_mov_b32 v2, 0",
+            "s_mov_b32 exec_lo, s4",
+            swizzle,
+        ];
+        let (fun, st) = wave_ok(&lines);
+        assert!(matches!(
+            lane_uses(&lines).last(),
+            Some(LaneUse::Swizzle { .. } | LaneUse::Quad { .. })
+        ));
+        module_of(&fun).unwrap();
+        let mut exchanged = st.clone();
+        exchanged.exchange = crate::shader::io::refuse_wave(&fun, &st, 32, false).unwrap();
+        validate(&translate_wave(&fun, &exchanged, 32).unwrap().words);
+        for (l, out) in lock(&fun, &st, 32, 32, |l| vec![(V0, 100 + l)])
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(get(out, V1), 100 + expected[l], "{swizzle}, lane {l}");
+        }
+    }
+}
+
+#[test]
+fn ds_swizzles_after_a_join_with_a_narrowed_exec_stay_refused() {
+    let lines = [
+        "v_cmp_lt_u32_e32 vcc_lo, 3, v0",
+        "s_and_saveexec_b32 s4, vcc_lo",
+        "s_cbranch_execz 1",
+        "v_mov_b32 v2, 0",
+        "ds_swizzle_b32 v1, v0 offset:16415",
+    ];
+    assert_eq!(
+        first_cross_lane(&lines),
+        "ds_swizzle_b32 (source lanes under per-lane control flow are not proved)"
+    );
+}
+
+#[test]
 fn ds_swizzles_refuse_unproved_per_lane_flow() {
     let lines = [
         "v_cmp_lt_u32_e32 vcc_lo, 3, v0",

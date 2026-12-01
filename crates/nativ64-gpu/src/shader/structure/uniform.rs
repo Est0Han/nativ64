@@ -514,9 +514,11 @@ pub(super) fn narrows(m: &Masks, mut a: Val, b: Val) -> bool {
 /// The blocks whose phis may merge values the lanes of a lane-wise branch chose differently
 /// (`.0`: the region of the branch up to and including its join), and the blocks whose
 /// instructions may hold different values per lane when read after the region (`.1`: the
-/// region of a branch inside a loop, whose lanes leave at different iterations).
-fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>) {
-    let (mut phis, mut all) = (HashSet::default(), HashSet::default());
+/// region of a branch inside a loop, whose lanes leave at different iterations), and the
+/// blocks strictly inside a branch's region, without its join (`.2`).
+fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>, HashSet<BlockId>) {
+    let (mut phis, mut all, mut inside) =
+        (HashSet::default(), HashSet::default(), HashSet::default());
     let pdom = post_idoms(f);
     for (d, blk) in f.blocks.iter().enumerate() {
         let Term::Branch { op, cond, .. } = &blk.term else {
@@ -543,6 +545,7 @@ fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>)
         }
         let cyclic = seen.contains(&d);
         phis.extend(seen.iter().copied());
+        inside.extend(seen.iter().copied());
         phis.extend(join);
         if cyclic {
             all.extend(seen);
@@ -550,7 +553,7 @@ fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>)
             all.extend(join);
         }
     }
-    (phis, all)
+    (phis, all, inside)
 }
 
 fn is_store(inst: &Inst) -> bool {
@@ -658,7 +661,7 @@ pub(super) fn uniform_vals(
     m: &Masks,
     sections: &HashMap<usize, LaneUse>,
 ) -> Vec<Option<Dom>> {
-    let (div_phis, div_all) = divergent_blocks(f, m);
+    let (div_phis, div_all, _) = divergent_blocks(f, m);
     let mut uni: Vec<Option<Dom>> = f
         .vals
         .iter()
@@ -937,6 +940,69 @@ pub(super) fn slot_vgprs(
     (slots, masks)
 }
 
+/// An EXEC word that is the wave's entry EXEC (or all ones). Save/restore sections remain the
+/// responsibility of the reduction analysis.
+fn exec_word_whole(f: &Func, s: Src) -> bool {
+    match s {
+        Src::Const(c) => c == u32::MAX,
+        Src::Val(v) => matches!(f.vals[v.0 as usize].def, ValDef::Arg),
+        _ => false,
+    }
+}
+
+/// `v` is the entry value of an EXEC word, possibly saved to and restored from scalar registers
+/// by moves and `s_*_saveexec` (the shape of a reconverging lane-wise branch). Phis, loops and
+/// every other definition are not followed.
+fn restored_entry_exec(f: &Func, v: Val, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let info = f.vals[v.0 as usize];
+    match info.def {
+        ValDef::Arg => matches!(info.reg, Reg::ExecLo | Reg::ExecHi),
+        ValDef::Inst { block, index } => {
+            let inst = &f.blocks[block].insts[index];
+            let n = inst.instr.name();
+            let Some(k) = inst.dsts.iter().position(|&(_, d)| d == v) else {
+                return false;
+            };
+            let is_exec = |r: Reg| matches!(r, Reg::ExecLo | Reg::ExecHi);
+            if matches!(n, "s_mov_b32" | "s_mov_b64") {
+                return match inst.srcs.first().and_then(|w| w.get(k)) {
+                    Some(Src::Val(u)) => restored_entry_exec(f, *u, depth - 1),
+                    _ => false,
+                };
+            }
+            // `s_*_saveexec` writes the EXEC it read to its scalar destination.
+            if n.contains("saveexec") && !is_exec(inst.dsts[k].0) {
+                let words: Vec<_> = inst.imps.iter().filter(|(r, _)| is_exec(*r)).collect();
+                return match words.get(k) {
+                    Some((_, Src::Val(u))) => restored_entry_exec(f, *u, depth - 1),
+                    _ => false,
+                };
+            }
+            false
+        }
+        ValDef::Phi { .. } => false,
+    }
+}
+
+/// `inst` runs with the entry EXEC, restored if need be: every lane of the wave is active and
+/// reaches it.
+fn exec_whole(f: &Func, inst: &Inst) -> bool {
+    let exec: Vec<_> = inst
+        .imps
+        .iter()
+        .filter(|(r, _)| matches!(r, Reg::ExecLo | Reg::ExecHi))
+        .collect();
+    exec.len() == if f.wave32 { 1 } else { 2 }
+        && exec.iter().all(|(_, s)| match *s {
+            Src::Const(c) => c == u32::MAX,
+            Src::Val(v) => restored_entry_exec(f, v, 8),
+            _ => false,
+        })
+}
+
 /// The meaning of a cross-lane-by-nature instruction under items 1-4, when it has one.
 pub(super) fn lane_use(
     f: &Func,
@@ -957,12 +1023,6 @@ pub(super) fn lane_use(
         });
     }
     if let Some(d) = i.dpp {
-        let whole = |s: Src| match s {
-            Src::Const(c) => c == u32::MAX,
-            // Save/restore sections remain the responsibility of the reduction analysis.
-            Src::Val(v) => matches!(f.vals[v.0 as usize].def, ValDef::Arg),
-            _ => false,
-        };
         let exec: Vec<_> = inst
             .imps
             .iter()
@@ -975,7 +1035,7 @@ pub(super) fn lane_use(
             && d.bank_mask == 15
             && !(d.src0_neg || d.src0_abs || d.src1_neg || d.src1_abs)
             && exec.len() == if f.wave32 { 1 } else { 2 }
-            && exec.iter().all(|(_, s)| whole(*s))
+            && exec.iter().all(|(_, s)| exec_word_whole(f, *s))
         {
             return Some(LaneUse::RowShift {
                 amount: (d.ctrl & 15) as u8,
@@ -1262,9 +1322,14 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         | LaneUse::MaskWord { .. }
                         | LaneUse::Swizzle { .. }
                 ) {
-                    let (divergent, looping) =
+                    let (divergent, looping, inside) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
-                    if divergent.contains(&b) || looping.contains(&b) {
+                    // A swizzle after the join of a lane-wise branch whose EXEC was restored
+                    // to the entry value runs on every lane, each with its own register.
+                    let rejoined = matches!(u, LaneUse::Swizzle { .. })
+                        && !inside.contains(&b)
+                        && exec_whole(f, inst);
+                    if (divergent.contains(&b) && !rejoined) || looping.contains(&b) {
                         continue;
                     }
                 }
