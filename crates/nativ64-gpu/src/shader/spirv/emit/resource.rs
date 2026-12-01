@@ -4125,8 +4125,16 @@ impl<'a> Tr<'a> {
         if matches!(self.io(), StageIo::Mesh(_)) && !self.shares_memory() {
             return Ok(());
         }
+        // Lane-wise branches whose tests are the same in every invocation of the group (a
+        // proved `workgroup_flow` block) leave every invocation at the barrier.
         if self.lane_ifs > 0 {
-            return refuse("s_barrier under a per-lane branch");
+            let (f, s) = (self.f, self.s);
+            let flow = self
+                .barrier_flow
+                .get_or_insert_with(|| crate::shader::structure::workgroup_flow(f, s));
+            if !flow.get(self.cur_block).copied().unwrap_or(false) {
+                return refuse("s_barrier under a per-lane branch");
+            }
         }
         // Execution Workgroup, Memory Workgroup, AcquireRelease | WorkgroupMemory
         let (wg, sem) = (self.g.k(2), self.g.k(0x108));

@@ -657,6 +657,9 @@ struct Tr<'a> {
     /// The `If` arms being emitted whose branch is a per-lane test (a barrier must not be in
     /// one).
     lane_ifs: u32,
+    /// The block being emitted, and `structure::workgroup_flow` once a barrier needs it.
+    cur_block: usize,
+    barrier_flow: Option<Vec<bool>>,
     /// The scalar variable of each spill slot `(vgpr, lane)` (`LaneUse::Slot*`).
     slots: HashMap<(u16, u8), u32>,
     /// The variable keeping each value a whole-wave section reduces (`LaneUse::WaveOut`), as
@@ -880,6 +883,8 @@ fn build<'a>(
         host,
         stage,
         lane_ifs: 0,
+        cur_block: 0,
+        barrier_flow: None,
         slots,
         leaves,
         exchange_vars: None,
@@ -1108,6 +1113,7 @@ impl Tr<'_> {
     }
 
     fn code(&mut self, b: usize) -> R<()> {
+        self.cur_block = b;
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {

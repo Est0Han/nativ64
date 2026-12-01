@@ -861,6 +861,13 @@ pub fn prepare_stage_wave(
     subgroup_size: u32,
     rec: &Record,
 ) -> Result<(), SpirvError> {
+    if let (Some(io), StageData::Compute(_)) = (cs_io(rec), &rec.data) {
+        st.uniform_sgprs = io
+            .user
+            .clone()
+            .chain(io.group_ids.iter().map(|&(s, _)| s))
+            .collect();
+    }
     let original = match refuse_stage_wave(func, st, subgroup_size, rec) {
         Ok(exchange) => {
             st.exchange = exchange;

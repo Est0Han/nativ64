@@ -564,6 +564,81 @@ fn is_store(inst: &Inst) -> bool {
     ) && (n.contains("store") || n.contains("atomic") || n.starts_with("image_store"))
 }
 
+/// The workgroup-memory reads that no write of the program can reach between the last
+/// `s_barrier` (or the entry) and the read, on any path: a console wave reads all its lanes in
+/// one instruction, so a read of one address gives every lane one value. On a host that splits
+/// the wave, the halves read separately; nothing may write the address in between. A program
+/// that is free of races between barriers has no such write unless a write precedes the read
+/// in the same barrier interval, which the walk treats as dirtying every read after it.
+pub(super) fn clean_lds_reads(f: &Func) -> HashSet<(BlockId, usize)> {
+    let is_read = |i: &Inst| i.instr.enc == Enc::Ds && i.instr.name().starts_with("ds_read");
+    // other DS instructions neither touch the memory (swizzles and permutes move registers)
+    let writes = |i: &Inst| {
+        let n = i.instr.name();
+        i.instr.enc == Enc::Ds
+            && !is_read(i)
+            && !n.starts_with("ds_swizzle")
+            && !n.starts_with("ds_permute")
+            && !n.starts_with("ds_bpermute")
+    };
+    let barrier = |i: &Inst| i.instr.name() == "s_barrier";
+    let n = f.blocks.len();
+    let mut dirty_out = vec![false; n];
+    loop {
+        let mut changed = false;
+        for (b, blk) in f.blocks.iter().enumerate() {
+            let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
+            for i in &blk.insts {
+                if barrier(i) {
+                    dirty = false;
+                } else if writes(i) {
+                    dirty = true;
+                }
+            }
+            if dirty && !dirty_out[b] {
+                dirty_out[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut clean = HashSet::default();
+    for (b, blk) in f.blocks.iter().enumerate() {
+        let mut dirty = blk.preds.iter().any(|&p| dirty_out[p]);
+        for (k, i) in blk.insts.iter().enumerate() {
+            if barrier(i) {
+                dirty = false;
+            } else if writes(i) {
+                dirty = true;
+            } else if is_read(i) && !dirty {
+                clean.insert((b, k));
+            }
+        }
+    }
+    clean
+}
+
+/// A derivative-free sample or gather of a sampled image: a sample is derivative-free with an
+/// explicit level (`_l`, `_lz`) or gradients (`_d`) and no implicit-derivative modifier (`_b`,
+/// `_cl`). A sampled image is read-only during a dispatch, unlike a storage image.
+pub(super) fn is_sampled_load(inst: &Inst) -> bool {
+    let n = inst.instr.name();
+    if inst.instr.enc != Enc::Mimg {
+        return false;
+    }
+    let Some(rest) = n
+        .strip_prefix("image_sample_")
+        .or_else(|| n.strip_prefix("image_gather4_"))
+    else {
+        return false;
+    };
+    let toks: Vec<&str> = rest.split('_').collect();
+    let explicit = toks.iter().any(|t| matches!(*t, "l" | "lz" | "d"));
+    explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
+}
+
 /// A vector load whose result is the same for every lane that gives it the same address and
 /// resource: buffer and global loads, and image loads and fetches without derivatives.
 fn is_pure_load(inst: &Inst) -> bool {
@@ -573,20 +648,7 @@ fn is_pure_load(inst: &Inst) -> bool {
         Enc::Mtbuf => n.starts_with("tbuffer_load"),
         Enc::Flat => n.starts_with("global_load"),
         Enc::Mimg => {
-            if n.starts_with("image_load") || n == "image_get_resinfo" {
-                return true;
-            }
-            // a sample is derivative-free with an explicit level (`_l`, `_lz`) or gradients
-            // (`_d`) and no implicit-derivative modifier (`_b`, `_cl`)
-            let Some(rest) = n
-                .strip_prefix("image_sample_")
-                .or_else(|| n.strip_prefix("image_gather4_"))
-            else {
-                return false;
-            };
-            let toks: Vec<&str> = rest.split('_').collect();
-            let explicit = toks.iter().any(|t| matches!(*t, "l" | "lz" | "d"));
-            explicit && !toks.iter().any(|t| matches!(*t, "b" | "cl" | "bias"))
+            n.starts_with("image_load") || n == "image_get_resinfo" || is_sampled_load(inst)
         }
         _ => false,
     }
@@ -681,6 +743,7 @@ pub(super) fn uniform_vals(
             stored |= is_store(inst);
         }
     }
+    let lds_clean = clean_lds_reads(f);
     loop {
         let mut changed = false;
         for (n, info) in f.vals.iter().enumerate() {
@@ -723,6 +786,7 @@ pub(super) fn uniform_vals(
                         &uni,
                         !div_all.contains(&block),
                         store_before.contains(&(block, index)),
+                        lds_clean.contains(&(block, index)),
                     )
                 }
             };
@@ -745,6 +809,7 @@ fn inst_uniform(
     uni: &[Option<Dom>],
     region_ok: bool,
     after_store: bool,
+    lds_clean: bool,
 ) -> Option<Dom> {
     let i = &inst.instr;
     let n = i.name();
@@ -755,7 +820,7 @@ fn inst_uniform(
         i.enc,
         Enc::Vop1 | Enc::Vop2 | Enc::Vop3 | Enc::Vop3p | Enc::Vopc
     );
-    let load = is_pure_load(inst);
+    let load = is_pure_load(inst) || lds_clean;
     if (load && after_store)
         || !(alu || load)
         || n.starts_with("v_mbcnt")

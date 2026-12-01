@@ -25,7 +25,9 @@ use std::fmt;
 mod dependence;
 mod uniform;
 mod wave;
-pub use dependence::{console_exchanges, wave_dependence, wave_exchanges, WaveDependence};
+pub use dependence::{
+    console_exchanges, wave_dependence, wave_exchanges, workgroup_flow, WaveDependence,
+};
 use uniform::narrows;
 pub use uniform::{Dom, ExecClass, LaneUse};
 pub use wave::{Scan, WaveOp};
@@ -1418,6 +1420,9 @@ pub struct Structured {
     pub exchange: HashSet<usize>,
     /// Execute one console wave at a time with the entire workgroup cooperating.
     pub cooperative: bool,
+    /// Entry SGPRs the stage sets to the same value in every invocation of the workgroup
+    /// (a compute program's user data and thread-group ids); `io::prepare_stage_wave` fills it.
+    pub uniform_sgprs: HashSet<u16>,
 }
 
 /// Structures `f`: the first error is a cross-lane use (until the wave chunk), then a
@@ -1455,6 +1460,7 @@ pub fn structure_with(f: &Func, allow_cross_lane: bool) -> Result<Structured, St
         tree,
         exchange: HashSet::default(),
         cooperative: false,
+        uniform_sgprs: HashSet::default(),
     })
 }
 

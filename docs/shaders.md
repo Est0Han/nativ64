@@ -797,11 +797,31 @@ other console waves in the workgroup must also meet the same dynamic barrier ins
 
 The control-flow proof starts with constant-derived scalar ALU, including scalar loop
 counters initialized before the loop. It propagates varying inputs through values, branch
-regions and join phis to a fixpoint. Entry SGPRs/VGPRs, scalar loads, first-lane results and
-subgroup votes are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
+regions and join phis to a fixpoint. Values proved the same in every invocation of the group:
+a compute program's user SGPRs and thread-group ids (`Structured::uniform_sgprs`, set by
+`prepare_stage_wave`; mesh sets none), scalar ALU and `s_load`/`s_buffer_load` of such values,
+vector ALU and compares of such values under an EXEC that is itself uniform (the old value of
+a destination is read only by lanes EXEC leaves out, so it is ignored under an all-lanes
+EXEC: the entry one, its copies, restores and phis), `v_readfirstlane` already proved a copy,
+derivative-free samples/gathers of such operands (a sampled image is read-only during a
+dispatch) and *barrier-ordered LDS reads* (below). Subgroup votes and other first-lane results
+are not assumed workgroup-uniform. Unconditional blocks and reconverged joins
 remain eligible; conditional or repeated exchanges require proved uniform decisions. A loop
 with a backedge to the program entry has no induction preheader and stays refused. An
 unproved exchange names the operation, offset and missing workgroup-uniform control flow.
+
+**Barrier-ordered LDS reads** (`uniform::clean_lds_reads`). A `ds_read*` at an address every
+lane holds gives one value per instruction on the console. On subgroups of 32 the halves read
+separately, so the value is taken as uniform only when no LDS write or atomic can precede the
+read since the last `s_barrier` (or the entry) on any path; a write in the same barrier
+interval keeps the read per-lane. A program free of races between barriers cannot change the
+address under the halves otherwise. This turns the `v_readfirstlane` of such a value into a
+copy, so it needs no exchange and may sit in divergent flow.
+
+**Barrier under a lane-wise branch.** `s_barrier` was refused under any `Lane` branch, even
+one whose test is the same for every lane. It is now emitted when the block is in proved
+workgroup-uniform flow (`structure::workgroup_flow`), so every invocation reaches it; a branch
+on a lane compare or other unproved value keeps the refusal.
 
 The exchange reuses one key and one value dword per console wave, `8 * ceil(group lanes / 64)`
 bytes of workgroup memory shared by all exchange sites, with no new CPU cache or buffers.
@@ -2392,7 +2412,7 @@ it says otherwise.
    (Workgroup, AcquireRelease | WorkgroupMemory). Refused by name (chunk 9 entries of the report):
    store with a dmask other than 0xf, `_mip` on a UAV, cube / MSAA / 1D-array dims, d16 store /
    tfe / lwe, `image_sample_d` on cube, a slot no used row names or loaded at a non-constant offset, a store to an SRV,
-   `s_barrier` outside compute or under a per-lane `If`, LDS access with no LDS, GDS, and
+   `s_barrier` outside compute or under a per-lane `If` not proved workgroup-uniform (`workgroup_flow`), LDS access with no LDS, GDS, and
    **`image_sample` with implicit derivatives** outside the proven compute cases described
    below (the original compute emitter refused all such samples). Not wired: the console lane index (`LocalInvocationIndex % 64`)
    for `v_mbcnt` and the other wave ops stay refused as chunk 7. Tests: spirv-val'd synthetic
