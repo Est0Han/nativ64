@@ -367,13 +367,21 @@ R16G16B16A16_SFLOAT image (8 bytes a texel, `backend/vk/rgb9e5.rs`); its attachm
 and storage views take that format, and sampled views read alpha as one. Other views of it are
 refused. Sampled-only resources stay packed. The packed form is converted on the CPU where
 title memory meets the image: the upload of the host's memory and copies from a buffer
-(decode); copies from the image to a buffer are not replayed yet. Half floats hold every 9e5 value exactly.
+(decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
 Deviations: shader writes keep negative values and finer precision than 9e5 would (nothing clamps
 or rounds them in the image); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a
 packed and a half float resource, or from a 32-bit integer resource, are skipped.
+
+**Texture to buffer copies** (`backend/vk/readback.rs`). `CopyTextureRegion` into a placed
+footprint is recorded on the GPU into the imported title memory, in stream order: colour,
+block-compressed and depth or stencil planes, whose footprint texel size must match what the
+image holds (the 2-byte console depth held in 32-bit float is refused). Packed R9G9B9E5 from
+a half float image, and ranges that cannot be imported at Vulkan's alignment, go through a
+staging buffer the CPU writes out after the submission: later commands of that submission
+still read the old bytes.
 
 UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
 (`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal

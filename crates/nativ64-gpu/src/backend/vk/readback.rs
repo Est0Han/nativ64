@@ -1,0 +1,248 @@
+//! `CopyTextureRegion` from a texture to a placed footprint in a buffer. The copy is recorded
+//! on the GPU into the imported title memory, in stream order. R9G9B9E5 images held in half
+//! floats (`rgb9e5`) and ranges that cannot be imported (or not at the alignment Vulkan asks
+//! for) go through a staging buffer, which the CPU writes to the title's memory when the
+//! submission is done: later commands of the same submission still read the old bytes there.
+
+use super::replay::{global_barrier, mip_size, stage_bytes, Staging};
+use super::{format, log_once, rgb9e5, VkBackend};
+use crate::d3d12::command::{Command, CopyLocation};
+use crate::d3d12::resource::info_of;
+use ash::{vk, Device};
+
+/// `D3D12_RESOURCE_DIMENSION_BUFFER`.
+const BUFFER: u32 = 1;
+
+/// A copy the CPU finishes after the submission.
+pub(super) struct Pending {
+    /// The staging memory holding the tightly packed rows read from the image.
+    memory: vk::DeviceMemory,
+    /// The title address of the first destination byte.
+    address: u64,
+    row_pitch: u64,
+    slice_pitch: u64,
+    /// Rows in each slice, and slices.
+    rows: u64,
+    slices: u64,
+    /// Bytes of a row as read from the image.
+    row: u64,
+    /// Rows of half float texels to pack into R9G9B9E5.
+    pack: bool,
+}
+
+impl VkBackend<'_> {
+    /// Copies the box `source_box` of subresource `src` (resource and index) to position
+    /// `(x, y, z)` of the footprint `dst` in a buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copy_to_buffer(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        staging: &mut Vec<Staging>,
+        c: &Command,
+        dst: CopyLocation,
+        (x, y, z): (u32, u32, u32),
+        (src, index): (usize, u32),
+        source_box: Option<[u32; 6]>,
+    ) {
+        let CopyLocation::Footprint {
+            resource,
+            offset,
+            format: placed,
+            width,
+            height,
+            depth,
+            row_pitch,
+        } = dst
+        else {
+            return self.skip(c, "unknown destination location");
+        };
+        // SAFETY: a resource recorded from a live object of ours.
+        let Some((bd, base)) = (unsafe { info_of(resource as *mut _) }) else {
+            return self.skip(c, "the destination is not ours");
+        };
+        let Some(img) = self.image(d, cb, src) else {
+            return self.skip(c, "the source has no image");
+        };
+        self.host_to_image(d, cb, src);
+        let subresources = img.mips * img.layers;
+        let (plane, mip, layer) = (
+            index / subresources,
+            index % img.mips,
+            index % subresources / img.mips,
+        );
+        let colour = img.info.aspect == vk::ImageAspectFlags::COLOR;
+        let aspect = match plane {
+            0 if colour => vk::ImageAspectFlags::COLOR,
+            0 => vk::ImageAspectFlags::DEPTH,
+            1 if img.info.aspect.contains(vk::ImageAspectFlags::STENCIL) => {
+                vk::ImageAspectFlags::STENCIL
+            }
+            _ => return self.skip(c, "subresource out of range"),
+        };
+        let emulated = self
+            .image_desc(src)
+            .is_some_and(|r| format::emulates_rgb9e5(r.format, r.flags));
+        // bytes of an element (texel or block) in the buffer and as Vulkan reads it
+        let element = match aspect {
+            vk::ImageAspectFlags::STENCIL => 1,
+            vk::ImageAspectFlags::DEPTH if img.info.format == vk::Format::D16_UNORM => 2,
+            vk::ImageAspectFlags::DEPTH => 4,
+            _ if emulated => 4,
+            _ => img.info.bytes,
+        };
+        let read = if emulated { img.info.bytes } else { element };
+        let block = if img.info.compressed { 4 } else { 1 };
+        if crate::texture::format_info(placed)
+            .is_none_or(|f| f.element_bytes != element || f.block.0 != block)
+        {
+            return self.skip(c, "a copy to a buffer in another texel size");
+        }
+        let (mw, mh) = (mip_size(img.width, mip), mip_size(img.height, mip));
+        let md = mip_size(img.depth, mip);
+        let b = source_box.unwrap_or([0, 0, 0, mw, mh, md]);
+        let inside = b[0] < b[3] && b[1] < b[4] && b[2] < b[5];
+        if !inside || b[3] > mw || b[4] > mh || b[5] > md {
+            return self.skip(c, "an empty or outside source box");
+        }
+        let (w, h, deep) = (b[3] - b[0], b[4] - b[1], b[5] - b[2]);
+        let aligned = [x, y, b[0], b[1]].iter().all(|v| v % block == 0);
+        let fits = |at: u32, n: u32, size: u32| at.checked_add(n).is_some_and(|e| e <= size);
+        // the footprint of a small mip of a block format is a whole block
+        let fits = fits(x, w, width.next_multiple_of(block))
+            && fits(y, h, height.next_multiple_of(block))
+            && fits(z, deep, depth);
+        let pitch = u64::from(row_pitch);
+        if bd.dimension != BUFFER
+            || !aligned
+            || !fits
+            || row_pitch % element != 0
+            || u64::from(width.div_ceil(block)) * u64::from(element) > pitch
+        {
+            return self.skip(c, "unsupported footprint");
+        }
+        let slice_pitch = pitch * u64::from(height.div_ceil(block));
+        let (rows, wide) = (u64::from(h.div_ceil(block)), u64::from(w.div_ceil(block)));
+        let start = offset
+            + u64::from(z) * slice_pitch
+            + u64::from(y / block) * pitch
+            + u64::from(x / block) * u64::from(element);
+        let len =
+            u64::from(deep - 1) * slice_pitch + (rows - 1) * pitch + wide * u64::from(element);
+        if start.checked_add(len).is_none_or(|e| e > bd.width) {
+            return self.skip(c, "footprint outside the buffer");
+        }
+        let address = base + start;
+        // Vulkan asks for a multiple of the element, and of 4 for depth and stencil
+        let step = u64::from(if colour { element } else { 4 });
+        let direct = (!emulated)
+            .then(|| self.draw.mem.translate(address, len))
+            .flatten()
+            .filter(|m| m.offset % step == 0);
+        let (buffer, buffer_offset, row_length, image_height) = match &direct {
+            Some(m) => (
+                m.buffer,
+                m.offset,
+                row_pitch / element * block,
+                height.next_multiple_of(block),
+            ),
+            None => {
+                let size = wide * u64::from(read) * rows * u64::from(deep);
+                let made = stage_bytes(self.gpu, &vec![0; size as usize], staging);
+                let (buffer, memory) = match (made, staging.last()) {
+                    (Ok(b), Some(s)) => (b, s.memory),
+                    (Err(e), _) => return log_once(format!("staging failed: {e}")),
+                    (Ok(_), None) => return,
+                };
+                log_once("a texture to buffer copy is finished by the CPU".into());
+                self.readbacks.push(Pending {
+                    memory,
+                    address,
+                    row_pitch: pitch,
+                    slice_pitch,
+                    rows,
+                    slices: u64::from(deep),
+                    row: wide * u64::from(read),
+                    pack: emulated,
+                });
+                (buffer, 0, 0, 0)
+            }
+        };
+        let region = [vk::BufferImageCopy {
+            buffer_offset,
+            buffer_row_length: row_length,
+            buffer_image_height: image_height,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: aspect,
+                mip_level: mip,
+                base_array_layer: layer,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D {
+                x: b[0] as i32,
+                y: b[1] as i32,
+                z: b[2] as i32,
+            },
+            image_extent: vk::Extent3D {
+                width: w,
+                height: h,
+                depth: deep,
+            },
+        }];
+        let host = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        global_barrier(d, cb);
+        // SAFETY: `cb` is recording outside a rendering instance; the image is in GENERAL; the
+        // range lies in the import `translate` returned, or in the staging buffer made for it.
+        unsafe {
+            d.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, buffer, &region);
+            d.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+        }
+        self.stats.copies += 1;
+    }
+
+    /// Writes to title memory what the submission, now done, read into staging buffers.
+    /// `done` false: the submission failed, and nothing is written.
+    pub(super) fn finish_readbacks(&mut self, done: bool) {
+        for p in std::mem::take(&mut self.readbacks) {
+            if !done {
+                continue;
+            }
+            let d = &self.gpu.device;
+            let n = (p.row * p.rows * p.slices) as usize;
+            // SAFETY: host-visible, coherent memory of at least `n` bytes, freed after this.
+            let mapped =
+                unsafe { d.map_memory(p.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) };
+            let Ok(at) = mapped else {
+                log_once("a texture readback could not be mapped".into());
+                continue;
+            };
+            // SAFETY: as above.
+            let read = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), n) }.to_vec();
+            // SAFETY: mapped above.
+            unsafe { d.unmap_memory(p.memory) };
+            let out = if p.pack { p.row / 2 } else { p.row } as usize;
+            for (i, row) in read.chunks_exact(p.row as usize).enumerate() {
+                let (slice, line) = (i as u64 / p.rows, i as u64 % p.rows);
+                let to = p.address + slice * p.slice_pitch + line * p.row_pitch;
+                // SAFETY: `copy_to_buffer` checked that every destination row lies in the
+                // buffer, which is title memory.
+                let to = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, out) };
+                if p.pack {
+                    rgb9e5::compress(row, to);
+                } else {
+                    to.copy_from_slice(row);
+                }
+            }
+        }
+    }
+}

@@ -31,6 +31,7 @@ mod pool_chunks_probe;
 mod pool_sparse_probe;
 mod present;
 mod profile;
+mod readback;
 mod replay;
 mod residency;
 mod rgb9e5;

@@ -133,7 +133,7 @@ impl TitleImage {
 /// A host-visible buffer that lives until the submission using it is done.
 pub(super) struct Staging {
     buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
+    pub(super) memory: vk::DeviceMemory,
 }
 
 fn status_mib(key: &str) -> u64 {
@@ -268,6 +268,8 @@ pub struct Readback {
 
 /// The Vulkan replay of recorded streams, owning the images of the title's resources.
 pub struct VkBackend<'g> {
+    /// The texture to buffer copies of the submission the CPU finishes after it.
+    pub(super) readbacks: Vec<super::readback::Pending>,
     pub(super) gpu: &'g Gpu,
     pub(super) images: HashMap<usize, Option<TitleImage>>,
     /// Images of placed views (memory with a description, no resource), by address and
@@ -441,7 +443,7 @@ pub(super) fn stage_bytes(g: &Gpu, data: &[u8], staging: &mut Vec<Staging>) -> R
             d.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(data.len().max(1) as u64)
-                    .usage(vk::BufferUsageFlags::TRANSFER_SRC),
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
                 None,
             ),
         )?;
@@ -484,6 +486,7 @@ impl<'g> VkBackend<'g> {
     pub fn new(gpu: &'g Gpu) -> Self {
         VkBackend {
             gpu,
+            readbacks: Vec::new(),
             images: HashMap::default(),
             placed: HashMap::default(),
             tex: TexState::default(),
@@ -642,6 +645,7 @@ impl<'g> VkBackend<'g> {
                 t.end(d, cb);
             }
         });
+        let done = r.is_ok();
         match r {
             Err(e) => log_once(format!("replay submission failed: {e}")),
             Ok(()) => {
@@ -650,6 +654,7 @@ impl<'g> VkBackend<'g> {
                 }
             }
         }
+        self.finish_readbacks(done);
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
@@ -1120,7 +1125,7 @@ impl<'g> VkBackend<'g> {
     }
 
     /// Log (once per kind of command) that a command is not replayed, and count it.
-    fn skip(&mut self, c: &Command, why: &str) {
+    pub(super) fn skip(&mut self, c: &Command, why: &str) {
         self.stats.skipped += 1;
         self.pm.note_skip(why);
         if self.logged.insert(std::mem::discriminant(c)) {
@@ -1607,7 +1612,11 @@ impl<'g> VkBackend<'g> {
             index: dsub,
         } = dst
         else {
-            return self.skip(c, "texture to buffer");
+            let CopyLocation::Subresource { resource, index } = src else {
+                return self.skip(c, "buffer to buffer through footprints");
+            };
+            let from = (resource, index);
+            return self.copy_to_buffer(d, cb, staging, c, dst, (x, y, z), from, source_box);
         };
         let Some(di) = self.image(d, cb, dres) else {
             return self.skip(c, "the destination has no image");
@@ -2348,6 +2357,119 @@ pub(super) mod tests {
         assert!(r.chunks(4).all(|p| p == cleared));
         let r = packed_of(b.read_back(uploaded).unwrap());
         assert_eq!(r, packed.to_le_bytes().repeat(32));
+    }
+
+    #[test]
+    fn textures_are_copied_to_buffer_footprints() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let shared = texture(8, 4, 67, 5);
+        let depth = texture(8, 4, 40, 2);
+        let size = 3 * 1024;
+        // title memory (imported: the GPU writes it) and plain memory (written by the CPU)
+        let title = crate::backend::vk::draw::tests::title_memory(&vec![0xcd; size]);
+        let imported = resource_at(
+            title,
+            ResourceDesc {
+                dimension: BUFFER,
+                width: size as u64,
+                height: 1,
+                format: 0,
+                flags: 0,
+                alignment: 0,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 1,
+            },
+        );
+        let mut plain = vec![0xcdu8; size];
+        let host = buffer(&mut plain);
+        let copy =
+            |dst, offset, format, src, (x, y): (u32, u32), source_box| Command::CopyTextureRegion {
+                dst: CopyLocation::Footprint {
+                    resource: dst,
+                    offset,
+                    format,
+                    width: 8,
+                    height: 4,
+                    depth: 1,
+                    row_pitch: 256,
+                },
+                x,
+                y,
+                z: 0,
+                src: CopyLocation::Subresource {
+                    resource: src,
+                    index: 0,
+                },
+                source_box,
+                flags: 0,
+            };
+        let clear = |res, color| Command::ClearRenderTarget {
+            handle: rtv(res),
+            color,
+            rects: vec![],
+        };
+        let lists = [vec![
+            clear(colour, [1.0, 0.0, 1.0, 0.0]),
+            clear(shared, [1.0, 2.0, 0.5, 1.0]),
+            Command::ClearDepthStencil {
+                handle: dsv(depth),
+                flags: 1,
+                depth: 0.25,
+                stencil: 0,
+                rects: vec![],
+            },
+            copy(imported, 0, 28, colour, (1, 1), Some([2, 0, 0, 5, 2, 1])),
+            copy(imported, 1024, 39, depth, (0, 0), None),
+            copy(host, 0, 67, shared, (0, 0), None),
+            copy(host, 1024, 28, colour, (0, 0), None),
+            // in order: the buffer keeps what the image held at the copy
+            clear(colour, [0.0, 1.0, 0.0, 1.0]),
+        ]];
+        b.execute(&lists);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        assert!(b.readbacks.is_empty());
+        // the colour and depth copies into title memory were the GPU's
+        assert!(b.draw.mem.translate(title, size as u64).is_some());
+        // SAFETY: the committed title memory made above.
+        let out = unsafe { std::slice::from_raw_parts(title as *const u8, size) };
+        for (i, &byte) in out[..1024].iter().enumerate() {
+            let (row, col) = (i / 256, i % 256);
+            let inside = (1..3).contains(&row) && (4..16).contains(&col);
+            let want = if inside {
+                [255, 0, 255, 0][col % 4]
+            } else {
+                0xcd
+            };
+            assert_eq!(byte, want, "row {row} byte {col}");
+        }
+        for row in out[1024..2048].chunks(256) {
+            assert_eq!(row[..32], 0.25f32.to_le_bytes().repeat(8));
+            assert!(row[32..].iter().all(|&b| b == 0xcd));
+        }
+        let packed = rgb9e5::pack([1.0, 2.0, 0.5]).to_le_bytes();
+        for row in plain[..1024].chunks(256) {
+            assert_eq!(row[..32], packed.repeat(8));
+            assert!(row[32..].iter().all(|&b| b == 0xcd));
+        }
+        for row in plain[1024..2048].chunks(256) {
+            assert_eq!(row[..32], [255, 0, 255, 0].repeat(8));
+        }
+        // outside the buffer: refused
+        b.execute(&[vec![copy(
+            host,
+            size as u64 - 256,
+            28,
+            colour,
+            (0, 0),
+            None,
+        )]]);
+        assert_eq!(b.stats.skipped, 1);
     }
 
     #[test]

@@ -8,7 +8,6 @@
 /// `DXGI_FORMAT_R9G9B9E5_SHAREDEXP`.
 pub const DXGI: u32 = 67;
 
-#[cfg(test)]
 /// The largest value a 9e5 component holds: 511 / 512 * 2^16.
 const MAX: f32 = 65408.0;
 
@@ -19,7 +18,6 @@ pub fn unpack(v: u32) -> [f32; 3] {
     [0, 9, 18].map(|s| (v >> s & 511) as f32 * scale)
 }
 
-#[cfg(test)]
 /// The packed texel nearest to `rgb`, by the Vulkan conversion rule: negative values and NaN
 /// become 0, values above the maximum the maximum; the largest component picks the exponent.
 pub fn pack(rgb: [f32; 3]) -> u32 {
@@ -46,7 +44,6 @@ fn half(v: f32) -> u16 {
     }
 }
 
-#[cfg(test)]
 /// The value of half float `h`.
 fn float(h: u16) -> f32 {
     let (e, m) = (u32::from(h >> 10 & 31), u32::from(h & 1023));
@@ -73,7 +70,6 @@ pub fn expand(packed: &[u8], texels: &mut [u8]) {
     }
 }
 
-#[cfg(test)]
 /// The image's texels (8 bytes each, alpha dropped) to packed ones (4 bytes each).
 pub fn compress(texels: &[u8], packed: &mut [u8]) {
     let packed = packed.as_chunks_mut::<4>().0;
