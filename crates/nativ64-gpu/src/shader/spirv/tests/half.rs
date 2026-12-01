@@ -158,9 +158,10 @@ fn half_fma_matches_a_numerical_lattice_oracle() {
             "s_setreg_b32 hwreg(HW_REG_MODE, 2, 2), s0",
             "v_fma_f16 v3, v0, v1, v2",
         ]);
-        f.mode |= host_round;
         let st = structure(&f).unwrap();
         let p = translate(&f, &st).unwrap();
+        // The evaluator simulates a directed host f32 rounding; the module keeps the default.
+        f.mode |= host_round;
         validate(&p.words);
         let run = runner(&p);
         let mut seed = 0x53a9_10d7u32;
@@ -512,9 +513,9 @@ fn half_zero_sign_comes_from_guest_rounding_even_with_a_directed_host() {
             "s_setreg_b32 hwreg(HW_REG_MODE, 2, 2), s0",
             "v_fma_f16 v3, v0, v1, v2",
         ]);
-        f.mode |= host;
         let st = structure(&f).unwrap();
         let p = translate(&f, &st).unwrap();
+        f.mode |= host;
         validate(&p.words);
         let run = runner(&p);
         for guest in 0..4 {
@@ -583,5 +584,20 @@ fn half_overflow_clamp_mode_is_refused() {
     refused(&f, "FP16_OVFL");
     // Writes that leave bit 23 alone still pass.
     let f = func(&["s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 2), 0"]);
+    module_of(&f).unwrap();
+}
+
+/// The translation uses the host f32 arithmetic: an initial MODE asking for directed f32
+/// rounding or kept f32 denormals is refused at entry, not only its later writes.
+#[test]
+fn non_default_initial_f32_mode_is_refused() {
+    for bits in [1, 2, 3, 0x10, 0x20, 0x30] {
+        let mut f = func(&["v_add_f32 v3, v0, v1"]);
+        f.mode |= bits;
+        refused(&f, "f32 round / denormal");
+    }
+    // The half and f64 fields, DX10 clamp and IEEE are free.
+    let mut f = func(&["v_add_f32 v3, v0, v1"]);
+    f.mode = 0x3cc;
     module_of(&f).unwrap();
 }

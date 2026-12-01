@@ -595,9 +595,18 @@ fn bit_named(n: &str) -> Option<Bit> {
 const SIGN: u32 = 0x8000_0000;
 const ABS: u32 = 0x7fff_ffff;
 
-/// Refuses an initial MODE the translation does not implement: half results clamped on
-/// overflow (FP16_OVFL; the half path rounds to infinity like IEEE).
+/// Refuses an initial MODE the translation does not implement: f32 rounding other than to
+/// nearest even or f32 denormals kept (bits 0-1 and 4-5; the host f32 arithmetic is used as is),
+/// and half results clamped on overflow (FP16_OVFL; the half path rounds to infinity like
+/// IEEE). `s_round_mode`, `s_denorm_mode` and `s_setreg` then only have to refuse writes of
+/// those bits.
 pub fn check_initial_mode(mode: u32) -> Result<(), Unsupported> {
+    if mode & 0x33 != 0 {
+        return Err(Unsupported {
+            chunk: 6,
+            op: format!("initial MODE {mode:#x} with a non-default f32 round / denormal mode"),
+        });
+    }
     if mode & MODE_FP16_OVFL != 0 {
         return Err(Unsupported {
             chunk: 6,
@@ -627,7 +636,8 @@ pub fn exec<K: Backend>(b: &mut K, c: &Ctx<K>) -> Result<Vec<Opd<K>>, Unsupporte
     if matches!(name, "s_round_mode" | "s_denorm_mode") {
         let mask = if name == "s_round_mode" { 0xf } else { 0xf0 };
         let shift = if name == "s_round_mode" { 0 } else { 4 };
-        // f32 mode changes are still outside this translator's contract.
+        // f32 mode changes are still outside this translator's contract; the initial f32 bits
+        // are zero (`check_initial_mode`), so a zero f32 field keeps the default.
         if i.simm16() & 3 != 0 {
             return Err(Unsupported {
                 chunk: 6,
