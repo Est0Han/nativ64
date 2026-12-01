@@ -34,6 +34,11 @@ pub fn pack(rgb: [f32; 3]) -> u32 {
     m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
 }
 
+/// `rgb` as a 9e5 texel holds it: what a clear of such a target writes.
+pub fn quantize(rgb: [f32; 3]) -> [f32; 3] {
+    unpack(pack(rgb))
+}
+
 /// The half float of `v`, a value `unpack` returns (non-negative, exact in half floats).
 fn half(v: f32) -> u16 {
     if v < f32::from_bits((127 - 14) << 23) {
@@ -93,6 +98,17 @@ mod tests {
         assert_eq!(unpack(pack([1e9, f32::INFINITY, 1.0]))[..2], [MAX, MAX]);
         // 511.75 / 512 rounds up into the next exponent
         assert_eq!(unpack(pack([511.75 / 512.0, 0.0, 0.0]))[0], 1.0);
+    }
+
+    #[test]
+    fn quantize_rounds_to_what_a_texel_holds() {
+        // 0.1 against a largest component of 1.0: a multiple of 2^-8
+        let q = quantize([1.0, 0.1, -3.0]);
+        assert_eq!(q, [1.0, 26.0 / 256.0, 0.0]);
+        assert_ne!(q[1], 0.1);
+        // a value a texel holds is unchanged, and quantizing twice changes nothing
+        assert_eq!(quantize([4.0, 0.25, 8.0]), [4.0, 0.25, 8.0]);
+        assert_eq!(quantize(q), q);
     }
 
     #[test]

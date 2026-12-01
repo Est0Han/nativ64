@@ -369,8 +369,10 @@ and storage views take that format, and sampled views read alpha as one. Other v
 refused. Sampled-only resources stay packed. The packed form is converted on the CPU where
 title memory meets the image: the upload of the host's memory and copies from a buffer
 (decode) and copies to a buffer (encode). Half floats hold every 9e5 value exactly.
-Deviations: shader writes keep negative values and finer precision than 9e5 would (nothing clamps
-or rounds them in the image); blend factors that read
+A render target clear is rounded to 9e5 precision first (negative values to 0, the shared
+exponent picked by the largest component), so it writes what the console's texel holds.
+Deviations: shader writes and blends keep negative values and finer precision than 9e5 would (nothing clamps
+or rounds them in the image; only a copy to a buffer or a readback rounds them); blend factors that read
 destination alpha become ONE / ZERO, but a storage load returns the alpha last written. A
 shader that reads the resource's memory as a buffer or through another resource at the same
 address sees the title's bytes, not the GPU's, as for every written image. Copies between a

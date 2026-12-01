@@ -1246,6 +1246,16 @@ impl<'g> VkBackend<'g> {
                     return self.skip(c, "the resource has no image");
                 };
                 self.own(v.resource);
+                // a 9e5 target keeps what its precision holds (alpha is not stored)
+                let color = &if self
+                    .image_desc(v.resource)
+                    .is_some_and(|d| format::emulates_rgb9e5(d.format, d.flags))
+                {
+                    let [r, g, b] = rgb9e5::quantize([color[0], color[1], color[2]]);
+                    [r, g, b, color[3]]
+                } else {
+                    *color
+                };
                 let desc = (v.described != 0).then_some(v.desc);
                 let (mip, layer, n) = view_range(img, desc, false);
                 if !covers(rects, mip_size(img.width, mip), mip_size(img.height, mip)) {
@@ -2662,6 +2672,18 @@ pub(super) mod tests {
         assert!(r.chunks(4).all(|p| p == cleared));
         let r = packed_of(b.read_back(uploaded).unwrap());
         assert_eq!(r, packed.to_le_bytes().repeat(32));
+
+        // a clear writes the value 9e5 precision holds, not the half float of the request
+        b.execute(&[vec![Command::ClearRenderTarget {
+            handle: rtv(target),
+            view: crate::d3d12::descriptor::render_target_view(rtv(target)),
+            color: [1.0, 0.1, 0.0, 1.0],
+            rects: vec![],
+        }]]);
+        let mut expected = vec![0u8; 8];
+        rgb9e5::expand(&rgb9e5::pack([1.0, 0.1, 0.0]).to_le_bytes(), &mut expected);
+        let r = b.read_back(target).unwrap();
+        assert!(r.bytes.chunks(8).all(|t| t[..6] == expected[..6]));
     }
 
     #[test]
