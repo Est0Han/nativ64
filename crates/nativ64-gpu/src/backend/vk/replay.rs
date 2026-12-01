@@ -4,9 +4,12 @@
 //! 10c), mesh dispatches likewise (`draw.rs`); `ExecuteIndirect` through both (`indirect.rs`).
 //! Images are always in `GENERAL` layout, so a title barrier is one conservative global memory barrier, never a layout change.
 //!
-//! Buffers are the title's own memory, so buffer copies are plain CPU copies at record time,
-//! in order with the staging of uploads (an upload reads its source bytes while recording).
-//! Every submission waits for the GPU to be idle.
+//! Buffers are the title's own memory. Buffer copies and fills run on the GPU, in stream order
+//! between global barriers, through the title memory imports, so they see what earlier
+//! dispatches and bottom-of-pipe writes of the same submission wrote and are seen by later
+//! ones; a range that cannot be imported falls back to a CPU copy at record time.
+//! Every submission waits for the GPU to be idle, after a barrier that makes the GPU's writes
+//! to title memory visible to the host.
 //!
 //! Chunk 10b: an image is owned by the host (its content is the title's memory, uploaded by
 //! `textures.rs` when it is sampled or copied from) until it has been a render or depth target,
@@ -359,6 +362,26 @@ pub(super) fn global_barrier(d: &Device, cb: vk::CommandBuffer) {
     };
 }
 
+/// Makes every earlier write visible to the host (before the submission's fence, which the
+/// CPU waits for before it reads title memory).
+pub(super) fn host_barrier(d: &Device, cb: vk::CommandBuffer) {
+    let b = [vk::MemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::HOST_WRITE)];
+    // SAFETY: `cb` is recording.
+    unsafe {
+        d.cmd_pipeline_barrier(
+            cb,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &b,
+            &[],
+            &[],
+        )
+    };
+}
+
 pub(super) fn mip_size(v: u32, mip: u32) -> u32 {
     (v >> mip).max(1)
 }
@@ -642,6 +665,7 @@ impl<'g> VkBackend<'g> {
                 self.pass_map_flush(d, cb);
                 self.end_rendering(d, cb);
             }
+            host_barrier(d, cb);
             if let Some(t) = self.times.as_ref() {
                 t.end(d, cb);
             }
@@ -1342,15 +1366,7 @@ impl<'g> VkBackend<'g> {
                 if !fits(&da, *dst_offset) || !fits(&db, *src_offset) {
                     return self.skip(c, "outside the buffers");
                 }
-                // SAFETY: both ranges are inside buffers backed by title memory.
-                unsafe {
-                    std::ptr::copy(
-                        (pb + src_offset) as *const u8,
-                        (pa + dst_offset) as *mut u8,
-                        *len as usize,
-                    )
-                };
-                self.stats.copies += 1;
+                self.copy_memory(d, cb, (pa + dst_offset, pb + src_offset, *len), staging);
             }
             C::CopyResource { dst, src, .. } => self.copy_resource(d, cb, c, *dst, *src),
             C::CopyTextureRegion {
@@ -1383,19 +1399,17 @@ impl<'g> VkBackend<'g> {
             | C::RootConstants { .. }
             | C::RootView { .. } => {}
             C::CopyMemory { dst, src, len, .. } => {
-                let (Ok(d), Ok(s), Ok(n)) = (
+                let (Ok(da), Ok(sa), Ok(n)) = (
                     usize::try_from(*dst),
                     usize::try_from(*src),
                     usize::try_from(*len),
                 ) else {
                     return self.skip(c, "an address out of range");
                 };
-                if !committed(d, n) || !committed(s, n) {
+                if !committed(da, n) || !committed(sa, n) {
                     return self.skip(c, "memory that is not committed");
                 }
-                // SAFETY: both ranges lie in committed title memory (checked above).
-                unsafe { std::ptr::copy(s as *const u8, d as *mut u8, n) };
-                self.stats.copies += 1;
+                self.copy_memory(d, cb, (*dst, *src, *len), staging);
             }
             C::FillMemory {
                 address,
@@ -1410,13 +1424,7 @@ impl<'g> VkBackend<'g> {
                 if !committed(a, n) {
                     return self.skip(c, "memory that is not committed");
                 }
-                // SAFETY: the range lies in committed title memory (checked above).
-                let dst = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, n) };
-                for chunk in dst.chunks_mut(w) {
-                    let k = chunk.len();
-                    chunk.copy_from_slice(&pattern[..k]);
-                }
-                self.stats.copies += 1;
+                self.fill_memory(d, cb, (*address, n), &pattern[..w], staging);
             }
             C::WriteBottom {
                 address,
@@ -1431,6 +1439,133 @@ impl<'g> VkBackend<'g> {
             | C::EndQuery { .. }
             | C::ResolveQueries { .. } => self.skip(c, "not replayed yet"),
         }
+    }
+
+    /// Copies `len` bytes of title memory from `src` to `dst` (memmove semantics) on the GPU,
+    /// in stream order: after everything before, before everything after. Overlapping ranges
+    /// go through a staging buffer. Ranges that cannot be imported are copied by the CPU now,
+    /// at record time (out of GPU order, logged once).
+    pub(super) fn copy_memory(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        (dst, src, len): (u64, u64, u64),
+        staging: &mut Vec<Staging>,
+    ) {
+        if len == 0 {
+            self.stats.copies += 1;
+            return;
+        }
+        // the second import may retire the first's buffer: translate the source again (a hit)
+        let m = self.draw.mem.translate(src, len).and_then(|_| {
+            let t = self.draw.mem.translate(dst, len)?;
+            Some((self.draw.mem.translate(src, len)?, t))
+        });
+        let Some((s, t)) = m else {
+            log_once("a buffer copy outside importable memory runs on the CPU".into());
+            // SAFETY: the caller checked both ranges lie in committed title memory.
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+            self.stats.copies += 1;
+            return;
+        };
+        let overlap = src < dst + len && dst < src + len;
+        let via = match overlap {
+            false => None,
+            true => match self.staging(&vec![0; len as usize], staging) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log_once(format!("no staging for an overlapping copy: {e}"));
+                    self.stats.skipped += 1;
+                    return;
+                }
+            },
+        };
+        global_barrier(d, cb);
+        let region = |from: u64, to: u64| {
+            [vk::BufferCopy::default()
+                .src_offset(from)
+                .dst_offset(to)
+                .size(len)]
+        };
+        // SAFETY: `cb` is recording outside a rendering instance (`record` ended it); the
+        // ranges lie in live imports (and the staging buffer of `len` bytes).
+        unsafe {
+            match via {
+                None => d.cmd_copy_buffer(cb, s.buffer, t.buffer, &region(s.offset, t.offset)),
+                Some(v) => {
+                    d.cmd_copy_buffer(cb, s.buffer, v, &region(s.offset, 0));
+                    global_barrier(d, cb);
+                    d.cmd_copy_buffer(cb, v, t.buffer, &region(0, t.offset));
+                }
+            }
+        }
+        global_barrier(d, cb);
+        self.stats.copies += 1;
+    }
+
+    /// Fills `n` bytes of title memory at `address` with `pattern` repeated, on the GPU in
+    /// stream order (`vkCmdFillBuffer` for a dword pattern over whole dwords, else a staged
+    /// copy); the CPU fills ranges that cannot be imported, at record time.
+    fn fill_memory(
+        &mut self,
+        d: &Device,
+        cb: vk::CommandBuffer,
+        (address, n): (u64, usize),
+        pattern: &[u8],
+        staging: &mut Vec<Staging>,
+    ) {
+        let bytes = || -> Vec<u8> { pattern.iter().copied().cycle().take(n).collect() };
+        if n == 0 {
+            self.stats.copies += 1;
+            return;
+        }
+        let Some(m) = self.draw.mem.translate(address, n as u64) else {
+            log_once("a memory fill outside importable memory runs on the CPU".into());
+            // SAFETY: the caller checked the range lies in committed title memory.
+            let dst = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, n) };
+            dst.copy_from_slice(&bytes());
+            self.stats.copies += 1;
+            return;
+        };
+        let dword = match pattern.len() {
+            1 => Some([pattern[0]; 4]),
+            2 => Some([pattern[0], pattern[1], pattern[0], pattern[1]]),
+            4 => Some([pattern[0], pattern[1], pattern[2], pattern[3]]),
+            _ => None,
+        };
+        let whole = m.offset.is_multiple_of(4) && n.is_multiple_of(4);
+        let staged = match (dword, whole) {
+            (Some(_), true) => None,
+            _ => match self.staging(&bytes(), staging) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log_once(format!("no staging for a memory fill: {e}"));
+                    self.stats.skipped += 1;
+                    return;
+                }
+            },
+        };
+        global_barrier(d, cb);
+        // SAFETY: `cb` is recording outside a rendering instance; the range lies in the
+        // import `translate` returned (and the staging buffer holds `n` bytes).
+        unsafe {
+            match (staged, dword) {
+                (Some(v), _) => d.cmd_copy_buffer(
+                    cb,
+                    v,
+                    m.buffer,
+                    &[vk::BufferCopy::default()
+                        .dst_offset(m.offset)
+                        .size(n as u64)],
+                ),
+                (None, Some(w)) => {
+                    d.cmd_fill_buffer(cb, m.buffer, m.offset, n as u64, u32::from_le_bytes(w))
+                }
+                (None, None) => {}
+            }
+        }
+        global_barrier(d, cb);
+        self.stats.copies += 1;
     }
 
     /// `Write{32,64}BitValueBottomOfPipeX`: the value lands in title memory once every earlier
@@ -2275,6 +2410,76 @@ pub(super) mod tests {
         assert_eq!(&page[16..24], &0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(&page[32..36], &[0; 4]);
         assert_eq!((b.stats.copies, b.stats.skipped), (2, 1));
+    }
+
+    #[test]
+    fn buffer_copies_and_fills_run_in_gpu_order() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut init = [0u8; 256];
+        for (k, v) in init[128..140].iter_mut().enumerate() {
+            *v = k as u8 + 1;
+        }
+        let a = super::super::draw::tests::title_memory(&init);
+        // SAFETY: `title_memory` committed at least 256 bytes at `a`.
+        let res = buffer(unsafe { std::slice::from_raw_parts_mut(a as *mut u8, 256) });
+        let value = 0x1122_3344_5566_7788u64;
+        let write = |at: u64, value: u64| Command::WriteBottom {
+            address: a + at,
+            value,
+            wide: true,
+            flush: 0,
+            flags: 0,
+        };
+        b.execute(&[vec![
+            // a GPU write, then copies of it: they read the written value, not the old bytes
+            write(0, value),
+            Command::CopyMemory {
+                dst: a + 64,
+                src: a,
+                len: 8,
+                flags: 0,
+            },
+            Command::CopyBufferRegion {
+                dst: res,
+                dst_offset: 96,
+                src: res,
+                src_offset: 64,
+                len: 8,
+            },
+            // overlapping ranges: memmove
+            Command::CopyMemory {
+                dst: a + 132,
+                src: a + 128,
+                len: 8,
+                flags: 0,
+            },
+            // a fill after a GPU write to the same bytes wins, a copy before one loses
+            write(200, value),
+            Command::FillMemory {
+                address: a + 200,
+                size: 8,
+                pattern: [0xab; 16],
+                width: 1,
+            },
+            Command::CopyMemory {
+                dst: a + 224,
+                src: a + 128,
+                len: 4,
+                flags: 0,
+            },
+            write(224, value),
+        ]]);
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts(a as *const u8, 256) };
+        let v = value.to_le_bytes();
+        assert_eq!(&page[64..72], &v);
+        assert_eq!(&page[96..104], &v);
+        assert_eq!(&page[128..140], &[1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&page[200..208], &[0xab; 8]);
+        assert_eq!(&page[224..232], &v);
+        assert_eq!((b.stats.copies, b.stats.skipped), (8, 0), "{:?}", b.stats);
     }
 
     #[test]
