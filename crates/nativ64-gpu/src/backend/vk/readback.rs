@@ -34,10 +34,19 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    /// Bytes of a row as written to the title (R9G9B9E5 packs 8 bytes of half floats into 4).
+    fn out(&self) -> u64 {
+        if self.pack {
+            self.row / 2
+        } else {
+            self.row
+        }
+    }
+
     /// Whether the title bytes `[from, from + len)` lie in the span this copy will write.
     pub(super) fn overlaps(&self, from: u64, len: u64) -> bool {
         let last =
-            (self.slices - 1) * self.slice_pitch + (self.rows - 1) * self.row_pitch + self.row;
+            (self.slices - 1) * self.slice_pitch + (self.rows - 1) * self.row_pitch + self.out();
         from < self.address + last && self.address < from + len
     }
 }
@@ -248,7 +257,7 @@ impl VkBackend<'_> {
             let read = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), n) }.to_vec();
             // SAFETY: mapped above.
             unsafe { d.unmap_memory(p.memory) };
-            let out = if p.pack { p.row / 2 } else { p.row } as usize;
+            let out = p.out() as usize;
             for (i, row) in read.chunks_exact(p.row as usize).enumerate() {
                 let (slice, line) = (i as u64 / p.rows, i as u64 % p.rows);
                 let to = p.address + slice * p.slice_pitch + line * p.row_pitch;
@@ -270,5 +279,34 @@ impl VkBackend<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pending;
+    use ash::vk;
+
+    fn pending(pack: bool) -> Pending {
+        Pending {
+            memory: vk::DeviceMemory::null(),
+            address: 0x1000,
+            row_pitch: 256,
+            slice_pitch: 1024,
+            rows: 2,
+            slices: 1,
+            row: 64,
+            pack,
+            later: 0,
+        }
+    }
+
+    #[test]
+    fn a_packed_readback_spans_the_bytes_it_writes() {
+        // rows at 0x1000 and 0x1100, 64 bytes read, 32 written once packed
+        assert!(pending(false).overlaps(0x1100 + 40, 4));
+        assert!(!pending(true).overlaps(0x1100 + 40, 4));
+        assert!(pending(true).overlaps(0x1100 + 28, 4));
+        assert!(!pending(true).overlaps(0x1000 - 4, 4));
     }
 }
