@@ -1053,7 +1053,7 @@ impl<'g> VkBackend<'g> {
     /// watch does not report) look at their memory again at the next upload: the watch cursor
     /// is reset, so the next look says written and hashes the bytes. Within the submission
     /// that wrote them, uploads that came first in the stream keep the old bytes.
-    pub(super) fn invalidate_over(&mut self, written: &[(usize, usize)]) {
+    pub(super) fn invalidate_over(&mut self, written: &[super::readback::Written]) {
         if written.is_empty() {
             return;
         }
@@ -1061,10 +1061,7 @@ impl<'g> VkBackend<'g> {
             let a = t.address as usize;
             let size = t.layout.as_ref().map_or(1, |l| l.size as usize);
             let b = a.saturating_add(size);
-            !t.gpu_owned
-                && written
-                    .iter()
-                    .any(|&(c, n)| c < b && a < c.saturating_add(n))
+            !t.gpu_owned && written.iter().any(|w| w.pieces(a, b).next().is_some())
         };
         for t in self
             .images

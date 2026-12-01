@@ -13,6 +13,44 @@ use ash::{vk, Device};
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
 const BUFFER: u32 = 1;
 
+/// Title bytes a command of the submission wrote: `rows` runs of `len` bytes, `pitch` apart
+/// (a buffer range is one run). A texture copy to a footprint leaves the pitch gaps alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Written {
+    pub address: usize,
+    pub len: usize,
+    pub pitch: usize,
+    pub rows: usize,
+}
+
+impl Written {
+    /// The range `[address, address + len)`.
+    pub(super) fn range(address: usize, len: usize) -> Self {
+        Self {
+            address,
+            len,
+            pitch: len,
+            rows: 1,
+        }
+    }
+
+    /// The pieces of `[from, to)` this write covers, in address order.
+    pub(super) fn pieces(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+        let (a, len, pitch) = (self.address, self.len, self.pitch.max(1));
+        // runs `k` with a + k * pitch < to and a + k * pitch + len > from
+        let first = match from.checked_sub(a + len) {
+            Some(d) => d / pitch + 1,
+            None => 0,
+        };
+        let last = to.saturating_sub(a).div_ceil(pitch).min(self.rows);
+        (first..last).filter_map(move |k| {
+            let start = a + k * pitch;
+            let piece = (start.max(from), (start + len).min(to));
+            (piece.0 < piece.1).then_some(piece)
+        })
+    }
+}
+
 /// A copy the CPU finishes after the submission.
 pub(super) struct Pending {
     /// The staging memory holding the tightly packed rows read from the image.
@@ -191,8 +229,16 @@ impl VkBackend<'_> {
             }
         };
         if direct.is_some() {
-            // the GPU writes the title's memory: the textures over it must be looked at again
-            self.gpu_written.push((address as usize, len as usize));
+            // the GPU writes the title's memory: the textures over it must be looked at again.
+            // Row by row: a CPU-finished copy beside this one in the footprint keeps its rows.
+            for s in 0..u64::from(deep) {
+                self.gpu_written.push(Written {
+                    address: (address + s * slice_pitch) as usize,
+                    len: (wide * u64::from(element)) as usize,
+                    pitch: pitch as usize,
+                    rows: rows as usize,
+                });
+            }
         }
         let region = [vk::BufferImageCopy {
             buffer_offset,
@@ -265,7 +311,7 @@ impl VkBackend<'_> {
                 let end = to as usize + out;
                 if written[p.later.min(written.len())..]
                     .iter()
-                    .any(|&(a, n)| (to as usize) < a + n && a < end)
+                    .any(|w| w.pieces(to as usize, end).next().is_some())
                 {
                     continue;
                 }
@@ -284,7 +330,7 @@ impl VkBackend<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::Pending;
+    use super::{Pending, Written};
     use ash::vk;
 
     fn pending(pack: bool) -> Pending {
@@ -308,5 +354,31 @@ mod tests {
         assert!(!pending(true).overlaps(0x1100 + 40, 4));
         assert!(pending(true).overlaps(0x1100 + 28, 4));
         assert!(!pending(true).overlaps(0x1000 - 4, 4));
+    }
+
+    #[test]
+    fn a_footprint_write_covers_its_rows_not_the_pitch_gaps() {
+        // 3 rows of 32 bytes, 256 apart, from 0x1000
+        let w = Written {
+            address: 0x1000,
+            len: 32,
+            pitch: 256,
+            rows: 3,
+        };
+        let all: Vec<_> = w.pieces(0, 0x2000).collect();
+        assert_eq!(all, [(0x1000, 0x1020), (0x1100, 0x1120), (0x1200, 0x1220)]);
+        // the column beside it in the footprint
+        assert_eq!(w.pieces(0x1120, 0x1140).next(), None);
+        assert_eq!(w.pieces(0x1020, 0x1100).next(), None);
+        assert_eq!(
+            w.pieces(0x1110, 0x1130).collect::<Vec<_>>(),
+            [(0x1110, 0x1120)]
+        );
+        assert_eq!(w.pieces(0x1300, 0x1400).next(), None);
+        let r = Written::range(0x1000, 16);
+        assert_eq!(
+            r.pieces(0x1008, 0x1100).collect::<Vec<_>>(),
+            [(0x1008, 0x1010)]
+        );
     }
 }
