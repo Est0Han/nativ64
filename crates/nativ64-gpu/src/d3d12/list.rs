@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::d3d12::command::Command;
 use crate::d3d12::device::E_INVALIDARG;
@@ -95,7 +95,7 @@ pub struct ListData {
     closed: AtomicBool,
     commands: Mutex<Vec<Command>>,
     /// Memory handed out by `AllocateUploadMemoryX`, kept until the list is reset.
-    uploads: Mutex<Vec<Box<[u8]>>>,
+    uploads: Mutex<Vec<Arc<[u8]>>>,
 }
 const _: () = assert!(std::mem::offset_of!(ListData, kind) == 0x08);
 const _: () = assert!(std::mem::offset_of!(ListData, put) == 0x10);
@@ -249,6 +249,20 @@ pub unsafe fn recorded(this: *mut c_void) -> Vec<Command> {
         .clone()
 }
 
+/// The memory handed out by `AllocateUploadMemoryX` so far: a submission keeps these blocks alive
+/// until the GPU thread has replayed it, whatever the title does to the list after
+/// `ExecuteCommandLists` (a `Reset` frees the list's own references).
+///
+/// # Safety
+/// `this` is a live list of ours.
+pub(crate) unsafe fn upload_blocks(this: *mut c_void) -> Vec<Arc<[u8]>> {
+    data(this)
+        .uploads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// `size` zeroed bytes aligned to `align` (at least 16, a power of two), owned by the list until
 /// it is reset; NULL when the request cannot be met. Shortcut: plain host memory, not placed in
 /// the console's 40-bit GPU address range.
@@ -266,7 +280,8 @@ pub(crate) unsafe fn upload_memory(this: *mut c_void, size: u64, align: u64) -> 
     if this.is_null() || !align.is_power_of_two() || len > 1 << 32 {
         return std::ptr::null_mut();
     }
-    let block = vec![0u8; len].into_boxed_slice();
+    // SAFETY: zeroed bytes are initialised bytes.
+    let block: Arc<[u8]> = Arc::<[u8]>::new_zeroed_slice(len).assume_init();
     let start = block.as_ptr();
     let at = start.add(start.align_offset(align)).cast_mut();
     data(this)
@@ -357,6 +372,30 @@ mod tests {
             assert!(!data(l).closed.load(Ordering::Acquire));
             assert_eq!(XObject::<ListData>::release(l), 0);
             assert_eq!(XObject::<AllocatorData>::release(a), 0);
+        }
+    }
+
+    #[test]
+    fn upload_memory_taken_for_a_submission_outlives_a_reset() {
+        unsafe {
+            let l = test_support::new_test_list();
+            let at = upload_memory(l, 64, 16);
+            assert!(!at.is_null());
+            at.write(0x5a);
+            let kept = upload_blocks(l);
+            assert_eq!(kept.len(), 1);
+            // the title resets the list right after ExecuteCommandLists
+            let a = alloc();
+            assert_eq!(reset(l, a, std::ptr::null_mut()), S_OK);
+            assert!(upload_blocks(l).is_empty());
+            let range = kept[0].as_ptr_range();
+            assert!(range.contains(&at.cast_const()));
+            assert_eq!(
+                Arc::strong_count(&kept[0]),
+                1,
+                "only the submission holds it"
+            );
+            assert_eq!(at.read(), 0x5a, "still readable for the replay");
         }
     }
 

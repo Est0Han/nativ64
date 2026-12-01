@@ -87,17 +87,19 @@ unsafe extern "win64" fn execute_command_lists(
     }
     let q = data(this);
     let mut streams: Vec<Vec<Command>> = Vec::new();
+    let mut keep = Vec::new();
     for &l in std::slice::from_raw_parts(lists, count as usize) {
         if l.is_null() {
             continue;
         }
+        keep.extend(list::upload_blocks(l));
         let commands: Vec<Command> = list::recorded(l);
         q.submitted_lists.fetch_add(1, Ordering::Relaxed);
         q.submitted_commands
             .fetch_add(commands.len() as u64, Ordering::Relaxed);
         streams.push(commands);
     }
-    backend::worker::execute(streams);
+    backend::worker::execute(streams, keep);
 }
 
 /// Slot 35, `ExecuteCommandListsX(count, lists, frame token, flags)`: frames are not paced, so

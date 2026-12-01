@@ -7,12 +7,13 @@ use crate::d3d12::command::{Command, Rect};
 use crate::d3d12::fence;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 
 /// What the GPU thread runs.
 pub enum Work {
-    /// A submission's recorded lists.
-    Execute(Vec<Vec<Command>>),
+    /// A submission's recorded lists, and the upload memory their commands point into (the
+    /// lists may be reset at once, so the submission owns it until replayed).
+    Execute(Vec<Vec<Command>>, Vec<Arc<[u8]>>),
     /// `PresentX` planes.
     Present(Vec<(usize, Option<Rect>)>),
     /// A queue `Signal`: the fence object (referenced while queued) and its new value.
@@ -152,7 +153,7 @@ fn fifo() -> Option<&'static Fifo<Work>> {
 
 fn run(w: Work) {
     match w {
-        Work::Execute(lists) => super::with(|b| {
+        Work::Execute(lists, _keep) => super::with(|b| {
             // under the backend's lock, before it replays (its queue idle), on any backend:
             // the null one too, or the registry grows unbounded on headless runs
             crate::d3d12::descriptor::sweep();
@@ -178,8 +179,10 @@ fn submit(w: Work) {
 }
 
 /// Replays `lists` after the earlier work.
-pub fn execute(lists: Vec<Vec<Command>>) {
-    submit(Work::Execute(lists));
+///
+/// `keep` is the upload memory the commands point into: it is freed once they are replayed.
+pub fn execute(lists: Vec<Vec<Command>>, keep: Vec<Arc<[u8]>>) {
+    submit(Work::Execute(lists, keep));
 }
 
 /// Shows `planes` after the earlier work.
