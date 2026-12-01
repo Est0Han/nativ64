@@ -165,17 +165,21 @@ fn lane_inst(
         None => {}
     }
     let active = if s.guards[cb][k] == Guard::Active {
-        i.imps
-            .iter()
-            .find(|(r, _)| *r == Reg::ExecLo)
-            .map(|&(_, d)| {
-                nonzero(
-                    st.env[&match d {
-                        Src::Val(v) => v,
-                        _ => panic!("EXEC is a value"),
-                    }],
-                )
-            })
+        let exec = |r: Reg| i.imps.iter().find(|(x, _)| *x == r).map(|&(_, d)| d);
+        exec(Reg::ExecLo).map(|d| match (d, exec(Reg::ExecHi)) {
+            // a constant EXEC names console lanes
+            (Src::Const(lo), hi) => {
+                let hi = match hi {
+                    Some(Src::Const(h)) => h,
+                    _ => 0,
+                };
+                let c = u64::from(hi) << 32 | u64::from(lo);
+                let lane = if f.wave32 { st.lane % 32 } else { st.lane % 64 };
+                c >> lane & 1 != 0
+            }
+            (Src::Val(v), _) => nonzero(st.env[&v]),
+            _ => panic!("EXEC is a value or a constant"),
+        })
     } else {
         None
     };
@@ -3081,6 +3085,18 @@ fn a_write_under_a_narrowed_exec_keeps_the_old_lanes_values() {
     for o in wave(&fun, &s, 8, |l| vec![(S0, 9), (V1, l)]) {
         assert_eq!(get(&o, Reg::S(5)), 9);
     }
+}
+
+#[test]
+fn a_constant_exec_runs_the_lanes_it_names() {
+    // EXEC = lane 0 alone (the IR folds the constant into the reads of EXEC)
+    let lines = ["s_mov_b32 exec_lo, 1", "v_mov_b32_e32 v5, s8"];
+    let (fun, s) = wave_ok(&lines);
+    module_of(&fun).unwrap();
+    let out = lock(&fun, &s, 32, 32, |_| vec![(Reg::S(8), 7)]);
+    let got: Vec<u32> = out.iter().map(|o| get(o, Reg::V(5))).collect();
+    assert_eq!(got[0], 7);
+    assert!(got[1..].iter().all(|&x| x == 0), "{got:?}");
 }
 
 #[test]

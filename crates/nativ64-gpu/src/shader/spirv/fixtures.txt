@@ -1021,3 +1021,5 @@ f202167e	v_mov_b32 v11, 1.0
 034006cc0003021a	v_pk_ashrrev_i16 v3, v0, v1
 034008cc0003021a	v_pk_min_i16 v3, v0, v1
 03400ccc0003021a	v_pk_max_u16 v3, v0, v1
+08020a7e	v_mov_b32_e32 v5, s8
+8103febe	s_mov_b32 exec_lo, 1

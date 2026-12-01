@@ -1364,6 +1364,46 @@ impl Tr<'_> {
         let Some(&(_, s)) = i.imps.iter().find(|(r, _)| *r == Reg::ExecLo) else {
             return Ok(None);
         };
+        // a constant EXEC that names some lanes (`s_mov_b32 exec_lo, 1`): the bit of the
+        // invocation's console lane
+        let hi = i
+            .imps
+            .iter()
+            .find(|(r, _)| *r == Reg::ExecHi)
+            .map(|&(_, h)| h);
+        let consts = match (s, hi) {
+            (Src::Const(lo), None) if i.instr.wave32 => Some(u64::from(lo)),
+            (Src::Const(lo), Some(Src::Const(hi))) => Some(u64::from(hi) << 32 | u64::from(lo)),
+            _ => None,
+        };
+        let all = if i.instr.wave32 {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        if let Some(c) = consts.filter(|&c| c != 0 && c != all) {
+            let Some(lane) = self.lane_index(i.instr.wave32)? else {
+                return Err(SpirvError::Unsupported(Unsupported {
+                    chunk: 7,
+                    op: "a constant EXEC of some lanes in a vertex or pixel program".into(),
+                }));
+            };
+            let (tu, tb) = (self.g.t_u32(), self.g.t_bool());
+            let (k31, one, zero, k32) = (self.g.k(31), self.g.k(1), self.g.k(0), self.g.k(32));
+            let bit = |t: &mut Self, word: u32| {
+                let w = t.g.k(word);
+                let sh = t.g.op(Op::BitwiseAnd, tu, &[lane, k31]);
+                let x = t.g.op(Op::ShiftRightLogical, tu, &[w, sh]);
+                t.g.op(Op::BitwiseAnd, tu, &[x, one])
+            };
+            let mut b = bit(self, c as u32);
+            if !i.instr.wave32 {
+                let high = bit(self, (c >> 32) as u32);
+                let upper = self.g.op(Op::UGreaterThanEqual, tb, &[lane, k32]);
+                b = self.g.select(upper, high, b);
+            }
+            return Ok(Some(self.g.op(Op::INotEqual, tb, &[b, zero])));
+        }
         Ok(Some(match self.read(s)? {
             Opd::B(c) => c,
             Opd::V(v) => {
