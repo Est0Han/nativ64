@@ -626,6 +626,10 @@ vertex or index buffer changes), counted dispatches (Vulkan has no counted indir
 dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the quad index
 buffer is built from the count), argument spans outside their buffer. Group counts are on the
 GPU, so they are not checked against device limits as direct ones are.
+`NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`, `Mesh`)
+skips those kinds, to tell which one a behaviour depends on: with indirect dispatches replayed,
+the title stops at scene entry on its own `int3` (a fixed object pool of its own runs empty);
+`NATIV64_INDIRECT_SKIP=Dispatch` avoids it.
 
 `ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
 target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory

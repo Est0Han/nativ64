@@ -54,6 +54,15 @@ impl Kind {
     }
 }
 
+/// `NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`,
+/// `Mesh`): those kinds are skipped, to tell which one a title's behaviour depends on.
+fn skipped_by_env(kind: Kind) -> bool {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| std::env::var("NATIV64_INDIRECT_SKIP").unwrap_or_default());
+    let name = format!("{kind:?}");
+    v.split([',', ' ']).any(|k| k == name)
+}
+
 /// An `ExecuteIndirect` ready to record: the argument records and the optional count, in
 /// Vulkan buffers.
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +219,7 @@ impl VkBackend<'_> {
             Some(i) if i.count.is_some() && !self.gpu.caps.draw_indirect_count => {
                 Err("drawIndirectCount is unavailable".into())
             }
+            Some(i) if skipped_by_env(i.kind) => Err("NATIV64_INDIRECT_SKIP".into()),
             i => Ok(i),
         });
         match resolved {
