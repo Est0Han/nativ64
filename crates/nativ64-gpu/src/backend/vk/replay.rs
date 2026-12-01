@@ -280,7 +280,7 @@ pub struct VkBackend<'g> {
     pub(super) placed: HashMap<super::textures::PlacedKey, Option<TitleImage>>,
     /// The title memory the GPU wrote in the submission (copies, fills, value writes): the
     /// write watch does not see it, so the textures over it are looked at again afterwards.
-    gpu_written: Vec<(usize, usize)>,
+    pub(super) gpu_written: Vec<(usize, usize)>,
     /// Tests: every staging buffer request fails.
     #[cfg(test)]
     no_staging: bool,
@@ -1479,9 +1479,16 @@ impl<'g> VkBackend<'g> {
             log_once("a buffer copy outside importable memory runs on the CPU".into());
             // SAFETY: the caller checked both ranges lie in committed title memory.
             unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+            self.gpu_written.push((dst as usize, len as usize));
             self.stats.copies += 1;
             return;
         };
+        if self.readbacks.iter().any(|p| p.overlaps(src, len)) {
+            // the CPU finishes that texture copy after the submission: this one reads old bytes
+            log_once(
+                "a buffer copy reads bytes a CPU-finished texture copy has yet to write".into(),
+            );
+        }
         let overlap = src < dst + len && dst < src + len;
         let via = match overlap {
             false => None,
@@ -1495,6 +1502,7 @@ impl<'g> VkBackend<'g> {
                     ));
                     // SAFETY: the caller checked both ranges lie in committed title memory.
                     unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
+                    self.gpu_written.push((dst as usize, len as usize));
                     self.stats.copies += 1;
                     return;
                 }
@@ -2577,11 +2585,13 @@ pub(super) mod tests {
             },
             Command::ClearRenderTarget {
                 handle: rtv(bytes),
+                view: crate::d3d12::descriptor::render_target_view(rtv(bytes)),
                 color: [1.0, 2.0, 200.0, 255.0],
                 rects: vec![],
             },
             Command::ClearRenderTarget {
                 handle: rtv(shorts),
+                view: crate::d3d12::descriptor::render_target_view(rtv(shorts)),
                 color: [300.0, 65535.0, 0.0, 0.0],
                 rects: vec![],
             },
@@ -2610,6 +2620,7 @@ pub(super) mod tests {
         b.execute(&[vec![
             Command::ClearRenderTarget {
                 handle: rtv(target),
+                view: crate::d3d12::descriptor::render_target_view(rtv(target)),
                 color: [4.0, 0.25, 8.0, 1.0],
                 rects: vec![],
             },
@@ -2699,6 +2710,7 @@ pub(super) mod tests {
             };
         let clear = |res, color| Command::ClearRenderTarget {
             handle: rtv(res),
+            view: crate::d3d12::descriptor::render_target_view(rtv(res)),
             color,
             rects: vec![],
         };
@@ -2707,6 +2719,7 @@ pub(super) mod tests {
             clear(shared, [1.0, 2.0, 0.5, 1.0]),
             Command::ClearDepthStencil {
                 handle: dsv(depth),
+                view: crate::d3d12::descriptor::depth_stencil_view(dsv(depth)),
                 flags: 1,
                 depth: 0.25,
                 stencil: 0,
@@ -2758,6 +2771,82 @@ pub(super) mod tests {
             None,
         )]]);
         assert_eq!(b.stats.skipped, 1);
+    }
+
+    /// A texture copy into title memory, then a `CopyBufferRegion` of the same range: the GPU
+    /// copies read the new bytes (stream order). A texture copy the CPU finishes (plain memory)
+    /// does not overwrite a later buffer copy to the same range.
+    #[test]
+    fn texture_copies_and_buffer_copies_keep_stream_order() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let colour = texture(8, 4, 28, 1);
+        let size = 3 * 1024;
+        let title = crate::backend::vk::draw::tests::title_memory(&vec![0xcd; size]);
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            width: size as u64,
+            height: 1,
+            format: 0,
+            flags: 0,
+            alignment: 0,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+        };
+        let imported = resource_at(title, desc);
+        let mut plain = vec![0xcdu8; size];
+        let host = buffer(&mut plain);
+        let copy = |dst| Command::CopyTextureRegion {
+            dst: CopyLocation::Footprint {
+                resource: dst,
+                offset: 0,
+                format: 28,
+                width: 8,
+                height: 4,
+                depth: 1,
+                row_pitch: 256,
+            },
+            x: 0,
+            y: 0,
+            z: 0,
+            src: CopyLocation::Subresource {
+                resource: colour,
+                index: 0,
+            },
+            source_box: Some([0, 0, 0, 8, 1, 1]),
+            flags: 0,
+        };
+        let buffers = |dst, dst_offset, src, src_offset| Command::CopyBufferRegion {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            len: 32,
+        };
+        b.execute(&[vec![
+            Command::ClearRenderTarget {
+                handle: rtv(colour),
+                view: crate::d3d12::descriptor::render_target_view(rtv(colour)),
+                color: [1.0, 0.0, 1.0, 0.0],
+                rects: vec![],
+            },
+            // GPU to title memory, then read by a buffer copy of the same submission
+            copy(imported),
+            buffers(imported, 1024, imported, 0),
+            // finished by the CPU, then overwritten by a later buffer copy
+            copy(host),
+            buffers(host, 0, imported, 2048),
+        ]]);
+        assert_eq!(b.stats.skipped, 0, "{:?}", b.stats);
+        // SAFETY: the committed title memory made above.
+        let out = unsafe { std::slice::from_raw_parts(title as *const u8, size) };
+        assert_eq!(out[..32], [255, 0, 255, 0].repeat(8));
+        assert_eq!(out[1024..1056], [255, 0, 255, 0].repeat(8));
+        assert!(plain[..32].iter().all(|&v| v == 0xcd), "{:?}", &plain[..32]);
     }
 
     #[test]

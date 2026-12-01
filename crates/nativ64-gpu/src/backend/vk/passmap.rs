@@ -1027,6 +1027,8 @@ impl VkBackend<'_> {
         if !self.pm.active {
             return;
         }
+        // host work on the GPU thread: a stall only while a title thread waits for it
+        let _busy = nativ64::stall::busy();
         let d = self.gpu.device.clone();
         let pm = &mut self.pm;
         for line in &mut pm.lines {
@@ -1097,6 +1099,8 @@ impl VkBackend<'_> {
     pub(super) fn pass_map_present(&mut self, planes: &[(usize, Option<Rect>)]) {
         let Some(dir) = dir() else { return };
         if self.pm.active {
+            // the sample submission and the map file: a stall only while a title waits
+            let _busy = nativ64::stall::busy();
             let shown: Vec<Operand> = planes
                 .iter()
                 .enumerate()

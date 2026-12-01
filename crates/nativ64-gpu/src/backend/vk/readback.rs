@@ -28,6 +28,18 @@ pub(super) struct Pending {
     row: u64,
     /// Rows of half float texels to pack into R9G9B9E5.
     pack: bool,
+    /// How many `gpu_written` ranges came before this copy: the later ones are stream-later
+    /// GPU writes, which win over the rows this copy finishes.
+    later: usize,
+}
+
+impl Pending {
+    /// Whether the title bytes `[from, from + len)` lie in the span this copy will write.
+    pub(super) fn overlaps(&self, from: u64, len: u64) -> bool {
+        let last =
+            (self.slices - 1) * self.slice_pitch + (self.rows - 1) * self.row_pitch + self.row;
+        from < self.address + last && self.address < from + len
+    }
 }
 
 impl VkBackend<'_> {
@@ -164,10 +176,15 @@ impl VkBackend<'_> {
                     slices: u64::from(deep),
                     row: wide * u64::from(read),
                     pack: emulated,
+                    later: self.gpu_written.len(),
                 });
                 (buffer, 0, 0, 0)
             }
         };
+        if direct.is_some() {
+            // the GPU writes the title's memory: the textures over it must be looked at again
+            self.gpu_written.push((address as usize, len as usize));
+        }
         let region = [vk::BufferImageCopy {
             buffer_offset,
             buffer_row_length: row_length,
@@ -213,6 +230,7 @@ impl VkBackend<'_> {
     /// Writes to title memory what the submission, now done, read into staging buffers.
     /// `done` false: the submission failed, and nothing is written.
     pub(super) fn finish_readbacks(&mut self, done: bool) {
+        let written = self.gpu_written.clone();
         for p in std::mem::take(&mut self.readbacks) {
             if !done {
                 continue;
@@ -234,6 +252,14 @@ impl VkBackend<'_> {
             for (i, row) in read.chunks_exact(p.row as usize).enumerate() {
                 let (slice, line) = (i as u64 / p.rows, i as u64 % p.rows);
                 let to = p.address + slice * p.slice_pitch + line * p.row_pitch;
+                // a GPU write after this copy in the stream wins: keep its bytes
+                let end = to as usize + out;
+                if written[p.later.min(written.len())..]
+                    .iter()
+                    .any(|&(a, n)| (to as usize) < a + n && a < end)
+                {
+                    continue;
+                }
                 // SAFETY: `copy_to_buffer` checked that every destination row lies in the
                 // buffer, which is title memory.
                 let to = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, out) };
