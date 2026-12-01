@@ -14,10 +14,12 @@
 //! A dispatch is read as a draw, from the compute root signature's tables (`RootArgs::compute`);
 //! the unordered access views of its ranges are marked like the others (chunk 10c).
 //!
-//! shortcuts: no `ExecuteIndirect` (not replayed); with no
-//! root signature set (nothing a title does) a table is read as 32-byte slots from its handle to
-//! the end of its committed pages, at most `FALLBACK_SLOTS`; the slots read in one submission
-//! stop at `SCAN_CAP`.
+//! An `ExecuteIndirect` the replay runs (`indirect.rs`) is read as a draw or a dispatch by its
+//! signature's kind.
+//!
+//! shortcuts: with no root signature set (nothing a title does) a table is read as 32-byte
+//! slots from its handle to the end of its committed pages, at most `FALLBACK_SLOTS`; the slots
+//! read in one submission stop at `SCAN_CAP`.
 
 use super::log_once;
 use super::pipeline::HeapReads;
@@ -101,6 +103,16 @@ pub(super) fn scan(lists: &[Vec<Command>], reads: &mut HashMap<u64, HeapReads>) 
                 Command::Dispatch { .. } => {
                     let r = reads_of(pipeline, reads);
                     s.draw(&cargs, pipeline, csignature, &heaps, &r)
+                }
+                Command::ExecuteIndirect { signature: sig, .. } => {
+                    let r = reads_of(pipeline, reads);
+                    match super::indirect::signature_kind(*sig) {
+                        Some(super::indirect::Kind::Dispatch) => {
+                            s.draw(&cargs, pipeline, csignature, &heaps, &r)
+                        }
+                        Some(_) => s.draw(&args, pipeline, signature, &heaps, &r),
+                        None => {}
+                    }
                 }
                 Command::SetPipeline { pipeline: p } => pipeline = *p,
                 Command::ClearState { pipeline: p } => {

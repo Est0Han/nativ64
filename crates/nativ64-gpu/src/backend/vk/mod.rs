@@ -15,6 +15,7 @@ mod gpumem;
 mod gputime;
 mod image;
 mod imgheap;
+mod indirect;
 mod inspect;
 mod instance;
 mod memory;

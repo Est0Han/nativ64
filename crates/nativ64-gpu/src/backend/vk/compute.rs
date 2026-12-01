@@ -9,13 +9,15 @@
 //! most compute programs until chunk 10c part 1 covers them; the reason is its error), an
 //! address of the root block is not GPU memory, or the state is otherwise unusable (no
 //! bindless set or arena room, a group count above 65535). Mesh dispatches use the
-//! graphics replay path; indirect executions are not replayed.
+//! graphics replay path. `ExecuteIndirect` dispatches (`indirect.rs`) take the same path, one
+//! `vkCmdDispatchIndirect` per record.
 //!
 //! Unordered access views (`View::Unordered` of a texture) reach the shader through binding 1
 //! of the bindless set, written by `textures.rs` at the view's registry index; buffers written
 //! by a CS need nothing here: title memory is imported host memory.
 
 use super::draw::{pipeline_data, Skip};
+use super::indirect::Indirect;
 use super::log_once;
 use super::pipeline::Outcome;
 use super::replay::{global_barrier, VkBackend};
@@ -39,6 +41,14 @@ impl DispatchSkips {
     pub fn total(&self) -> u64 {
         self.pipeline + self.memory + self.state
     }
+}
+
+/// Where a dispatch's group counts come from.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Groups {
+    Direct([u32; 3]),
+    /// A dispatch signature's records (`indirect.rs`; never with a count buffer).
+    Indirect(Indirect),
 }
 
 /// The most groups of one dimension (the Vulkan minimum for `maxComputeWorkGroupCount`).
@@ -72,7 +82,13 @@ impl VkBackend<'_> {
         let Command::Dispatch { x, y, z, .. } = c else {
             return;
         };
-        match self.try_dispatch(d, cb, [*x, *y, *z]) {
+        self.dispatch_with(d, cb, Groups::Direct([*x, *y, *z]));
+    }
+
+    /// Records a dispatch whose group counts come from the command or from an indirect
+    /// argument buffer (`ExecuteIndirect`).
+    pub(super) fn dispatch_with(&mut self, d: &Device, cb: vk::CommandBuffer, groups: Groups) {
+        match self.try_dispatch(d, cb, groups) {
             Ok(()) => self.stats.dispatched += 1,
             Err(s) => {
                 let (n, why) = match s {
@@ -92,7 +108,7 @@ impl VkBackend<'_> {
         &mut self,
         d: &Device,
         cb: vk::CommandBuffer,
-        groups: [u32; 3],
+        groups: Groups,
     ) -> Result<(), Skip> {
         let ptr = self.draw.list.pipeline;
         if ptr == 0 {
@@ -119,7 +135,7 @@ impl VkBackend<'_> {
             Outcome::Built(b) => b.clone(),
             Outcome::Failed(w) => return Err(Skip::Pipeline(w.clone())),
         };
-        if groups.iter().any(|&g| g > MAX_GROUPS) {
+        if matches!(groups, Groups::Direct(g) if g.iter().any(|&g| g > MAX_GROUPS)) {
             return Err(Skip::State(format!(
                 "group counts {groups:?} above {MAX_GROUPS}"
             )));
@@ -141,7 +157,7 @@ impl VkBackend<'_> {
         };
         arena.write(at, &block);
         let root_address = arena.address + at as u64;
-        if groups.contains(&0) {
+        if matches!(groups, Groups::Direct(g) if g.contains(&0)) {
             return Ok(());
         }
         let bind = vk::PipelineBindPoint::COMPUTE;
@@ -171,13 +187,24 @@ impl VkBackend<'_> {
                     super::fault::block_note(&block)
                 )
             });
-            let timed = self
-                .times
-                .as_mut()
-                .is_some_and(|t| t.before(d, cb, pd.serial, groups, || program_name(pd)));
-            d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
-            if let Some(t) = self.times.as_ref().filter(|_| timed) {
-                t.after(d, cb);
+            match groups {
+                Groups::Direct(g) => {
+                    let timed = self
+                        .times
+                        .as_mut()
+                        .is_some_and(|t| t.before(d, cb, pd.serial, g, || program_name(pd)));
+                    d.cmd_dispatch(cb, g[0], g[1], g[2]);
+                    if let Some(t) = self.times.as_ref().filter(|_| timed) {
+                        t.after(d, cb);
+                    }
+                }
+                // D3D12 puts no barrier between the records of one execution; indirect dispatches
+                // are not timed (their group counts live in GPU memory).
+                Groups::Indirect(i) => {
+                    for k in 0..u64::from(i.max) {
+                        d.cmd_dispatch_indirect(cb, i.buffer, i.offset + k * u64::from(i.stride));
+                    }
+                }
             }
         }
         global_barrier(d, cb);
@@ -188,6 +215,7 @@ impl VkBackend<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::draw::tests::title_memory;
+    use super::super::indirect::tests::{arguments, signature};
     use super::super::pipeline::COMPUTE_MODULES;
     use super::super::replay::tests::texture;
     use super::super::tests::gpu_or_skip;
@@ -436,6 +464,51 @@ mod tests {
         // a second submission keeps working (the descriptor and the views are reused)
         b.execute(&[dispatch(pipe, out, index, table)]);
         assert_eq!((b.stats.dispatched, b.stats.dispatch_skips.total()), (2, 0));
+    }
+
+    #[test]
+    fn an_indirect_dispatch_reads_its_groups_from_the_argument_buffer() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let (_, table, index) = unordered(4);
+        let out = title_memory(&[0u8; 64]);
+        let pipe = compute_pipeline(Some(WRITER));
+        // One padding record, then the console's DispatchX record of two groups at offset 16.
+        let args = arguments(&[9, 9, 9, 9, 2, 1, 1, 0]);
+        let indirect = |signature, count| Command::ExecuteIndirect {
+            signature,
+            max: 1,
+            arguments: args,
+            offset: 16,
+            count,
+            count_offset: 0,
+        };
+        let mut list = dispatch(pipe, out, index, table);
+        *list.last_mut().unwrap() = indirect(signature(&[[105, 0, 0, 0]], 12), 0);
+        b.execute(&[list.clone()]);
+        assert_eq!(
+            (b.stats.dispatches, b.stats.dispatched, b.stats.draws),
+            (1, 1, 0),
+            "{:?}",
+            b.stats
+        );
+        let want: Vec<u32> = (0..16).map(|i| 0xCAFE_0000 | i).collect();
+        assert_eq!(words_at(out, 16), want, "two groups ran");
+        // Several arguments, or a count buffer on a dispatch: not replayed, a draw state skip.
+        for c in [
+            indirect(signature(&[[5, 0, 0, 1], [2, 0, 0, 0]], 16), 0),
+            indirect(signature(&[[2, 0, 0, 0]], 12), args),
+        ] {
+            *list.last_mut().unwrap() = c;
+            b.execute(&[list.clone()]);
+        }
+        assert_eq!(
+            (b.stats.dispatches, b.stats.draws, b.stats.draw_skips.state),
+            (1, 2, 2),
+            "{:?}",
+            b.stats
+        );
     }
 
     #[test]

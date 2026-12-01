@@ -136,6 +136,10 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
+    pub multi_draw_indirect: bool,
+    /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
+    pub draw_indirect_count: bool,
     pub compute_derivatives: Option<crate::shader::spirv::ComputeDerivatives>,
 }
 
@@ -365,6 +369,8 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    multi_draw_indirect: have.core.multi_draw_indirect != 0,
+                    draw_indirect_count: have.f12.draw_indirect_count != 0,
                     compute_derivatives: None,
                 };
                 // SAFETY: a valid device of this instance.
@@ -490,7 +496,9 @@ impl Gpu {
             .depth_bounds(have_f.core.depth_bounds != 0)
             .sampler_anisotropy(have_f.core.sampler_anisotropy != 0)
             .texture_compression_bc(have_f.core.texture_compression_bc != 0)
-            .geometry_shader(have_f.core.geometry_shader != 0);
+            .geometry_shader(have_f.core.geometry_shader != 0)
+            .multi_draw_indirect(have_f.core.multi_draw_indirect != 0)
+            .draw_indirect_first_instance(have_f.core.draw_indirect_first_instance != 0);
         let core = core
             .vertex_pipeline_stores_and_atomics(have_f.core.vertex_pipeline_stores_and_atomics != 0)
             .fragment_stores_and_atomics(have_f.core.fragment_stores_and_atomics != 0);
@@ -507,7 +515,8 @@ impl Gpu {
             .descriptor_binding_storage_image_update_after_bind(true)
             .shader_sampled_image_array_non_uniform_indexing(true)
             .shader_storage_image_array_non_uniform_indexing(true)
-            .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0);
+            .sampler_mirror_clamp_to_edge(have_f.f12.sampler_mirror_clamp_to_edge != 0)
+            .draw_indirect_count(have_f.f12.draw_indirect_count != 0);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)

@@ -602,7 +602,30 @@ The translator already emits linked mesh/pixel modules and depth-only mesh modul
 no amplification record or task entry point yet: those PSOs fail with an amplification
 translation reason. Task stage plumbing does not make those programs executable. X flags,
 indirect argument addresses and payload addresses are explicitly refused until their
-semantics are covered; `ExecuteIndirect` remains outside this replay path.
+semantics are covered.
+
+### Indirect execution
+
+`backend/vk/indirect.rs` replays `ExecuteIndirect` whose command signature holds one
+argument: draw (type 0, records of at least 16 bytes), indexed draw (1, 20), dispatch (2, 12),
+mesh dispatch (10, 12) and the console's `DispatchX` (105, 12 bytes: three group counts, run
+as a plain dispatch). The title's signatures are exactly these five, none with a count buffer.
+The argument buffer (and the count buffer, if any) is translated (`GpuMemory::translate`) over
+the span the records reach; the arguments are never read on the CPU, so what earlier
+dispatches wrote is what runs. Draws and mesh dispatches take the ordinary draw path and end
+with `vkCmdDraw(Indexed)Indirect(Count)` or `vkCmdDrawMeshTasksIndirect(Count)EXT`, one call
+for all records with `multiDrawIndirect` (else one per record); dispatches take the dispatch
+path with one `vkCmdDispatchIndirect` per record, no barrier between records (D3D12 puts
+none), the global barrier after. Rendering stays open across indirect draws. The residency
+scan reads an indirect execution as a draw or dispatch by its signature. Buffers of title
+memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawIndirect` and
+`drawIndirectCount` are enabled when present.
+
+Refused (tally `indirect`): signatures with several arguments (root constants or views,
+vertex or index buffer changes), counted dispatches (Vulkan has no counted indirect
+dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the quad index
+buffer is built from the count), argument spans outside their buffer. Group counts are on the
+GPU, so they are not checked against device limits as direct ones are.
 
 `ReplayStats` keeps `mesh_dispatches`, `mesh_replayed` and `mesh_skips` (pipeline, memory,
 target, state). `NATIV64_PROFILE` prints interval counts and mesh recording time; the memory
@@ -751,5 +774,5 @@ descriptor tracing, pipelines; draws, mesh draws and dispatches start replaying 
 mesh are half the title's programs). First target: the title's first splash/loading screen.
 Design and chunk plan: [`docs/shaders.md`](shaders.md).
 
-Later: indirect execution, queries, tiled resources (page pools), compressed
+Later: queries, tiled resources (page pools), compressed
 DirectStorage, the BVH builder, async overlap of CPU and GPU.

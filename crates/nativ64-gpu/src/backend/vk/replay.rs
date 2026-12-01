@@ -1,7 +1,7 @@
 //! Replay of the title's recorded command streams (G3): render targets and textures as
 //! device-local images made on first use, clears, copies and barriers executed, draws replayed
 //! when they can be (`draw.rs`, chunk 10a), compute dispatches likewise (`compute.rs`, chunk
-//! 10c), mesh dispatches likewise (`draw.rs`); indirect draws counted and skipped.
+//! 10c), mesh dispatches likewise (`draw.rs`); `ExecuteIndirect` through both (`indirect.rs`).
 //! Images are always in `GENERAL` layout, so a title barrier is one conservative global memory barrier, never a layout change.
 //!
 //! Buffers are the title's own memory, so buffer copies are plain CPU copies at record time,
@@ -1173,7 +1173,10 @@ impl<'g> VkBackend<'g> {
                 | C::RootTable { .. }
                 | C::RootConstants { .. }
                 | C::RootView { .. }
-        ) {
+        ) && !matches!(c, C::ExecuteIndirect { signature, .. }
+            if super::indirect::signature_kind(*signature)
+                .is_some_and(|k| k != super::indirect::Kind::Dispatch))
+        {
             self.end_rendering(d, cb);
         }
         match c {
@@ -1190,18 +1193,7 @@ impl<'g> VkBackend<'g> {
                 self.stats.mesh_dispatches += 1;
                 self.mesh_command(d, cb, c);
             }
-            C::ExecuteIndirect {
-                signature, count, ..
-            } => {
-                self.stats.draws += 1;
-                self.stats.draw_skips.state += 1;
-                self.pm.note_skip("ExecuteIndirect is not replayed");
-                super::skiptally::note(
-                    "indirect",
-                    || indirect_shape(*signature, *count),
-                    "ExecuteIndirect is not replayed",
-                );
-            }
+            C::ExecuteIndirect { .. } => self.indirect_command(d, cb, c),
             C::Barriers(_) | C::BarrierGroups(_) | C::Sync { .. } => global_barrier(d, cb),
             C::ClearRenderTarget {
                 handle,
@@ -1914,32 +1906,6 @@ impl Drop for VkBackend<'_> {
             self.tex.ring.destroy(self.gpu);
             self.tex.destroy(&self.gpu.device);
         }
-    }
-}
-
-/// What an `ExecuteIndirect` runs, for the skip tally: its signature's argument types
-/// (`D3D12_INDIRECT_ARGUMENT_TYPE`), record stride and whether a count buffer gives the count.
-fn indirect_shape(signature: usize, count: usize) -> String {
-    use crate::d3d12::signature::CommandSignatureData;
-    use crate::xobj::{Iface, XObject};
-    let ptr = signature as *mut std::ffi::c_void;
-    // SAFETY: the pointer was recorded from the title's live signature object (checked by its
-    // interface before its data is read).
-    let sig = (signature != 0
-        && unsafe { XObject::<CommandSignatureData>::prefix(ptr).iface() }
-            == Iface::CommandSignature)
-        .then(|| unsafe { XObject::<CommandSignatureData>::data(ptr) });
-    match sig {
-        Some(s) => {
-            let types: Vec<String> = s.arguments.iter().map(|a| a[0].to_string()).collect();
-            format!(
-                "[types {} stride {}{}]",
-                types.join(","),
-                s.stride,
-                if count != 0 { " counted" } else { "" }
-            )
-        }
-        None => format!("[signature {signature:#x}]"),
     }
 }
 
