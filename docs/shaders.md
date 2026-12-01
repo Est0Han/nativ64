@@ -2337,6 +2337,11 @@ it says otherwise.
      first address dword, then coordinates (`a16`/`d16` supported). Constant VGPR copies
      proven written for the sampling lanes become `ConstOffset`, restricted to Vulkan's
      portable [-8, 7] range. Dynamic offsets, larger offsets and cubes remain refused.
+     `image_gather4_l` and `_l_o` (any offset, added to the texels): 2D and 2D array; no Vulkan gather takes a level without an AMD
+     extension, so the four texels are fetched at the nearest existing level, in gather order,
+     normalized coordinates clamped to the edge; a constant S# that does not clamp to the edge
+     or reads unnormalized coordinates is refused. **[unverified]**: a table S# is assumed to
+     clamp (its address modes are not applied), and the sampler's level clamps are not.
      `image_get_lod`
      (pixel programs: implicit derivatives): `OpImageQueryLod` on the sampled image, channels
      {clamped level, unclamped level, 0, 0} as D3D's `CalculateLevelOfDetail` and

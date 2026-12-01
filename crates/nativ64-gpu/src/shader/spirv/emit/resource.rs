@@ -2587,6 +2587,8 @@ impl<'a> Tr<'a> {
             "image_sample_c_lz" => (true, true),
             // base level, whatever the stage: nothing to derive
             "image_gather4_lz" | "image_gather4_lz_o" => (true, true),
+            // an explicit level, which a Vulkan gather does not take: four texel fetches
+            "image_gather4_l" | "image_gather4_l_o" => (true, false),
             // explicit gradients, no level
             "image_sample_d" => (true, false),
             // the level an implicit sample would take
@@ -2595,8 +2597,9 @@ impl<'a> Tr<'a> {
         };
         let grad = name == "image_sample_d";
         let bias = name == "image_sample_b";
-        let gather = matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
-        let offset = name == "image_gather4_lz_o";
+        let fetch4 = matches!(name, "image_gather4_l" | "image_gather4_l_o");
+        let gather = fetch4 || matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
+        let offset = matches!(name, "image_gather4_lz_o" | "image_gather4_l_o");
         let cmp = name == "image_sample_c_lz";
         let query = name == "image_get_lod";
         let m = i.img;
@@ -2612,14 +2615,14 @@ impl<'a> Tr<'a> {
         if (gather && !matches!(m.dim, 1 | 3 | 5)) || (cmp && m.dim == 2) {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
-        if offset && m.dim == 3 {
+        if (offset || fetch4) && m.dim == 3 {
             return refuse(&format!("{name} on dimension {}", m.dim));
         }
         let ns = c.srcs.len();
         if ns < 3 || c.srcs[ns - 2].len() < 8 || c.srcs[ns - 1].len() < 4 {
             return bad("an image sample whose operands do not match its form");
         }
-        let nlod = usize::from(name == "image_sample_l");
+        let nlod = usize::from(name == "image_sample_l" || fetch4);
         // the gradients: dx then dy, one component per dimension of the footprint
         let ngrad = match (grad, m.dim) {
             (false, _) => 0,
@@ -2642,7 +2645,7 @@ impl<'a> Tr<'a> {
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
         }
-        let texel_offset = if offset {
+        let texel_offset = if offset && !fetch4 {
             let Some(word) = self.image_constant(c.inst.srcs[ns - 3][0], c.inst, 0) else {
                 return refuse(&format!("{name} with a nonconstant texel offset"));
             };
@@ -2719,6 +2722,14 @@ impl<'a> Tr<'a> {
             self.array_element(arr, ts, si)
         } else if let [Src::Const(a), Src::Const(b), Src::Const(c2), Src::Const(d)] = &samp[..4] {
             let mut desc = SamplerDesc::from_words([*a, *b, *c2, *d]);
+            // the texel fetches of a gather with a level clamp to the edge and scale
+            // normalized coordinates; a table S# is not known here and stays accepted
+            if fetch4 && (desc.address[..2] != [2, 2] || a >> 15 & 1 != 0) {
+                return refuse(&format!(
+                    "{name} with a constant sampler that does not clamp to the edge or reads \
+                     unnormalized coordinates"
+                ));
+            }
             desc.depth = cmp;
             let var = self.static_sampler(desc);
             self.g.load(ts, var)
@@ -2760,6 +2771,10 @@ impl<'a> Tr<'a> {
             let y = self.g.op(Op::CompositeExtract, tf, &[q, 1]);
             let zero = self.g.fconst(0.0);
             self.g.op(Op::CompositeConstruct, v4, &[x, y, zero, zero])
+        } else if fetch4 {
+            let lod = self.address_f32(addr, m.a16, at_coord, ncoord);
+            let word = offset.then(|| self.bits_of(addr[0]));
+            self.gather_at_level(image, &cs, lod, word, chans[0])
         } else if gather {
             let comp = self.g.k(chans[0]);
             match texel_offset {
@@ -2829,6 +2844,93 @@ impl<'a> Tr<'a> {
             "an image sample"
         };
         Ok(Some(self.image_results(c, vals, m.d16, what)?))
+    }
+
+    /// `image_gather4_l` and `_l_o`: channel `chan` of the four texels around `coords` (u, v
+    /// and, on an array, the layer) at level `lod`, in a gather's order. Vulkan has no gather
+    /// with a level (NVIDIA lacks the AMD extension), so the texels are fetched.
+    ///
+    /// shortcuts: the level is the nearest one the image has; coordinates are normalized and
+    /// clamp to the edge, and the sampler's level clamps are not applied. A constant S# that
+    /// wraps, mirrors or reads unnormalized coordinates is refused; a table S# is not known
+    /// at translation and is assumed to clamp.
+    fn gather_at_level(
+        &mut self,
+        image: u32,
+        coords: &[u32],
+        lod: u32,
+        offset: Option<u32>,
+        chan: u32,
+    ) -> u32 {
+        self.g.m.capability(Capability::ImageQuery);
+        let tf = self.g.t_f32();
+        let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
+        let n = coords.len() as u32;
+        let tiv = self.g.m.global(Op::TypeVector, None, &[ti, n]);
+        let v4 = self.vec4(Class::Float);
+        let [zero, one] = [0u32, 1].map(|k| self.g.m.global(Op::Constant, Some(ti), &[k]));
+        let half = self.g.fconst(0.5);
+        let fzero = self.g.fconst(0.0);
+        let levels = self.g.op(Op::ImageQueryLevels, ti, &[image]);
+        let last = self.g.op(Op::ISub, ti, &[levels, one]);
+        let flast = self.g.op(Op::ConvertSToF, tf, &[last]);
+        let near = self.g.op(Op::FAdd, tf, &[lod, half]);
+        let near = self.g.ext(tf, GL::Floor, &[near]);
+        let near = self.g.ext(tf, GL::FClamp, &[near, fzero, flast]);
+        let level = self.g.op(Op::ConvertFToS, ti, &[near]);
+        let size = self.g.op(Op::ImageQuerySizeLod, tiv, &[image, level]);
+        let size: Vec<u32> = (0..n)
+            .map(|k| self.g.op(Op::CompositeExtract, ti, &[size, k]))
+            .collect();
+        // the texel offset: signed six-bit fields in the successive bytes of its dword
+        let offset: Option<[u32; 2]> = offset.map(|word| {
+            let six = self.g.k(6);
+            [0, 8].map(|at| {
+                let at = self.g.k(at);
+                let tu = self.g.t_u32();
+                let v = self.g.op(Op::BitFieldSExtract, tu, &[word, at, six]);
+                self.g.op(Op::Bitcast, ti, &[v])
+            })
+        });
+        // the lower texel of the footprint per axis; the layer is the nearest one
+        let base: Vec<u32> = (0..coords.len())
+            .map(|k| {
+                let p = if k < 2 {
+                    let s = self.g.op(Op::ConvertSToF, tf, &[size[k]]);
+                    let p = self.g.op(Op::FMul, tf, &[coords[k], s]);
+                    self.g.op(Op::FSub, tf, &[p, half])
+                } else {
+                    self.g.op(Op::FAdd, tf, &[coords[k], half])
+                };
+                let p = self.g.ext(tf, GL::Floor, &[p]);
+                let x = self.g.op(Op::ConvertFToS, ti, &[p]);
+                match offset {
+                    Some(o) if k < 2 => self.g.op(Op::IAdd, ti, &[x, o[k]]),
+                    _ => x,
+                }
+            })
+            .collect();
+        let texels: Vec<u32> = [[0, 1], [1, 1], [1, 0], [0, 0]]
+            .iter()
+            .map(|step| {
+                let at: Vec<u32> = (0..coords.len())
+                    .map(|k| {
+                        let x = if k < 2 && step[k] == 1 {
+                            self.g.op(Op::IAdd, ti, &[base[k], one])
+                        } else {
+                            base[k]
+                        };
+                        let max = self.g.op(Op::ISub, ti, &[size[k], one]);
+                        self.g.ext(ti, GL::SClamp, &[x, zero, max])
+                    })
+                    .collect();
+                let at = self.g.op(Op::CompositeConstruct, tiv, &at);
+                // ImageOperands Lod
+                let t = self.g.op(Op::ImageFetch, v4, &[image, at, 2, level]);
+                self.g.op(Op::CompositeExtract, tf, &[t, chan])
+            })
+            .collect();
+        self.g.op(Op::CompositeConstruct, v4, &texels)
     }
 
     /// A constant address word, including a VGPR copy that the sampling lanes all wrote.

@@ -5269,6 +5269,54 @@ pub(crate) mod stage {
     }
 
     #[test]
+    fn image_gather4_l_fetches_the_footprint_at_the_level() {
+        for gather in [
+            "image_gather4_l v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            "image_gather4_l v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D_ARRAY",
+            "image_gather4_l v[4:5], v[1:2], s[0:7], s[12:15] dmask:0x8 dim:SQ_RSRC_IMG_2D a16 d16",
+            // any offset, a runtime one included: it moves the fetched texels
+            "image_gather4_l_o v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        ] {
+            // spirv-val runs in `translate`
+            let w = translate(&ps_tables(&ps_after(&clamped("0x492"), &[gather])), None);
+            assert_eq!(count_op(&w, OP_IMAGE_GATHER), 0, "{gather}");
+            assert_eq!(count_op(&w, 95), 4, "{gather}"); // OpImageFetch
+            assert_eq!(count_op(&w, 103), 1, "{gather}"); // OpImageQuerySizeLod
+        }
+        let cube =
+            "image_gather4_l v[4:7], v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE";
+        let (_, op) = refused(&ps_tables(&ps_after(&clamped("0x492"), &[cube])));
+        assert!(op.contains("on dimension 3"), "{op}");
+        // the fetches clamp to the edge and scale normalized coordinates: a constant S# that
+        // wraps (word 0 0x400) or reads unnormalized coordinates (bit 15) is refused
+        let gather =
+            "image_gather4_l v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D";
+        for word0 in ["0x400", "0x8492"] {
+            let (_, op) = refused(&ps_tables(&ps_after(&clamped(word0), &[gather])));
+            assert!(op.contains("does not clamp to the edge"), "{word0}: {op}");
+        }
+        // a table S# is not known at translation: accepted, assumed to clamp
+        let table = [
+            "s_mov_b32 s9, 0",
+            "s_load_dwordx8 s[0:7], s[8:9], 0x20",
+            "s_load_dwordx4 s[12:15], s[8:9], 0x40",
+        ];
+        let w = translate(&ps_tables(&ps_after(&table, &[gather])), None);
+        assert_eq!(count_op(&w, 95), 4); // OpImageFetch
+    }
+
+    /// The constant sampler of `TEX_CONST_SAMPLER` with word 0 `word0`.
+    fn clamped(word0: &'static str) -> [&'static str; 6] {
+        let mut l = TEX_CONST_SAMPLER;
+        l[2] = match word0 {
+            "0x400" => "s_movk_i32 s12, 0x400",
+            "0x492" => "s_movk_i32 s12, 0x492",
+            _ => "s_movk_i32 s12, 0x8492",
+        };
+        l
+    }
+
+    #[test]
     fn image_gather4_lz_o_keeps_signed_offsets_separate_from_coordinates() {
         for gather in [
             "image_gather4_lz_o v[4:7], v[1:3], s[0:7], s[12:15] dmask:0x2 dim:SQ_RSRC_IMG_2D",
