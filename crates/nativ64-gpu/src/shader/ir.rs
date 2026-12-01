@@ -1966,6 +1966,9 @@ impl Builder<'_> {
         };
         simplify_phis(&mut f);
         prune(&mut f);
+        if reducible::make_reducible(&mut f) {
+            simplify_phis(&mut f);
+        }
         renumber(&mut f);
         Ok(Step::Done(f))
     }
@@ -2544,6 +2547,8 @@ pub fn inst_text(i: &Inst) -> String {
     }
     s
 }
+
+mod reducible;
 
 #[cfg(test)]
 mod tests;

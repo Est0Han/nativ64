@@ -976,3 +976,59 @@ fn sgpr_range_continues_into_vcc() {
     );
     assert!(f.is_err());
 }
+
+// s_cmp_eq_u32 s8, 0 ; s_cbranch_scc1 LY ; LX: s9 += 1 ; if s9 < 5 goto LY ; s_endpgm ;
+// LY: s10 += 1 ; if s10 < 5 goto LX ; s_endpgm
+const TWO_ENTRIES: [u32; 10] = [
+    0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001, 0xbf810000, 0x800a810a, 0xbf0a850a,
+    0xbf85fff9, 0xbf810000,
+];
+
+#[test]
+fn a_loop_with_two_entries_becomes_reducible() {
+    let f = ir(&TWO_ENTRIES);
+    assert_eq!(reducible::multi_entry_cycle(&f), None, "{f}");
+    // the entries' phis (s9 and s10 around the loop) moved to the dispatch block, which has
+    // the flag of the first entry too; every edge into an entry comes from it
+    let d0 = f
+        .blocks
+        .iter()
+        .position(|b| b.insts.is_empty() && matches!(b.term, Term::Branch { .. }))
+        .expect("a dispatch block");
+    let regs: Vec<Reg> = f.blocks[d0].phis.iter().map(|p| p.reg).collect();
+    assert!(
+        regs.contains(&Reg::S(9)) && regs.contains(&Reg::S(10)),
+        "{f}"
+    );
+    assert!(regs.contains(&Reg::S(105)), "{f}");
+    let Term::Branch { taken, fall, .. } = f.blocks[d0].term else {
+        unreachable!()
+    };
+    for e in [taken, fall] {
+        assert_eq!(f.blocks[e].preds, vec![d0], "{f}");
+        assert!(f.blocks[e].phis.is_empty(), "{f}");
+    }
+}
+
+#[test]
+fn a_reducible_loop_is_left_alone() {
+    // s0 = 0 ; LH: s0 += 1 ; if s0 < 8 goto LH ; s_endpgm
+    let f = ir(&[0xbe800380, 0x80008100, 0xbf0a8800, 0xbf85fffd, 0xbf810000]);
+    assert_eq!(f.blocks.len(), 3, "{f}");
+}
+
+#[test]
+fn a_two_entry_loop_nested_in_a_reducible_one_is_found_alone() {
+    // s0 = 0 ; OH: s0 += 1 ; TWO_ENTRIES's loop leaving to LOUT ; LOUT: if s0 < 3 goto OH
+    let f = ir(&[
+        0xbe800380, 0x80008100, 0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001,
+        0xbf820003, 0x800a810a, 0xbf0a850a, 0xbf85fff9, 0xbf0a8300, 0xbf85fff4, 0xbf810000,
+    ]);
+    assert_eq!(reducible::multi_entry_cycle(&f), None, "{f}");
+    assert!(
+        f.blocks
+            .iter()
+            .any(|b| b.phis.iter().any(|p| p.reg == Reg::S(105))),
+        "{f}"
+    );
+}

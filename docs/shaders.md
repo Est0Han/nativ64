@@ -337,6 +337,14 @@ boolean per invocation.
      predecessor. `Br { to, depth }` carries the number of constructs left; each `Block` /
      `Loop` lists in `forwards` the targets that leave through it (the `target` re-tests).
      Irreducible means a retreating edge whose target does not dominate its source.
+     The IR removes the usual case first (`ir/reducible.rs`): a cycle entered at two or more
+     blocks (a loop rotated so its first trip starts mid-body) gets an entry dispatch. Every
+     edge into an entry goes through an empty edge block that sets one flag per entry (constant
+     phi inputs in scalar registers the program never touches), then to `D0`, which branches on
+     the first flag to the first entry, else to `D1`, ...; the last falls to the last entry.
+     `D0` heads the cycle and the entries' phis move to it, so each invocation runs the same
+     path as before. `Irreducible` is left for programs with no free scalar register or more
+     than 16 such cycles.
   `nativ64-shader --structure --stats` reports per stage and per error kind, then the same
   ignoring cross-lane uses, and the cross-lane instructions by name.
 

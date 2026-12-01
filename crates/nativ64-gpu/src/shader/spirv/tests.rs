@@ -2809,6 +2809,44 @@ fn run_words(w: &[u32], ins: &[(Reg, u32)]) -> Out {
     out
 }
 
+// s_cmp_eq_u32 s8, 0 ; s_cbranch_scc1 LY ; LX: s9 += 1 ; if s9 < 5 goto LY ; s_endpgm ;
+// LY: s10 += 1 ; if s10 < 5 goto LX ; s_endpgm: a loop entered at LX or LY (irreducible)
+const TWO_ENTRIES: [u32; 10] = [
+    0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001, 0xbf810000, 0x800a810a, 0xbf0a850a,
+    0xbf85fff9, 0xbf810000,
+];
+
+#[test]
+fn a_loop_with_two_entries_runs_from_either() {
+    let (s9, s10) = (Reg::S(9), Reg::S(10));
+    // s8 == 0 enters at LY: LY LX LY LX LY LX LY LX LY, leaving with s10 = 5
+    let o = run_words(&TWO_ENTRIES, &[(Reg::S(8), 0), (s9, 0), (s10, 0)]);
+    assert_eq!((get(&o, s9), get(&o, s10)), (4, 5));
+    // s8 != 0 enters at LX, leaving from LX with s9 = 5
+    let o = run_words(&TWO_ENTRIES, &[(Reg::S(8), 1), (s9, 0), (s10, 0)]);
+    assert_eq!((get(&o, s9), get(&o, s10)), (5, 4));
+    // a later start: s9 = 7 leaves at once from LX
+    let o = run_words(&TWO_ENTRIES, &[(Reg::S(8), 1), (s9, 7), (s10, 0)]);
+    assert_eq!((get(&o, s9), get(&o, s10)), (8, 0));
+}
+
+// s0 = 0 ; OH: s0 += 1 ; TWO_ENTRIES's loop, leaving to LOUT instead of the end ;
+// LOUT: if s0 < 3 goto OH ; s_endpgm: the two-entry loop nested in a reducible one
+const NESTED_TWO_ENTRIES: [u32; 14] = [
+    0xbe800380, 0x80008100, 0xbf068008, 0xbf850004, 0x80098109, 0xbf0a8509, 0xbf850001, 0xbf820003,
+    0x800a810a, 0xbf0a850a, 0xbf85fff9, 0xbf0a8300, 0xbf85fff4, 0xbf810000,
+];
+
+#[test]
+fn a_two_entry_loop_inside_a_loop_runs() {
+    let (s9, s10) = (Reg::S(9), Reg::S(10));
+    // three outer trips; the inner loop keeps its counters: (4, 5), then (4, 6), (4, 7)
+    let o = run_words(&NESTED_TWO_ENTRIES, &[(Reg::S(8), 0), (s9, 0), (s10, 0)]);
+    assert_eq!((get(&o, S0), get(&o, s9), get(&o, s10)), (3, 4, 7));
+    let o = run_words(&NESTED_TWO_ENTRIES, &[(Reg::S(8), 1), (s9, 0), (s10, 0)]);
+    assert_eq!((get(&o, S0), get(&o, s9), get(&o, s10)), (3, 7, 4));
+}
+
 #[test]
 fn if_patterns_translate_and_run() {
     let (f1, f2) = (f(1.0), f(2.0));

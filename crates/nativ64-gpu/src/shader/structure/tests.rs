@@ -193,11 +193,13 @@ fn two_level_break_is_data() {
 }
 
 #[test]
-fn irreducible_graph_is_an_error() {
-    assert!(matches!(
-        st(&IRREDUCIBLE),
-        Err(StructError::Irreducible { .. })
-    ));
+fn a_loop_with_two_entries_gets_a_dispatch_header() {
+    // the IR routes both entries through one dispatch block that heads the loop
+    let f = func(&IRREDUCIBLE);
+    let s = structure(&f).unwrap();
+    assert_each_block_once(&f, &s.tree);
+    let text = render(&s.tree);
+    assert!(text.contains("loop "), "{text}");
 }
 
 #[test]
