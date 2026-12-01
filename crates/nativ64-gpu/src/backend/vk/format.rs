@@ -100,7 +100,7 @@ pub fn lookup(dxgi: u32, flags: u32) -> Option<FormatInfo> {
         }
         super::rgb9e5::DXGI => info(F::E5B9G9R9_UFLOAT_PACK32, COLOR, 4),
         // The console's 16-bit depth with stencil: few devices have it, the 32-bit float
-        // depth with stencil holds every value (a depth bias then counts in float steps).
+        // depth with stencil holds every value (`pipeline` rescales the constant depth bias).
         118 => info(F::D32_SFLOAT_S8_UINT, DEPTH_STENCIL, 8),
         88 | 92 => info(F::B8G8R8A8_UNORM, COLOR, 4),
         93 => info(F::B8G8R8A8_SRGB, COLOR, 4),

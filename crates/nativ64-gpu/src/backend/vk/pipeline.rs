@@ -724,6 +724,18 @@ fn color_formats(g: &GraphicsState) -> Result<Vec<(u32, vk::Format)>, String> {
         .collect()
 }
 
+/// The Vulkan constant depth bias factor of the D3D12 `bias` on a `depth_format` target. The
+/// console's D16S8 (118) is held in D32 float: its unit is 1/65535, the float image's is
+/// 2^-24 for depths in [0.5, 1) (closer to 0 the float unit, and so the bias, shrinks).
+fn constant_bias(depth_format: u32, bias: i32) -> f32 {
+    let scale = if depth_format == 118 {
+        (1 << 24) as f32 / 65535.0
+    } else {
+        1.0
+    };
+    bias as f32 * scale
+}
+
 fn build(
     gpu: &Gpu,
     layouts_of: &LayoutsOf<'_>,
@@ -1050,7 +1062,7 @@ fn build(
                 vk::FrontFace::CLOCKWISE
             })
             .depth_bias_enable(bias)
-            .depth_bias_constant_factor(fixed.depth_bias as f32)
+            .depth_bias_constant_factor(constant_bias(g.depth_format, fixed.depth_bias))
             .depth_bias_slope_factor(fixed.slope_bias)
             .line_width(1.0);
         // D3D12 conservative rasterization (tier 1: a pixel any part of which the primitive
@@ -1436,5 +1448,17 @@ mod size_tests {
             e,
             "the pixel module is 16.0 MiB of SPIR-V, above the 8 MiB the driver is given"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_bias;
+
+    #[test]
+    fn the_console_depth_bias_counts_in_16_bit_steps() {
+        assert_eq!(constant_bias(40, 100), 100.0);
+        let step = constant_bias(118, 1) * 2f32.powi(-24);
+        assert!((step - 1.0 / 65535.0).abs() < 1e-9);
     }
 }

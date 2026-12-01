@@ -389,6 +389,10 @@ by row, its pitch gaps left to what lies beside it. The GPU writes go to `gpu_wr
 textures over them are looked at again. The pass map, which runs on the GPU thread, counts as
 a stall only while a title waits.
 
+The console's 16-bit depth with stencil (format 118) is held in D32 float with stencil. Its
+constant depth bias counts in steps of 1/65535, so it is scaled by 2^24/65535 for the float
+image; the result is exact for depths in [0.5, 1) and shrinks closer to 0.
+
 UAV image creation checks `ALLOW_UNORDERED_ACCESS` (`0x4`) independently of render-target
 (`0x1`), depth-stencil (`0x2`) and higher resource flags. It queries the device's optimal
 tiling `STORAGE_IMAGE` feature for the mapped format and the implemented typed colour
