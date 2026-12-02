@@ -1237,8 +1237,16 @@ mod tests {
 
     const RW: u32 = 0x04;
 
+    /// The pool, the hook table and the transfer counter are process-wide: tests run on parallel
+    /// threads, so each one holds this lock for its whole body.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static L: Mutex<()> = Mutex::new(());
+        L.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn graphics_memory_lands_at_or_above_4gib() {
+        let _serial = serial();
         let p = unsafe {
             XMemVirtualAlloc(
                 std::ptr::null_mut(),
@@ -1255,6 +1263,7 @@ mod tests {
 
     #[test]
     fn two_mib_pages_are_aligned() {
+        let _serial = serial();
         let p = unsafe {
             XMemVirtualAlloc(
                 std::ptr::null_mut(),
@@ -1270,6 +1279,7 @@ mod tests {
 
     #[test]
     fn reserve_then_commit() {
+        let _serial = serial();
         let p = unsafe { XMemVirtualAlloc(std::ptr::null_mut(), 1 << 20, MEM_RESERVE, 3, RW) };
         assert!(!p.is_null());
         let q = unsafe { XMemVirtualAlloc(p, 4096, MEM_COMMIT, 3, RW) };
@@ -1280,6 +1290,7 @@ mod tests {
 
     #[test]
     fn alloc_32bit_below_4gib_and_free() {
+        let _serial = serial();
         let p = unsafe { XMemAllocDefault(64 << 10, ALLOC_32BIT) };
         assert!(!p.is_null() && (p as usize) < 1 << 32);
         unsafe { (p as *mut u8).write(1) };
@@ -1288,6 +1299,7 @@ mod tests {
 
     #[test]
     fn physical_pages_are_distinct_slots() {
+        let _serial = serial();
         let mut n = 5usize;
         let mut pages = [0usize; 5];
         assert_eq!(
@@ -1310,6 +1322,7 @@ mod tests {
 
     #[test]
     fn physical_pages_errors() {
+        let _serial = serial();
         let mut pages = [0usize; 1];
         let mut n = 1usize;
         assert_eq!(
@@ -1336,6 +1349,7 @@ mod tests {
 
     #[test]
     fn placeholders_split_then_map_physical_pages() {
+        let _serial = serial();
         unsafe {
             let base =
                 XMemVirtualAlloc(std::ptr::null_mut(), 4 * PHYSICAL_PAGE, MEM_RESERVE, 3, RW);
@@ -1432,6 +1446,7 @@ mod tests {
 
     #[test]
     fn an_unmapped_held_page_gives_back_its_zero_pages_and_keeps_its_data() {
+        let _serial = serial();
         unsafe {
             let (base, pages) = region_with_pages(2, 2);
             // both slots fully written: the first holds data in its first 4 KiB only
@@ -1482,6 +1497,7 @@ mod tests {
 
     #[test]
     fn a_decommitted_view_no_longer_views_its_slot() {
+        let _serial = serial();
         unsafe {
             let (base, pages) = region_with_pages(2, 1);
             assert!(is_pool_backed(base));
@@ -1497,6 +1513,7 @@ mod tests {
 
     #[test]
     fn freed_physical_pages_leave_the_file_and_their_views_become_private_zeros() {
+        let _serial = serial();
         unsafe {
             let (base, pages) = region_with_pages(4, 4);
             std::ptr::write_bytes(base as *mut u8, 0xab, 4 * PHYSICAL_PAGE);
@@ -1527,6 +1544,7 @@ mod tests {
 
     #[test]
     fn a_copy_gives_zeros_for_pages_never_written_without_filling_them() {
+        let _serial = serial();
         unsafe {
             let (base, pages) = region_with_pages(3, 3);
             std::ptr::write_bytes((base + PHYSICAL_PAGE) as *mut u8, 0x5a, PHYSICAL_PAGE);
@@ -1553,6 +1571,7 @@ mod tests {
 
     #[test]
     fn all_holes_tells_ranges_of_unwritten_slots_with_one_seek_per_run() {
+        let _serial = serial();
         unsafe {
             let (base, pages) = region_with_pages(4, 4);
             assert!(all_holes(base, 4 * PHYSICAL_PAGE));
@@ -1573,6 +1592,7 @@ mod tests {
 
     #[test]
     fn slot_runs_counts_breaks() {
+        let _serial = serial();
         assert_eq!(slot_runs(&[5]), 1);
         assert_eq!(slot_runs(&[5, 6, 7]), 1);
         assert_eq!(slot_runs(&[5, 7, 8, 3]), 3);
@@ -1581,6 +1601,7 @@ mod tests {
 
     #[test]
     fn slot_contiguity_needs_consecutive_slots_of_one_chunk() {
+        let _serial = serial();
         let page = PHYSICAL_PAGE;
         let views: crate::fx::HashMap<usize, usize> = [
             (0, 7),
@@ -1602,6 +1623,7 @@ mod tests {
 
     #[test]
     fn alias_pages_share_memory_and_unmap_reads_zero() {
+        let _serial = serial();
         unsafe {
             let (pool, _pages) = region_with_pages(2, 2);
             let dst = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PHYSICAL_PAGE, MEM_RESERVE, 3, RW)
@@ -1641,6 +1663,7 @@ mod tests {
 
     #[test]
     fn remapping_the_pool_updates_the_reverse_table() {
+        let _serial = serial();
         unsafe {
             let (pool, pages) = region_with_pages(2, 2);
             let dst =
@@ -1673,6 +1696,7 @@ mod tests {
 
     #[test]
     fn working_set_and_transfer() {
+        let _serial = serial();
         unsafe {
             assert_eq!(XMemGetWorkingSetStatistics(0, std::ptr::null_mut()), 0);
             let mut w = WorkingSet::default();
@@ -1703,6 +1727,7 @@ mod tests {
 
     #[test]
     fn title_hooks_see_alloc_and_free() {
+        let _serial = serial();
         let table = [
             test_alloc as *const () as usize,
             test_free as *const () as usize,
@@ -1716,6 +1741,7 @@ mod tests {
 
     #[test]
     fn gpu_class_memory_is_graphics_memory_without_hooks() {
+        let _serial = serial();
         let attrs = GPU_ALLOC_ATTRIBUTES | 16 << ALIGNMENT_SHIFT;
         let p = alloc_with(std::ptr::null(), 3 * MIB, attrs);
         assert!(!p.is_null());
@@ -1727,6 +1753,7 @@ mod tests {
 
     #[test]
     fn alloc_honours_alignment() {
+        let _serial = serial();
         let attrs = 12u64 << ALIGNMENT_SHIFT;
         let p = unsafe { XMemAlloc(100, attrs) };
         assert!(!p.is_null());
