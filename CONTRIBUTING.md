@@ -40,6 +40,17 @@ request that keeps it is closed.
 3. Prefer a coherent group (say, `api-ms-win-crt-string` `strncpy_s`/`strcpy_s`/`strcat_s`)
    over scattered functions.
 
+### How claims work
+
+- A claim lasts **7 days**. If there is no pull request or progress update on the issue by
+  then, the claim is released and the work is open again. Post a short update to keep it.
+- Claims are granted for work **off the project's critical path**. If a claimed item becomes
+  blocking for the project, the maintainers may take it over: we say so on the issue first,
+  and credit you in the commit (`Co-authored-by:`) for any part of your work we reuse.
+- `main` moves fast. **Rebase your pull request on current `main` before asking for
+  review**, and again if review takes a while; a pull request that no longer applies waits
+  until it is rebased.
+
 ## Write it
 
 - One Rust module per Windows module, under `crates/nativ64/src/`. A function is
