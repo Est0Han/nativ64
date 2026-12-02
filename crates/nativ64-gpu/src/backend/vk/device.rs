@@ -136,6 +136,8 @@ pub(super) struct Caps {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics` is enabled for LDS atomics.
     pub shared_int64: bool,
+    /// `shaderResourceMinLod`: per-instruction LOD clamps on image samples.
+    pub resource_min_lod: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
     /// Maximum records in one Vulkan indirect draw call.
@@ -272,6 +274,7 @@ impl Gpu {
         crate::shader::spirv::Host {
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
+            resource_min_lod: self.caps.resource_min_lod,
             compute_derivatives: self.caps.compute_derivatives,
         }
     }
@@ -371,6 +374,7 @@ impl Gpu {
                     conservative: false,
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
+                    resource_min_lod: have.core.shader_resource_min_lod != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
                     max_draw_indirect_count: limits.max_draw_indirect_count,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
@@ -488,6 +492,7 @@ impl Gpu {
         let have_f = Features::query(instance, phys);
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_int64(true)
+            .shader_resource_min_lod(have_f.core.shader_resource_min_lod != 0)
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
             .depth_clamp(true)

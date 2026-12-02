@@ -711,6 +711,8 @@ pub struct Host {
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
     pub shared_int64: bool,
+    /// `shaderResourceMinLod`: image samples with a per-instruction minimum LOD.
+    pub resource_min_lod: bool,
     /// KHR/NV `computeDerivativeGroupLinear`, enabled on the logical device.
     pub compute_derivatives: Option<ComputeDerivatives>,
 }
@@ -720,6 +722,7 @@ impl Default for Host {
         Self {
             image_int64: true,
             shared_int64: true,
+            resource_min_lod: true,
             compute_derivatives: Some(ComputeDerivatives::Khr),
         }
     }

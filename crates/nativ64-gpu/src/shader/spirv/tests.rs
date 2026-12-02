@@ -16,6 +16,7 @@ use crate::shader::structure::{structure, BranchKind, Guard, LaneUse, Scan, Stru
 // `llvm-mc -arch=amdgcn -mcpu=gfx1013 -mattr=+wavefrontsize32 -show-encoding` assembled to that
 // hex (wavefrontsize64 for the lines that start with `[w64] `). A case is a few of these lines
 // plus `s_endpgm`; its vectors give registers on entry and the registers expected at the end.
+// Fixture sections may specify a different LLVM target and wave size.
 
 const FIXTURES: &str = include_str!("fixtures.txt");
 
@@ -3642,6 +3643,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 
 pub(crate) mod stage {
     mod cooperative;
+    mod grad_samples;
     mod uniform_barrier;
     mod vsharp;
     use super::super::gpu::StageImage;

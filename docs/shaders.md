@@ -2603,9 +2603,10 @@ linking is unchanged, and the separate LDS atomic series is not included.
 `buffer_store_format_xyzw`, formatted d16 loads and 64-bit unsigned image
 atomics were already implemented on this base. The next directly supported
 families selected here are biased samples, binary packed-half arithmetic and
-the four-component formatted d16 store. `image_sample_d_cl` remains refused:
+the four-component formatted d16 store. On that base, `image_sample_d_cl` remained refused:
 the ISA describes an upper LOD clamp, which does not justify replacing it with
-the SPIR-V MinLod operand. This series makes no such substitution.
+the SPIR-V MinLod operand. That series made no such substitution; see the
+explicit-gradient clamp support below for the compiler evidence used subsequently.
 
 **Full-corpus result (2026-12-01).** The same ordered 32 batches were run before
 and after the series, with every successful standalone and synthetic/real exporter
@@ -2658,6 +2659,49 @@ Peak child-process RSS during the after corpus run is 924,916 KiB
 (`getrusage(RUSAGE_CHILDREN)` after waiting for the sequential translator processes,
 including validator descendants). No before-RSS comparison or runtime GPU/driver
 memory measurement is claimed.
+
+## Explicit-gradient samples with an LOD clamp
+
+`image_sample_d_cl`, `image_sample_c_d_cl`, `image_sample_d_cl_o` and
+`image_sample_c_d_cl_o`, including their decoded `_g16` forms, now use
+`OpImageSampleExplicitLod` / `OpImageSampleDrefExplicitLod` with `Grad` and
+`MinLod`. The same path handles `_d`, `_c_d`, `_d_o` and `_c_d_o`, with or
+without `_g16`, without adding `MinLod` when no clamp is present.
+
+The RDNA2 ISA section 8.2.4 describes `_CL` as an upper clamp. This conflicts
+with AMD's compiler mapping: LLPC's
+[SPIR-V reader](https://github.com/GPUOpen-Drivers/llpc/blob/dev/llpc/translator/lib/SPIRV/SPIRVReader.cpp)
+places `ImageOperandsMinLodMask` in `ImageAddressIdxLodClamp`, and its
+[image builder](https://github.com/GPUOpen-Drivers/llpc/blob/dev/lgc/builder/ImageBuilder.cpp)
+selects `amdgcn_image_sample_d_cl_*` for coordinates, dx, dy and that clamp.
+The translator follows this compiler evidence, not the manual's clamp direction.
+No reference implementation was copied and no RDNA2 hardware measurement is claimed.
+
+The address order stays offset (if any), full f32 compare (if any), dx, dy,
+coordinates, clamp last. G16 packs each gradient separately into f16 pairs;
+A16 independently packs coordinates and the final clamp into f16 pairs.
+Odd gradient sizes keep dx's padding separate from dy. NSA addresses retain
+their encoded order. Array layers are coordinates, never gradient or offset
+components. D16 packs results as on the existing sample path. Comparison
+samples select the comparison sampler, including heap binding 4.
+
+The `MinLod` capability is declared once and only when a clamp is emitted.
+The runtime enables `shaderResourceMinLod` when available; hosts lacking it
+refuse only samples needing that capability. Constant signed six-bit offsets
+become `ConstOffset`, using the dimension's scalar/vector shape and the portable
+[-8, 7] range. Dynamic sample offsets remain refused: Vulkan 1.2 permits
+`Offset` only on gathers (see the
+[Vulkan SPIR-V rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html)).
+Cube gradients, 1D arrays, MSAA, 3D depth comparison, comparison masks other
+than 1, tfe/lwe/unorm and coarse-derivative `_cd` forms remain refused.
+
+Synthetic fixtures assembled with LLVM 23.1.5 for gfx1030 test all fine-gradient
+variants, 1D/2D/3D/2D-array shapes, A16/G16/D16, noncontiguous NSA operands,
+constant and heap samplers, capability selection and refusals. Tests trace each
+SPIR-V address component back to its VGPR and half, and validate every accepted
+module with `spirv-val --target-env vulkan1.2`. These checks establish translation
+and module validity; no GPU execution or corpus gain is claimed. The change
+adds no persistent cache or GPU allocation.
 
 ## Biased sampling and packed half arithmetic
 

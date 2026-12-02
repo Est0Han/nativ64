@@ -17,7 +17,7 @@ use spirv::GlslStd450Op as GL;
 use spirv::{Capability, Decoration, Op, StorageClass};
 
 use super::{bad, Gen, Opd, SpirvError, Tr, R};
-use crate::shader::gfx10::Enc;
+use crate::shader::gfx10::{ops, Enc};
 use crate::shader::io::{Class, StageIo};
 use crate::shader::ir::{Func, Inst, Reg, Src, Term, Val, ValDef};
 use crate::shader::resource::{legacy_typed, unified_typed, SamplerDesc, PACKED};
@@ -2689,6 +2689,19 @@ impl<'a> Tr<'a> {
     fn image_sample(&mut self, c: &Ctx<Gen>) -> R<Option<Vec<Opd<Gen>>>> {
         let i = &c.inst.instr;
         let name = i.name();
+        // Keep coarse-derivative (_cd) and unrelated sample forms refused. The decoder's
+        // flags describe the address pieces of these fine-gradient variants, including G16.
+        let grad = matches!(
+            name.strip_suffix("_g16").unwrap_or(name),
+            "image_sample_d"
+                | "image_sample_d_cl"
+                | "image_sample_d_o"
+                | "image_sample_d_cl_o"
+                | "image_sample_c_d"
+                | "image_sample_c_d_cl"
+                | "image_sample_c_d_o"
+                | "image_sample_c_d_cl_o"
+        );
         let (explicit, zero_lod) = match name {
             "image_sample" | "image_sample_b" => (false, false),
             "image_sample_l" => (true, false),
@@ -2700,17 +2713,23 @@ impl<'a> Tr<'a> {
             // an explicit level, which a Vulkan gather does not take: four texel fetches
             "image_gather4_l" | "image_gather4_l_o" => (true, false),
             // explicit gradients, no level
-            "image_sample_d" => (true, false),
+            _ if grad => (true, false),
             // the level an implicit sample would take
             "image_get_lod" => (false, false),
             _ => return Ok(None),
         };
-        let grad = name == "image_sample_d";
+        let has = |flag| i.info.flags & flag != 0;
+        let g16 = grad && has(ops::FLAG_IMG_G16);
+        let clamp = grad && has(ops::FLAG_IMG_CLAMP);
+        if clamp && !self.host.resource_min_lod {
+            return refuse(&format!("{name} requires shaderResourceMinLod"));
+        }
         let bias = name == "image_sample_b";
         let fetch4 = matches!(name, "image_gather4_l" | "image_gather4_l_o");
         let gather = fetch4 || matches!(name, "image_gather4_lz" | "image_gather4_lz_o");
-        let offset = matches!(name, "image_gather4_lz_o" | "image_gather4_l_o");
-        let cmp = name == "image_sample_c_lz";
+        let offset = (grad && has(ops::FLAG_IMG_OFFSET))
+            || matches!(name, "image_gather4_lz_o" | "image_gather4_l_o");
+        let cmp = name == "image_sample_c_lz" || (grad && has(ops::FLAG_IMG_COMPARE));
         let query = name == "image_get_lod";
         let m = i.img;
         if m.tfe || m.lwe || m.unorm {
@@ -2734,7 +2753,7 @@ impl<'a> Tr<'a> {
         }
         let nlod = usize::from(name == "image_sample_l" || fetch4);
         // the gradients: dx then dy, one component per dimension of the footprint
-        let ngrad = match (grad, m.dim) {
+        let ngrad: usize = match (grad, m.dim) {
             (false, _) => 0,
             (true, 0) => 1,
             (true, 1 | 5) => 2,
@@ -2742,15 +2761,14 @@ impl<'a> Tr<'a> {
             // a cube's gradients are in face space, which is not decoded
             (true, d) => return refuse(&format!("{name} on dimension {d}")),
         };
-        // the address: the compare value, the gradients dx then dy, the coordinates and the
-        // level, a dword each; with a16 the coordinates and the level are f16 pairs, the
-        // compare value and the gradients keep their dwords (16-bit gradients are the `_g16`
-        // opcodes; llvm-mc takes 5 dwords for a 2D `image_sample_d ... a16`)
-        let extra = usize::from(cmp);
-        // RDNA2 8.2.5: offset, bias, comparison, gradients, then the coordinate body.
-        // Bias remains a full f32 dword even when a16 packs the coordinates.
-        let at_coord = usize::from(offset) + usize::from(bias) + extra + 2 * ngrad;
-        let ncl = ncoord + nlod;
+        // RDNA2 8.2.5 / gfx10::img_naddr: offset, bias, compare, dx, dy, coordinates,
+        // then level/clamp. A16 packs the coordinate body including the final clamp; G16
+        // packs each gradient separately (an odd dx never shares its last word with dy).
+        // Offset, bias and compare always retain their own full dwords.
+        let at_grad = usize::from(offset) + usize::from(bias) + usize::from(cmp);
+        let grad_words = if g16 { ngrad.div_ceil(2) } else { ngrad };
+        let at_coord = at_grad + 2 * grad_words;
+        let ncl = ncoord + nlod + usize::from(clamp);
         let addr = &c.srcs[ns - 3];
         if addr.len() != at_coord + if m.a16 { ncl.div_ceil(2) } else { ncl } {
             return refuse(&format!("{name} with an address of {} dwords", addr.len()));
@@ -2761,14 +2779,24 @@ impl<'a> Tr<'a> {
             };
             // RDNA packs signed six-bit offsets in successive bytes. ConstOffset needs
             // no optional gather feature; keep to Vulkan's portable [-8, 7] range.
-            let xy = [0, 8].map(|shift| ((word << (26 - shift)) as i32) >> 26);
-            if xy.iter().any(|&x| !(-8..=7).contains(&x)) {
+            let n = if gather { 2 } else { ngrad };
+            let components: Vec<i32> = (0..n)
+                .map(|k| ((word << (26 - 8 * k)) as i32) >> 26)
+                .collect();
+            if components.iter().any(|&x| !(-8..=7).contains(&x)) {
                 return refuse(&format!("{name} with a texel offset outside -8..7"));
             }
             let ti = self.g.m.global(Op::TypeInt, None, &[32, 1]);
-            let v2 = self.g.m.global(Op::TypeVector, None, &[ti, 2]);
-            let ks = xy.map(|x| self.g.m.global(Op::Constant, Some(ti), &[x as u32]));
-            Some(self.g.m.global(Op::ConstantComposite, Some(v2), &ks))
+            let ks: Vec<u32> = components
+                .into_iter()
+                .map(|x| self.g.m.global(Op::Constant, Some(ti), &[x as u32]))
+                .collect();
+            Some(if n == 1 {
+                ks[0]
+            } else {
+                let tv = self.g.m.global(Op::TypeVector, None, &[ti, n as u32]);
+                self.g.m.global(Op::ConstantComposite, Some(tv), &ks)
+            })
         } else {
             None
         };
@@ -2891,7 +2919,7 @@ impl<'a> Tr<'a> {
                 Some(off) => self.g.op(Op::ImageGather, v4, &[si, coord, comp, 8, off]),
                 None => self.g.op(Op::ImageGather, v4, &[si, coord, comp]),
             }
-        } else if cmp {
+        } else if cmp && !grad {
             let bits = self.bits_of(addr[0]);
             let dref = self.g.as_f32(bits);
             let lod = self.g.fconst(0.0);
@@ -2916,7 +2944,7 @@ impl<'a> Tr<'a> {
             for (j, v) in d.iter_mut().enumerate() {
                 let mut comps = Vec::new();
                 for k in 0..ngrad {
-                    comps.push(self.address_f32(addr, false, extra + j * ngrad, k));
+                    comps.push(self.address_f32(addr, g16, at_grad + j * grad_words, k));
                 }
                 *v = if ngrad == 1 {
                     comps[0]
@@ -2925,9 +2953,24 @@ impl<'a> Tr<'a> {
                     self.g.op(Op::CompositeConstruct, tv, &comps)
                 };
             }
-            // ImageOperands Grad
-            self.g
-                .op(Op::ImageSampleExplicitLod, v4, &[si, coord, 4, d[0], d[1]])
+            let mut args = vec![si, coord];
+            if cmp {
+                let bits = self.bits_of(addr[usize::from(offset)]);
+                args.push(self.g.as_f32(bits));
+            }
+            // Image operands are in mask-bit order: Grad, ConstOffset, MinLod.
+            let mask = 4 | if texel_offset.is_some() { 8 } else { 0 } | if clamp { 128 } else { 0 };
+            args.extend([mask, d[0], d[1]]);
+            args.extend(texel_offset);
+            if clamp {
+                self.g.m.capability(Capability::MinLod);
+                args.push(self.address_f32(addr, m.a16, at_coord, ncoord));
+            }
+            if cmp {
+                self.g.op(Op::ImageSampleDrefExplicitLod, tf, &args)
+            } else {
+                self.g.op(Op::ImageSampleExplicitLod, v4, &args)
+            }
         } else {
             let lod = if zero_lod {
                 self.g.fconst(0.0)

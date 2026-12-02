@@ -1399,3 +1399,139 @@ f7ff85bf	s_cbranch_scc1 -9
 050084bf	s_cbranch_scc0 5
 080084bf	s_cbranch_scc0 8
 070084bf	s_cbranch_scc0 7
+
+# Fine-gradient / LOD-clamp fixtures: LLVM 23.1.5, gfx1030, wavefrontsize64.
+080f88f001046000	image_sample_d v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080f88f0010460c0	image_sample_d v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+000f8cf001046000	image_sample_d_cl v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+000f8cf0010460c0	image_sample_d_cl v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+080f8cf001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0c0f8cf009046000020b040801070000	image_sample_d_cl v[4:7], [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080f8cf0010460c0	image_sample_d_cl v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0c0f8cf0090460c0020b040801000000	image_sample_d_cl v[4:5], [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+100f8cf001046000	image_sample_d_cl v[4:7], v[1:10], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+100f8cf0010460c0	image_sample_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+280f8cf001046000	image_sample_d_cl v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+280f8cf0010460c0	image_sample_d_cl v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+180f8cf001046000	image_sample_d_cl v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+080f8df001046000	image_sample_d_cl v[4:8], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+080f8ef001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+081f8cf001046000	image_sample_d_cl v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+080fc8f001046000	image_sample_d_o v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080fc8f0010460c0	image_sample_d_o v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+000fccf001046000	image_sample_d_cl_o v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+000fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+080fccf001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0c0fccf009046000020b040801070300	image_sample_d_cl_o v[4:7], [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+080fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0c0fccf0090460c0020b040801070000	image_sample_d_cl_o v[4:5], [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+100fccf001046000	image_sample_d_cl_o v[4:7], v[1:11], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+100fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+280fccf001046000	image_sample_d_cl_o v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+280fccf0010460c0	image_sample_d_cl_o v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+180fccf001046000	image_sample_d_cl_o v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+080fcdf001046000	image_sample_d_cl_o v[4:8], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+080fcef001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+081fccf001046000	image_sample_d_cl_o v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+0801a8f001046000	image_sample_c_d v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801a8f0010460c0	image_sample_c_d v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0001acf001046000	image_sample_c_d_cl v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0001acf0010460c0	image_sample_c_d_cl v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0801acf001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0c01acf009046000020b040801070300	image_sample_c_d_cl v4, [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801acf0010460c0	image_sample_c_d_cl v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0c01acf0090460c0020b040801070000	image_sample_c_d_cl v4, [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2801acf001046000	image_sample_c_d_cl v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2801acf0010460c0	image_sample_c_d_cl v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1801acf001046000	image_sample_c_d_cl v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1001acf001046000	image_sample_c_d_cl v4, v[1:11], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0803acf001046000	image_sample_c_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0801adf001046000	image_sample_c_d_cl v[4:5], v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0801aef001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0811acf001046000	image_sample_c_d_cl v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0801e8f001046000	image_sample_c_d_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801e8f0010460c0	image_sample_c_d_o v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0001ecf001046000	image_sample_c_d_cl_o v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0001ecf0010460c0	image_sample_c_d_cl_o v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0801ecf001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0c01ecf009046000020b040801070306	image_sample_c_d_cl_o v4, [v9, v2, v11, v4, v8, v1, v7, v3, v6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0801ecf0010460c0	image_sample_c_d_cl_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0c01ecf0090460c0020b040801070300	image_sample_c_d_cl_o v4, [v9, v2, v11, v4, v8, v1, v7, v3], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2801ecf001046000	image_sample_c_d_cl_o v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2801ecf0010460c0	image_sample_c_d_cl_o v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1801ecf001046000	image_sample_c_d_cl_o v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1001ecf001046000	image_sample_c_d_cl_o v4, v[1:12], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0803ecf001046000	image_sample_c_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0801edf001046000	image_sample_c_d_cl_o v[4:5], v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0801eef001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0811ecf001046000	image_sample_c_d_cl_o v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+090f88f001046000	image_sample_d_g16 v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090f88f0010460c0	image_sample_d_g16 v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+010f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+010f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+090f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0b0f8cf009046000020b0408	image_sample_d_cl_g16 v[4:7], [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0b0f8cf0090460c0020b0400	image_sample_d_cl_g16 v[4:5], [v9, v2, v11, v4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+110f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+110f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+290f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+290f8cf0010460c0	image_sample_d_cl_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+190f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+090f8df001046000	image_sample_d_cl_g16 v[4:8], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+090f8ef001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+091f8cf001046000	image_sample_d_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+090fc8f001046000	image_sample_d_o_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fc8f0010460c0	image_sample_d_o_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+010fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D
+010fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:4], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D a16 d16
+090fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+0d0fccf009046000020b040801000000	image_sample_d_cl_o_g16 v[4:7], [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+0b0fccf0090460c0020b0408	image_sample_d_cl_o_g16 v[4:5], [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
+110fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:9], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D
+110fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_3D a16 d16
+290fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY
+290fccf0010460c0	image_sample_d_cl_o_g16 v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+190fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:7], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE
+090fcdf001046000	image_sample_d_cl_o_g16 v[4:8], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D tfe
+090fcef001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D lwe
+091fccf001046000	image_sample_d_cl_o_g16 v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
+0901a8f001046000	image_sample_c_d_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901a8f0010460c0	image_sample_c_d_g16 v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0101acf001046000	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0101acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:4], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0901acf001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0d01acf009046000020b040801000000	image_sample_c_d_cl_g16 v4, [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0b01acf0090460c0020b0408	image_sample_c_d_cl_g16 v4, [v9, v2, v11, v4, v8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2901acf001046000	image_sample_c_d_cl_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2901acf0010460c0	image_sample_c_d_cl_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1901acf001046000	image_sample_c_d_cl_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1101acf001046000	image_sample_c_d_cl_g16 v4, v[1:9], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0903acf001046000	image_sample_c_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0901adf001046000	image_sample_c_d_cl_g16 v[4:5], v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0901aef001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0911acf001046000	image_sample_c_d_cl_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+0901e8f001046000	image_sample_c_d_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901e8f0010460c0	image_sample_c_d_o_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0101ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D
+0101ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:5], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_1D a16 d16
+0901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0d01ecf009046000020b040801070000	image_sample_c_d_cl_o_g16 v4, [v9, v2, v11, v4, v8, v1, v7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D
+0901ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+0d01ecf0090460c0020b040801000000	image_sample_c_d_cl_o_g16 v4, [v9, v2, v11, v4, v8, v1], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D a16 d16
+2901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY
+2901ecf0010460c0	image_sample_c_d_cl_o_g16 v4, v[1:6], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY a16 d16
+1901ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:8], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_CUBE
+1101ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:10], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_3D
+0903ecf001046000	image_sample_c_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0x3 dim:SQ_RSRC_IMG_2D
+0901edf001046000	image_sample_c_d_cl_o_g16 v[4:5], v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe
+0901eef001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe
+0911ecf001046000	image_sample_c_d_cl_o_g16 v4, v[1:7], s[0:7], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm
+080f84f001046000	image_sample_cl v[4:7], v[1:3], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+090fa4f101046000	image_sample_cd_cl_g16 v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
+200f8cf001046000	image_sample_d_cl v[4:7], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY
+ff02027e013e0700	v_mov_b32 v1, 0x73e01
+ff02127e013e0700	v_mov_b32 v9, 0x73e01
+f202187e	v_mov_b32 v12, 1.0
