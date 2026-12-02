@@ -9225,6 +9225,85 @@ pub(crate) mod stage {
         assert_eq!(got(5), 12 << 32 | 0x119);
     }
 
+    /// A compute program gathering component `dmask` (0x1 or 0x2) at `(u, v)` (`f32` bits as
+    /// literals), level 0, from the sampled image of table slot 0 (a constant S# that clamps)
+    /// into a 4-float output.
+    fn cs_gather_l(u: &str, v: &str, dmask: &str) -> ParsedShader {
+        let u = format!("v_mov_b32 v1, {u}");
+        let v = format!("v_mov_b32 v2, {v}");
+        let gather = format!(
+            "image_gather4_l v[4:7], v[1:3], s[24:31], s[32:35] dmask:{dmask} dim:SQ_RSRC_IMG_2D"
+        );
+        let mut lines = CS_BUFFER.to_vec();
+        lines.extend([
+            "s_mov_b32 s2, s5",
+            "s_mov_b32 s3, 0",
+            "s_load_dwordx8 s[24:31], s[2:3], null",
+            "s_movk_i32 s32, 0x492",
+            "s_mov_b32 s33, 0xc00000",
+            "s_mov_b32 s34, 0x18f00000",
+            "s_mov_b32 s35, 0",
+            "s_waitcnt lgkmcnt(0)",
+            u.as_str(),
+            v.as_str(),
+            "v_mov_b32 v3, 0",
+            gather.as_str(),
+            "s_waitcnt vmcnt(0)",
+            "buffer_store_dwordx4 v[4:7], off, s[12:15], 0",
+        ]);
+        let mut c = CsSpec::new(6 << 1 | 1 << 11, [1, 1, 1]);
+        c.table = Some(5);
+        c.used = vec![(0, 0, 5)];
+        cs_blob(&lines, &c)
+    }
+
+    #[test]
+    fn image_gather4_l_returns_the_footprint_in_the_gather_order() {
+        let Some(g) = device() else { return };
+        let _lock = super::GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // a 4x4 image: red is 1 + 4 y + x, green 100 + red
+        let texels: Vec<f32> = (0..16)
+            .flat_map(|k| [k as f32 + 1.0, k as f32 + 101.0, 0.0, 1.0])
+            .collect();
+        let images = [StageImage {
+            index: 2,
+            storage: false,
+            three_d: false,
+            extent: [4, 4, 1],
+            texels,
+            wide: false,
+        }];
+        let mut table = vec![0u32; 16];
+        table[0] = u32::from_le_bytes(*b"nVEW");
+        table[1] = 2;
+        // the footprint is the texels (0,1), (1,1), (1,0), (0,0) from the lower corner (x, y),
+        // as x, y, z and w; the corner is floor(coordinate * 4 - 0.5), and edges clamp
+        let cases: [([&str; 2], &str, [f32; 4]); 5] = [
+            (["0x3e800000", "0x3e800000"], "0x1", [5.0, 6.0, 2.0, 1.0]),
+            (
+                ["0x3f200000", "0x3f200000"],
+                "0x1",
+                [15.0, 16.0, 12.0, 11.0],
+            ),
+            (["0x3f600000", "0x3f600000"], "0x1", [16.0; 4]),
+            (
+                ["0x3ec00000", "0x3f200000"],
+                "0x2",
+                [114.0, 115.0, 111.0, 110.0],
+            ),
+            (["0", "0"], "0x1", [1.0; 4]),
+        ];
+        for (uv, dmask, want) in cases {
+            let t = translate_full(&cs_gather_l(uv[0], uv[1], dmask), None);
+            assert_eq!(count_op(&t.words, OP_IMAGE_GATHER), 0);
+            let (out, _) = g
+                .run_stage(&t.words, [1, 1, 1], &[], &[(5, table.clone())], &images, 4)
+                .unwrap();
+            let got: Vec<f32> = out.iter().map(|b| f32::from_bits(*b)).collect();
+            assert_eq!(got, want, "{uv:?} dmask {dmask}");
+        }
+    }
+
     #[test]
     fn a_slot_without_our_tag_names_the_null_view() {
         let Some(g) = device() else { return };
