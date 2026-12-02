@@ -1606,3 +1606,7 @@ f2080406	v_add_f32 v2, 1.0, v4
 050125c8	v_interp_p2_f32 v9, v5, attr0.y
 0f0800f808090a0a	exp mrt0, v8, v9, v10, v10 done
 0803fcbe	s_mov_b32 m0, s8
+000000e200000380	buffer_load_format_d16_x v0, off, s[12:15], 0
+000008e200000380	buffer_load_format_d16_xyz v[0:1], off, s[12:15], 0
+0000e0e900002380	tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]
+f902007e03140600	v_mov_b32_sdwa v0, v3 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD

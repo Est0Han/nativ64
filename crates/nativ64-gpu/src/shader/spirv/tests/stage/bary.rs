@@ -248,6 +248,47 @@ fn bary_full_exec_half_write_requires_observable_entry_bits() {
 }
 
 #[test]
+fn bary_full_exec_odd_d16_load_keeps_entry_upper_half() {
+    for load in [
+        "buffer_load_format_d16_x v0, off, s[12:15], 0",
+        "buffer_load_format_d16_xyz v[0:1], off, s[12:15], 0",
+        "tbuffer_load_format_d16_x v0, off, s[12:15], 0 format:[BUF_FMT_8_8_8_8_UINT]",
+    ] {
+        let ps = pixel(
+            2,
+            &[
+                "s_mov_b32 s12, 0",
+                "s_mov_b32 s13, 0",
+                "s_mov_b32 s14, -1",
+                "s_mov_b32 s15, 0",
+                "v_mov_b32 v2, 0.5",
+                load,
+                "exp mrt0, v2, v0, v0, v0 done",
+            ],
+        );
+        missing(&ps);
+        let w = on(&ps, None, true).unwrap();
+        assert!(capability(&w, Capability::FragmentBarycentricKHR));
+    }
+}
+
+#[test]
+fn bary_full_exec_sdwa_preserve_keeps_entry_bits() {
+    let ps = pixel(
+        2,
+        &[
+            "v_mov_b32 v3, 1",
+            "v_mov_b32 v2, 0.5",
+            "v_mov_b32_sdwa v0, v3 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+            "exp mrt0, v2, v0, v0, v0 done",
+        ],
+    );
+    missing(&ps);
+    let w = on(&ps, None, true).unwrap();
+    assert!(capability(&w, Capability::FragmentBarycentricKHR));
+}
+
+#[test]
 fn bary_full_exec_indexed_sources_keep_implicit_entry_weights() {
     let ps = pixel(
         0x22,
