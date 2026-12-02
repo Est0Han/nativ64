@@ -1119,6 +1119,14 @@ three-dword pull-model entry group are refused with specific reasons; the latter
 reciprocal-weight representation is not inferred from ordinary i/j. Computed reads of flat
 or raw-half attributes remain refused because their native parameter deltas are not proven.
 Sample-coordinate inputs additionally require the enabled `sampleRateShading` feature.
+Reusing an entry i/j VGPR after ordinary interpolation does not require barycentric
+inputs when the existing EXEC guard analysis proves the write active in the current
+invocation. This is the same proof used to omit the emitter's old-destination select;
+loop phis used only by that dead preservation operand do not keep entry weights live.
+Entry EXEC includes all translated invocations, including helpers. WQM and restored
+EXEC use the same lane-sensitive proof; uniformity over covered pixels alone is not
+enough. Partial EXEC, accumulator operands, and preserved destination bits still keep
+their old weights live when observed.
 Multiple evaluation modes of the same built-in are refused: Vulkan
 `VUID-StandaloneSpirv-OpEntryPoint-09658` forbids duplicate `BuiltIn` inputs even
 with different qualifiers. Different modes of the two distinct built-ins may coexist.

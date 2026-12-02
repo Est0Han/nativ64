@@ -7,6 +7,7 @@ use super::*;
 use crate::shader::gfx10::{DppKind, Mods};
 use crate::shader::ir::{Inst, Val};
 use crate::shader::spirv::alu::FBin;
+use crate::shader::structure::Guard;
 
 #[derive(Default)]
 pub(super) struct Analysis {
@@ -49,6 +50,42 @@ struct Offset {
 }
 
 impl Tr<'_> {
+    /// Reads of old VGPRs can be data operands as well as EXEC preservation.
+    fn bary_imps(&self, block: usize, index: usize) -> impl Iterator<Item = &Src> {
+        let i = &self.f.blocks[block].insts[index];
+        let name = i.instr.name();
+        let old_is_data = name.contains("_mac")
+            || name.contains("_fmac")
+            || name == "v_dot4c_i32_i8"
+            || name.starts_with("v_interp_p2")
+            || (i.instr.sdwa.is_none()
+                && ((name.ends_with("_f16")
+                    && !name.starts_with("v_cvt_")
+                    && !name.starts_with("v_pk_")
+                    && !name.starts_with("v_pack_")
+                    && !name.starts_with("v_interp_p1"))
+                    || name.starts_with("v_cvt_f16_")))
+            || name.starts_with("v_movrels")
+            || name.starts_with("v_writelane")
+            || i.instr
+                .sdwa
+                .is_some_and(|sd| sd.dst_sel != 6 && sd.dst_unused >= 2)
+            || i.instr.dpp.is_some_and(|d| {
+                d.row_mask != 15 || d.bank_mask != 15 || (d.ctrl > 0xff && !d.bound_ctrl)
+            });
+        // Use the emitter's lane-sensitive proof, including restored EXEC and loops.
+        // Entry EXEC covers every translated invocation, helpers included. WQM or
+        // an exact mask that excludes helpers must earn the same proof; being
+        // uniform over covered pixels alone does not make preservation dead.
+        let reads_old = old_is_data || self.s.guards[block][index] != Guard::Proved;
+        i.imps
+            .iter()
+            .filter(move |(r, _)| {
+                reads_old || !matches!(r, Reg::V(_)) || !i.dsts.iter().any(|(dst, _)| dst == r)
+            })
+            .map(|(_, s)| s)
+    }
+
     fn definition(&self, s: Src) -> Option<(Val, &Inst)> {
         let Src::Val(v) = s else { return None };
         let ValDef::Inst { block, index } = self.f.vals[v.0 as usize].def else {
@@ -314,11 +351,9 @@ impl Tr<'_> {
                             }
                             todo.extend(producer.srcs.iter().flatten().copied());
                             todo.extend(
-                                producer
-                                    .imps
-                                    .iter()
-                                    .filter(|(_, s)| *s != Src::Undef)
-                                    .map(|(_, s)| *s),
+                                self.bary_imps(block, index)
+                                    .copied()
+                                    .filter(|s| *s != Src::Undef),
                             );
                         }
                         ValDef::Phi { block, index } => todo.extend(
@@ -373,13 +408,13 @@ impl Tr<'_> {
         }
         // Elision is legal only for a closed graph: an export, branch, or unrelated ALU
         // observing a coordinate needs real barycentrics and explicit interpolation.
-        let closed = self.f.blocks.iter().all(|b| {
+        let closed = self.f.blocks.iter().enumerate().all(|(block, b)| {
             b.phis.is_empty()
-                && b.insts.iter().all(|i| {
+                && b.insts.iter().enumerate().all(|(index, i)| {
                     i.srcs
                         .iter()
                         .flatten()
-                        .chain(i.imps.iter().map(|(_, s)| s))
+                        .chain(self.bary_imps(block, index))
                         .all(|s| !matches!(s, Src::Val(v) if a.skipped.contains(v)))
                         || i.dsts.first().is_some_and(|(_, v)| {
                             a.skipped.contains(v) || a.offsets.contains_key(v)
@@ -398,35 +433,41 @@ impl Tr<'_> {
             a.offsets.clear();
             a.skipped.clear();
         }
-        // A mixed phi has no single entry root. Its incoming entry weights must
-        // still be materialized, including loop edges and uses outside interpolation.
-        for phi in self.f.blocks.iter().flat_map(|b| &b.phis) {
-            for (_, s) in &phi.args {
-                if let Some(n) = self.bary_root(*s) {
-                    a.live.insert(n);
-                }
-            }
-        }
-        for i in self.f.blocks.iter().flat_map(|b| &b.insts) {
+        let mut reads = Vec::new();
+        for (block, index, i) in self.f.blocks.iter().enumerate().flat_map(|(block, b)| {
+            b.insts
+                .iter()
+                .enumerate()
+                .map(move |(index, i)| (block, index, i))
+        }) {
             if i.dsts.first().is_some_and(|(_, v)| a.skipped.contains(v)) {
                 continue;
             }
             let interp = i.instr.name().starts_with("v_interp");
             for &s in i.srcs.iter().flatten() {
-                if let Some(n) = self.bary_root(s) {
-                    if !interp
-                        || attr_of(&i.instr).is_some_and(|(attr, _)| a.manual.contains(&attr))
-                    {
-                        a.live.insert(n);
-                    }
+                if !interp || attr_of(&i.instr).is_some_and(|(attr, _)| a.manual.contains(&attr)) {
+                    reads.push(s);
                 }
             }
-            // Every VGPR write can preserve its old value on inactive lanes, even
-            // when the result only feeds an export or an unrelated temporary.
-            for (_, s) in &i.imps {
-                if let Some(n) = self.bary_root(*s) {
-                    a.live.insert(n);
-                }
+            reads.extend(self.bary_imps(block, index).copied());
+        }
+        // Follow mixed phis only from actual reads. A loop's phi may exist solely
+        // for an old VGPR operand that a full-EXEC overwrite never observes.
+        let mut seen = BTreeSet::new();
+        while let Some(s) = reads.pop() {
+            let Src::Val(v) = s else { continue };
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(n) = self.bary_root(s) {
+                a.live.insert(n);
+            } else if let ValDef::Phi { block, index } = self.f.vals[v.0 as usize].def {
+                reads.extend(
+                    self.f.blocks[block].phis[index]
+                        .args
+                        .iter()
+                        .map(|(_, s)| *s),
+                );
             }
         }
         if a.manual

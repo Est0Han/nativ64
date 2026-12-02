@@ -8,17 +8,18 @@ use crate::shader::spirv::tests::stage::{
     self,
     bary::{self, DrawPath},
 };
+use std::io::Write;
 
-fn render(path: DrawPath) {
+fn render(path: DrawPath) -> bool {
     let _changes = gpu_changes_lock();
-    let Some(g) = gpu_or_skip() else { return };
+    let Some(g) = gpu_or_skip() else { return false };
     if !matches!(path, DrawPath::Offset) && !g.caps.fragment_barycentric {
         eprintln!("SKIPPED barycentric {path:?}: fragmentShaderBarycentric unavailable");
-        return;
+        return false;
     }
     if matches!(path, DrawPath::Sample) && !g.caps.sample_rate_shading {
         eprintln!("SKIPPED barycentric {path:?}: sampleRateShading unavailable");
-        return;
+        return false;
     }
     let mut b = VkBackend::new(&g);
     let (width, height) = (32, 16);
@@ -82,24 +83,29 @@ fn render(path: DrawPath) {
         "barycentric {path:?}: triangle readback matched on {}",
         g.name()
     );
+    true
 }
 
 #[test]
-fn bary_device_interpolate_at_offset_matches_analytic_varyings() {
-    render(DrawPath::Offset);
-}
-
-#[test]
-fn bary_device_per_vertex_matches_analytic_varyings() {
-    render(DrawPath::Manual);
-}
-
-#[test]
-fn bary_device_centroid_matches_analytic_varyings() {
-    render(DrawPath::Centroid);
-}
-
-#[test]
-fn bary_device_sample_matches_analytic_varyings() {
-    render(DrawPath::Sample);
+fn bary_device_paths_match_analytic_varyings() {
+    let mut passed = 0;
+    let mut skipped = 0;
+    for path in [
+        DrawPath::Offset,
+        DrawPath::Manual,
+        DrawPath::Centroid,
+        DrawPath::Sample,
+    ] {
+        if render(path) {
+            passed += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    // Write directly so libtest's success-output capture cannot hide missing coverage.
+    writeln!(
+        std::io::stderr().lock(),
+        "barycentric device cases: {passed} passed, {skipped} skipped"
+    )
+    .unwrap();
 }

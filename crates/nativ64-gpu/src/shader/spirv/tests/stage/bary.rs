@@ -157,6 +157,122 @@ fn missing(ps: &ParsedShader) {
     );
 }
 
+fn ordinary(ps: &ParsedShader) -> Vec<u32> {
+    let w = on(ps, None, false).unwrap();
+    assert_eq!(w, on(ps, None, true).unwrap());
+    assert!(!capability(&w, Capability::FragmentBarycentricKHR));
+    assert!(!insts(&w).iter().any(|(op, args)| {
+        *op == Op::Extension as u32
+            && args
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+                .starts_with(b"SPV_KHR_fragment_shader_barycentric\0")
+    }));
+    for builtin in [
+        spirv::BuiltIn::BaryCoordKHR,
+        spirv::BuiltIn::BaryCoordNoPerspKHR,
+    ] {
+        assert_eq!(count(&w, Decoration::BuiltIn as u32, &[builtin as u32]), 0);
+    }
+    w
+}
+
+/// FNV-1a of the complete little-endian SPIR-V from main (76d5fdf).
+fn main_fingerprint(w: &[u32]) -> u64 {
+    w.iter()
+        .flat_map(|x| x.to_le_bytes())
+        .fold(0xcbf29ce484222325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+}
+
+#[test]
+fn bary_entry_register_can_be_overwritten_after_ordinary_interpolation() {
+    let ps = pixel(
+        2,
+        &[
+            "v_interp_p1_f32 v2, v0, attr0.x",
+            "v_interp_p2_f32 v2, v1, attr0.x",
+            "v_mov_b32 v0, 1.0",
+            "exp mrt0, v2, v0, v0, v0 done",
+        ],
+    );
+    let w = ordinary(&ps);
+    assert_eq!(main_fingerprint(&w), 0x1de154f500aa0db2);
+    let out = execute_half_stage(&w, &[(0, vec![0.25f32.to_bits(); 4])].into_iter().collect());
+    assert_eq!(out[&0], [0.25f32, 1.0, 1.0, 1.0].map(f32::to_bits));
+}
+
+#[test]
+fn bary_exec_restores_and_wqm_allow_full_destination_overwrites() {
+    for prefix in [
+        &["[w64] s_wqm_b64 exec, exec"][..],
+        &[
+            "[w64] s_and_saveexec_b64 s[2:3], 0",
+            "[w64] s_mov_b64 exec, s[2:3]",
+        ][..],
+    ] {
+        let mut lines = prefix.to_vec();
+        lines.extend([
+            "v_interp_p1_f32 v2, v0, attr0.x",
+            "v_interp_p2_f32 v2, v1, attr0.x",
+            "v_mov_b32 v0, 1.0",
+            "exp mrt0, v2, v0, v0, v0 done",
+        ]);
+        ordinary(&pixel(2, &lines));
+    }
+}
+
+#[test]
+fn bary_full_exec_half_write_requires_observable_entry_bits() {
+    let ps = pixel(
+        2,
+        &[
+            "v_mov_b32 v2, 0.5",
+            "v_cvt_f16_f32 v0, v2",
+            "exp mrt0, v2, v0, v0, v0 done",
+        ],
+    );
+    missing(&ps);
+    let w = on(&ps, None, true).unwrap();
+    assert!(capability(&w, Capability::FragmentBarycentricKHR));
+    assert_eq!(
+        count(
+            &w,
+            Decoration::BuiltIn as u32,
+            &[spirv::BuiltIn::BaryCoordKHR as u32]
+        ),
+        1
+    );
+}
+
+#[test]
+fn bary_full_exec_indexed_sources_keep_implicit_entry_weights() {
+    let ps = pixel(
+        0x22,
+        &[
+            "s_mov_b32 s2, 0",
+            "s_add_u32 s2, s2, 1",
+            "s_mov_b32 m0, s2",
+            "v_movrels_b32 v6, v2",
+            "exp mrt0, v6, v6, v6, v6 done",
+        ],
+    );
+    missing(&ps);
+    let w = on(&ps, None, true).unwrap();
+    let inputs = [(
+        0x8000_0000 | spirv::BuiltIn::BaryCoordNoPerspKHR as u32,
+        vec![0.5f32.to_bits(), 0.125f32.to_bits(), 0.375f32.to_bits()],
+    )]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        execute_half_stage(&w, &inputs)[&0],
+        vec![0.375f32.to_bits(); 4]
+    );
+}
+
 #[test]
 fn bary_offsets_recover_exact_literals_without_optional_features() {
     for form in 0..3 {
@@ -457,7 +573,8 @@ fn bary_entry_register_can_be_reused_in_a_loop_after_ordinary_interpolation() {
         0,
         |p| put32(p, PS_AT + 0x14, 0x20),
     );
-    let w = on(&ps, None, true).unwrap();
+    let w = ordinary(&ps);
+    assert_eq!(main_fingerprint(&w), 0xdf6df5f47a688875);
     assert_eq!(count(&w, Decoration::PerVertexKHR as u32, &[]), 0);
     for front in [false, true] {
         let inputs = [
@@ -465,10 +582,6 @@ fn bary_entry_register_can_be_reused_in_a_loop_after_ordinary_interpolation() {
             (
                 0x8000_0000 | spirv::BuiltIn::FrontFacing as u32,
                 vec![u32::from(front)],
-            ),
-            (
-                0x8000_0000 | spirv::BuiltIn::BaryCoordNoPerspKHR as u32,
-                vec![0.5f32.to_bits(), 0.125f32.to_bits(), 0.375f32.to_bits()],
             ),
         ]
         .into_iter()
