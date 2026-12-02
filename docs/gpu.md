@@ -661,34 +661,42 @@ consumer. The source records and padding stay untouched.
   and vertex/index count times instance count are preserved without workload budgets.
   This does not inspect index values/base vertices or validate accesses through shader
   pointers; it is not a general buffer-access validator.
-- Scratch grows on demand in 1 MiB blocks (larger for a single large execution). Slices are
-  unique within a submission; all blocks, including Vulkan allocation padding, are freed
-  after its fence wait. There is no shared submission budget that can suppress later calls.
-  Any sanitizer setup, allocation or device-limit refusal replays the original arguments
-  through the raw path. Without `multiDrawIndirect`, uncounted draws are sanitized even
-  when the maximum exceeds `maxDrawIndirectCount`: replay issues one call per record.
+- Scratch grows on demand in 1 MiB blocks (larger for a single large execution), up to a
+  **64 MiB total allocation cap**, including Vulkan padding. Blocks stay at their high-water
+  mark across submissions; only slice offsets reset after a successful submission fence wait.
+  Slices remain unique until that wait. Live scratch, including idle pooled blocks, is charged
+  alongside images against `Gpu::device_budget` and the image allocation/eviction budgets.
+  Growth is refused before allocating device memory if the cap or remaining device budget
+  cannot fit the actual Vulkan memory requirement. A refusal records no sanitizer work and
+  replays the original arguments through the raw path; later calls can still use any room
+  remaining in the pool. Without `multiDrawIndirect`, uncounted draws issue one call per
+  record. With it, uncounted raw draws split at `maxDrawIndirectCount`, advancing by the
+  original stride (VUID-vkCmdDrawIndirect-drawCount-02719). Counted draws retain one GPU count.
 
 `NATIV64_INDIRECT_RAW=1` bypasses sanitization for A/B runs. `ReplayStats::indirect_sanitized`
 counts candidate records submitted to the pass (the CPU maximum, including inactive counted
 records), not records modified: determining that number would require readback.
 `indirect_scratch_peak` reports allocated bytes; the existing memory report includes both
 counters, and enabling the sanitizer is logged once per pipeline/kind, without per-frame
-messages. Scratch growth and retirement are checked in device tests. The tests were run
-with validation on llvmpipe (software Vulkan); physical GPU residency and performance have
-not been measured in this sandbox.
+messages. Scratch growth, reuse and budget accounting are checked in device tests. The tests
+were run with validation on llvmpipe (software Vulkan); physical GPU residency and performance
+have not been measured in this sandbox.
 
 Arithmetic tests execute the same expression graph the shader builder emits; `spirv-val`
 checks all three shader variants when installed. The ignored device test
 `backend::vk::sanitize::tests::gpu_written_records_and_counts_match_the_arithmetic` uses GPU
 transfer writes earlier in the same submission, padded strides, multiple executions, zero,
-oversized and partial counts, overflow and out-of-range records, and scratch retirement.
+oversized and partial counts, overflow and out-of-range records, and scratch reuse.
 `scratch_grows_past_16_mib_for_large_maxima_and_later_calls` checks a large counted maximum
-with one GPU-active record followed by another execution, and verifies allocation growth
-past 16 MiB and retirement to zero bytes. Only device tests copy scratch back for assertions.
-`sanitizer_refusals_replay_raw_draws_and_later_calls` injects scratch exhaustion, unsupported
-dispatch limits and setup failure, then checks rendered pixels from two raw fallback calls.
-`sanitized_draws_loop_without_multi_draw_indirect` checks sanitization and rendering of a
-later record when `maxDrawIndirectCount` is one. Run the sanitizer device tests with:
+with one GPU-active record followed by another execution. Only device tests copy scratch
+back for assertions. Memory is measured using Vulkan memory requirements and live allocated
+bytes: tests fill the 64 MiB cap, verify identical buffer/memory handles after the fence,
+reject allocation padding beyond the budget, and check that images and scratch each prevent
+new allocations by the other at the shared limit. The refusal test checks rendered pixels
+from two raw calls after cap exhaustion, device budget exhaustion, unsupported dispatch
+limits or setup failure. `draws_advance_records_without_mdi_and_on_raw_limit_fallback`
+checks rendering of a later record when `maxDrawIndirectCount` is one, with and without MDI,
+then repeats the submission to verify pool reuse. Run the sanitizer device tests with:
 
 ```bash
 NATIV64_VK_VALIDATION=1 cargo test -p nativ64-gpu -j 4 \

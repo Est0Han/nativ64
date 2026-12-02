@@ -311,11 +311,11 @@ pub struct VkBackend<'g> {
     mem_report: Option<std::time::Instant>,
     /// Device bytes of the images alive (`images` and `placed`), kept up to date.
     pub(super) image_live: u64,
-    /// The most `image_live` may reach, read at the start of each execute
+    /// The most live image and indirect scratch bytes may reach, read at each execute
     /// (`Gpu::image_budget`).
     alloc_budget: u64,
-    /// The most `image_live` may reach for an image the GPU writes, when nothing is left to
-    /// evict under `alloc_budget` (`Gpu::device_budget`).
+    /// The most live image and scratch bytes may reach for an image the GPU writes, when
+    /// nothing is left to evict under `alloc_budget` (`Gpu::device_budget`).
     hard_budget: u64,
     /// While the textures only a whole-heap shader could read are made: they take the room
     /// under `extra_budget` and evict nothing.
@@ -701,7 +701,7 @@ impl<'g> VkBackend<'g> {
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
-        if let Some(Ok(s)) = self.sanitizer.as_mut() {
+        if let Some(Ok(s)) = self.sanitizer.as_mut().filter(|_| done) {
             s.reset();
         }
         free_staging(gpu, staging);
@@ -1011,8 +1011,19 @@ impl<'g> VkBackend<'g> {
         }
     }
 
-    /// Device-local memory for an image, None when the device has none or the images would
-    /// pass `budget` bytes.
+    pub(super) fn scratch_bytes(&self) -> u64 {
+        self.sanitizer
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .map_or(0, |s| s.bytes())
+    }
+
+    pub(super) fn scratch_budget(&self) -> u64 {
+        self.hard_budget.saturating_sub(self.image_live)
+    }
+
+    /// Device-local memory for an image, None when the device has none or images and scratch
+    /// would pass `budget` bytes.
     fn allocate_image_memory(
         &mut self,
         d: &Device,
@@ -1020,7 +1031,12 @@ impl<'g> VkBackend<'g> {
         budget: u64,
     ) -> Option<ImageMem> {
         let _t = super::profile::exec_timer(super::profile::Exec::AllocNs);
-        if self.image_live.saturating_add(req.size) > budget {
+        if self
+            .image_live
+            .saturating_add(self.scratch_bytes())
+            .saturating_add(req.size)
+            > budget
+        {
             return None;
         }
         let Some(ty) = self

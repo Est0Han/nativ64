@@ -1310,14 +1310,14 @@ impl<'g> VkBackend<'g> {
             .sum()
     }
 
-    /// Frees the least recently used host images that this submission does not read until the
-    /// images fit the device's budget (`Gpu::image_budget`).
+    /// Frees the least recently used host images that this submission does not read until
+    /// images and pooled indirect scratch fit the budget (`Gpu::image_budget`).
     fn trim(&mut self) {
         #[cfg(test)]
         let budget = self.trim_budget.unwrap_or_else(|| self.gpu.image_budget());
         #[cfg(not(test))]
         let budget = self.gpu.image_budget();
-        let mut live = self.image_bytes();
+        let mut live = self.image_bytes().saturating_add(self.scratch_bytes());
         if live <= budget {
             return;
         }

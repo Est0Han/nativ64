@@ -2,7 +2,7 @@
 //! dispatch argument runs as the matching Vulkan indirect call over the title's argument buffer
 //! (`vkCmdDraw(Indexed)Indirect(Count)`, `vkCmdDispatchIndirect`,
 //! `vkCmdDrawMeshTasksIndirect(Count)EXT`). A GPU compute pass copies and sanitizes records
-//! into submission-local scratch first; `NATIV64_INDIRECT_RAW=1` bypasses it for A/B runs.
+//! into pooled scratch first; `NATIV64_INDIRECT_RAW=1` bypasses it for A/B runs.
 //! Sanitizer setup/allocation refusals fall back to the original records.
 //! The buffers are translated (`GpuMemory::translate`), never read on the CPU by this pass.
 //! D3D12 argument records
@@ -87,6 +87,25 @@ pub(super) struct Indirect {
     /// The records run (all of them without a count buffer, at most this many with one).
     pub max: u32,
     pub count: Option<(vk::Buffer, u64)>,
+}
+
+/// Counted draws keep their single GPU count. Uncounted draws split at the device limit
+/// (or at one record without multiDrawIndirect), including raw sanitizer fallbacks.
+fn draw_calls(i: Indirect, multi: bool, limit: u32) -> impl Iterator<Item = (u64, u32)> {
+    let chunk = if i.count.is_some() {
+        i.max
+    } else if multi {
+        limit
+    } else {
+        1
+    }
+    .max(1);
+    (0..i.max).step_by(chunk as usize).map(move |k| {
+        (
+            i.offset + u64::from(k) * u64::from(i.stride),
+            chunk.min(i.max - k),
+        )
+    })
 }
 
 /// The kind a signature's arguments run as, given its record stride.
@@ -286,14 +305,11 @@ impl VkBackend<'_> {
         i: Indirect,
         index: Option<(vk::Buffer, u64, vk::IndexType)>,
     ) {
-        // Without `multiDrawIndirect` a call runs at most one record.
-        let calls = if self.gpu.caps.multi_draw_indirect || i.count.is_some() {
-            vec![(i.offset, i.max)]
-        } else {
-            (0..u64::from(i.max))
-                .map(|k| (i.offset + k * u64::from(i.stride), 1))
-                .collect()
-        };
+        let calls = draw_calls(
+            i,
+            self.gpu.caps.multi_draw_indirect,
+            self.gpu.caps.max_draw_indirect_count,
+        );
         // SAFETY: `cb` is recording inside the rendering instance with the pipeline and state
         // bound; the buffers are live title memory imports.
         unsafe {
@@ -346,6 +362,7 @@ impl VkBackend<'_> {
         // The sanitizer's first global barrier also closes the attachment dependencies;
         // ending rendering here must not insert a redundant third barrier.
         let closed = self.close_rendering(d, cb);
+        let budget = self.scratch_budget();
         let result: Result<Indirect, String> = (|| {
             let s = self
                 .sanitizer
@@ -353,6 +370,7 @@ impl VkBackend<'_> {
             let s = s
                 .as_mut()
                 .map_err(|why| format!("no indirect sanitizer: {why}"))?;
+            s.budget = budget;
             let sanitized = s.record(cb, i, elements, task)?;
             self.stats.indirect_sanitized += u64::from(i.max);
             self.stats.indirect_scratch_peak = self.stats.indirect_scratch_peak.max(s.bytes());
@@ -491,5 +509,32 @@ pub(super) mod tests {
         assert_eq!(span(Kind::Draw, 16, 1), 16);
         assert_eq!(span(Kind::DrawIndexed, 32, 3), 64 + 20);
         assert_eq!(span(Kind::Mesh, 12, 0), 12);
+    }
+
+    #[test]
+    fn raw_draw_calls_split_at_the_device_limit_and_advance_padded_records() {
+        let mut i = Indirect {
+            kind: Kind::DrawIndexed,
+            address: 0,
+            device_address: 0,
+            count_address: 0,
+            buffer: vk::Buffer::null(),
+            offset: 12,
+            stride: 32,
+            max: 5,
+            count: None,
+        };
+        assert_eq!(
+            draw_calls(i, true, 2).collect::<Vec<_>>(),
+            [(12, 2), (76, 2), (140, 1)]
+        );
+        assert_eq!(
+            draw_calls(i, false, 2).collect::<Vec<_>>(),
+            [(12, 1), (44, 1), (76, 1), (108, 1), (140, 1)]
+        );
+        i.count = Some((vk::Buffer::null(), 0));
+        assert_eq!(draw_calls(i, true, 2).collect::<Vec<_>>(), [(12, 5)]);
+        i.max = 0;
+        assert_eq!(draw_calls(i, true, 2).count(), 0);
     }
 }

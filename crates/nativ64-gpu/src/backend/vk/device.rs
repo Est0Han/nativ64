@@ -138,6 +138,8 @@ pub(super) struct Caps {
     pub shared_int64: bool,
     /// `multiDrawIndirect`: one indirect call runs several records (else one call each).
     pub multi_draw_indirect: bool,
+    /// Maximum records in one Vulkan indirect draw call.
+    pub max_draw_indirect_count: u32,
     /// `drawIndirectCount` (core 1.2): indirect draws whose count a buffer holds.
     pub draw_indirect_count: bool,
     pub compute_derivatives: Option<crate::shader::spirv::ComputeDerivatives>,
@@ -370,6 +372,7 @@ impl Gpu {
                     image_int64: false,
                     shared_int64: have.f12.shader_shared_int64_atomics != 0,
                     multi_draw_indirect: have.core.multi_draw_indirect != 0,
+                    max_draw_indirect_count: limits.max_draw_indirect_count,
                     draw_indirect_count: have.f12.draw_indirect_count != 0,
                     compute_derivatives: None,
                 };
@@ -733,7 +736,7 @@ impl Gpu {
         s.as_ref().map(|s| (s.pool, s.cb, s.fence))
     }
 
-    /// How many bytes of images the textures may fill: `IMAGE_BUDGET`, or what
+    /// How many bytes images and indirect scratch may fill: `IMAGE_BUDGET`, or what
     /// `NATIV64_VRAM_BUDGET=<MiB>` says, never more than `device_budget`.
     pub(super) fn image_budget(&self) -> u64 {
         static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -742,7 +745,7 @@ impl Gpu {
         asked.unwrap_or(IMAGE_BUDGET).min(self.device_budget())
     }
 
-    /// How many bytes of images the device can hold: 80% of the device-local heap budget
+    /// How many bytes images and indirect scratch may hold: 80% of the device-local heap budget
     /// `VK_EXT_memory_budget` reports when the device has it, else 60% of the largest
     /// device-local heap.
     pub(super) fn device_budget(&self) -> u64 {

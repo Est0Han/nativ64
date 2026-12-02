@@ -1,5 +1,6 @@
 //! GPU-only copy and sanitization before an indirect call. Scratch is an arena of device
-//! local buffers, never mapped, grown on demand and freed after the submission wait.
+//! local buffers, never mapped, grown on demand and reused after the submission fence.
+//! Live allocations, including Vulkan padding, are capped at 64 MiB and share the image budget.
 
 use super::indirect::{Indirect, Kind};
 use super::{Gpu, VkError};
@@ -7,6 +8,7 @@ use crate::shader::spirv::indirect::{indirect_sanitize_cs, Shape, GROUP, PUSH_BY
 use ash::vk;
 
 const SCRATCH_BLOCK: u64 = 1 << 20;
+const SCRATCH_CAP: u64 = 64 << 20;
 
 struct Block<'g> {
     gpu: &'g Gpu,
@@ -24,8 +26,8 @@ pub(super) struct Sanitizer<'g> {
     pipelines: [vk::Pipeline; 3],
     limits: vk::PhysicalDeviceLimits,
     blocks: Vec<Block<'g>>,
-    #[cfg(test)]
-    allocation_limit: u64,
+    /// Total scratch allowance after subtracting live images from the device budget.
+    pub(super) budget: u64,
 }
 
 impl<'g> Sanitizer<'g> {
@@ -48,8 +50,7 @@ impl<'g> Sanitizer<'g> {
                 pipelines: [vk::Pipeline::null(); 3],
                 limits: gpu.instance.get_physical_device_properties(gpu.phys).limits,
                 blocks: Vec::new(),
-                #[cfg(test)]
-                allocation_limit: u64::MAX,
+                budget: gpu.device_budget(),
             };
             for (i, shape) in [Shape::Draw, Shape::Indexed, Shape::Groups]
                 .into_iter()
@@ -91,7 +92,9 @@ impl<'g> Sanitizer<'g> {
 
     /// Called only after the submission wait: no two outstanding executions share bytes.
     pub fn reset(&mut self) {
-        self.blocks.clear();
+        for b in &mut self.blocks {
+            b.used = 0;
+        }
     }
 
     fn reserve(&mut self, size: u64) -> Result<(vk::Buffer, u64, u64), String> {
@@ -100,11 +103,11 @@ impl<'g> Sanitizer<'g> {
             Some(i) => i,
             None => {
                 let size = size.max(SCRATCH_BLOCK);
-                #[cfg(test)]
-                if size > self.allocation_limit.saturating_sub(self.bytes()) {
-                    return Err("injected indirect scratch allocation limit".into());
+                let remaining = SCRATCH_CAP.min(self.budget).saturating_sub(self.bytes());
+                if size > remaining {
+                    return Err("indirect scratch cap or device budget exhausted".into());
                 }
-                let block = Block::new(self.gpu, size).map_err(|e| e.to_string())?;
+                let block = Block::new(self.gpu, size, remaining).map_err(|e| e.to_string())?;
                 self.blocks.push(block);
                 self.blocks.len() - 1
             }
@@ -217,7 +220,7 @@ impl<'g> Sanitizer<'g> {
 }
 
 impl<'g> Block<'g> {
-    fn new(gpu: &'g Gpu, size: u64) -> Result<Self, VkError> {
+    fn new(gpu: &'g Gpu, size: u64, remaining: u64) -> Result<Self, VkError> {
         let d = &gpu.device;
         // SAFETY: objects of this device, cleaned up on every error and in the owner's Drop.
         unsafe {
@@ -237,6 +240,13 @@ impl<'g> Block<'g> {
                 )
                 .map_err(|e| VkError::Vk("vkCreateBuffer", e))?;
             let req = d.get_buffer_memory_requirements(buffer);
+            if req.size > remaining {
+                d.destroy_buffer(buffer, None);
+                return Err(VkError::Vk(
+                    "indirect scratch allocation exceeds budget",
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                ));
+            }
             let ty = gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
             let Some(ty) = ty else {
                 d.destroy_buffer(buffer, None);
@@ -425,9 +435,12 @@ mod tests {
             assert_eq!(&actual, want, "job {job}");
         }
         assert!(s.bytes() >= SCRATCH_BLOCK);
+        let bytes = s.bytes();
+        let buffer = s.blocks[0].buffer;
         s.reset();
-        assert_eq!(s.bytes(), 0, "scratch is retired after the submission wait");
-        assert_eq!(s.reserve(64).unwrap().1, 0);
+        assert_eq!(s.bytes(), bytes, "scratch survives the submission wait");
+        let reused = s.reserve(64).unwrap();
+        assert_eq!((reused.0, reused.1), (buffer, 0));
     }
 
     #[test]
@@ -492,8 +505,74 @@ mod tests {
         assert_eq!(actual, [1, 3, 1, 1 << 25, 70000].repeat(2));
         assert!(s.bytes() > 16 << 20);
         assert_eq!(s.blocks.len(), 2);
+        let bytes = s.bytes();
         s.reset();
-        assert_eq!(s.bytes(), 0);
+        assert_eq!(s.bytes(), bytes);
+    }
+
+    #[test]
+    fn scratch_pool_reuses_fenced_blocks_and_stops_at_64_mib() {
+        let Some(g) = gpu_or_skip() else { return };
+        let mut s = Sanitizer::new(&g).unwrap();
+        let mut slices = Vec::new();
+        g.submit_once(|_, _| {
+            slices.push(s.reserve(SCRATCH_BLOCK).unwrap());
+            slices.push(s.reserve(SCRATCH_CAP - SCRATCH_BLOCK).unwrap());
+            assert_eq!(s.bytes(), SCRATCH_CAP);
+            assert!(s.reserve(4).is_err());
+            assert!(s.reserve(SCRATCH_CAP + 4).is_err());
+        })
+        .unwrap();
+        let allocations: Vec<_> = s.blocks.iter().map(|b| b.memory).collect();
+        s.reset();
+        g.submit_once(|_, _| {
+            assert_eq!(s.reserve(SCRATCH_BLOCK).unwrap(), slices[0]);
+            assert_eq!(s.reserve(SCRATCH_CAP - SCRATCH_BLOCK).unwrap(), slices[1]);
+        })
+        .unwrap();
+        assert_eq!(s.bytes(), SCRATCH_CAP);
+        assert_eq!(
+            s.blocks.iter().map(|b| b.memory).collect::<Vec<_>>(),
+            allocations
+        );
+    }
+
+    #[test]
+    fn scratch_and_images_share_the_budget_in_both_allocation_orders() {
+        use super::super::replay::{tests::texture, VkBackend};
+
+        let Some(g) = gpu_or_skip() else { return };
+        let mut b = VkBackend::new(&g);
+        let mut s = Sanitizer::new(&g).unwrap();
+        s.reserve(SCRATCH_BLOCK + 4).unwrap();
+        let bytes = s.bytes();
+        // Check the allocation's actual requirement, including any buffer padding.
+        // SAFETY: this live buffer belongs to the device and is not modified by the query.
+        let req = unsafe { g.device.get_buffer_memory_requirements(s.blocks[0].buffer) };
+        assert_eq!(bytes, req.size);
+        assert!(Block::new(&g, SCRATCH_BLOCK + 4, req.size - 1).is_err());
+        b.sanitizer = Some(Ok(s));
+        b.budget = Some(bytes);
+        g.submit_once(|d, cb| {
+            assert!(b.image(d, cb, texture(16, 8, 28, 1)).is_none());
+            assert_eq!(b.image_live, 0, "scratch leaves no room for an image");
+            b.budget = Some(bytes + SCRATCH_BLOCK);
+            b.tex.submission += 1;
+            assert!(b.image(d, cb, texture(16, 8, 28, 1)).is_some());
+            b.budget = Some(bytes + b.image_live);
+            assert!(b.image(d, cb, texture(16, 8, 28, 1)).is_none());
+        })
+        .unwrap();
+        assert_eq!(b.scratch_budget(), bytes);
+        let s = b.sanitizer.as_mut().unwrap().as_mut().unwrap();
+        s.budget = bytes;
+        assert!(
+            s.reserve(4).is_err(),
+            "images leave no room for another block"
+        );
+        s.reset();
+        assert_eq!(s.bytes(), bytes, "idle blocks remain charged to the budget");
+        assert_eq!(s.reserve(SCRATCH_BLOCK + 4).unwrap().1, 0);
     }
 
     #[test]
@@ -507,22 +586,25 @@ mod tests {
 
         let _changes = super::super::tests::gpu_changes_lock();
         let Some(g) = gpu_or_skip() else { return };
-        for refusal in ["scratch full", "unsupported", "setup"] {
+        for refusal in ["scratch cap", "device budget", "unsupported", "setup"] {
             let mut b = VkBackend::new(&g);
             b.sanitizer = Some(if refusal == "setup" {
                 Err("injected sanitizer setup failure".into())
             } else {
                 let mut s = Sanitizer::new(&g).unwrap();
-                if refusal == "scratch full" {
-                    s.allocation_limit = SCRATCH_BLOCK;
-                    s.reserve(SCRATCH_BLOCK).unwrap();
-                } else {
+                if refusal == "scratch cap" {
+                    s.reserve(SCRATCH_CAP).unwrap();
+                } else if refusal == "unsupported" {
                     s.limits.max_compute_work_group_count[0] = 0;
                 }
                 Ok(s)
             });
             let target = texture(16, 8, 28, 1);
             let handle = rtv(target);
+            if refusal == "device budget" {
+                b.execute(&[clear(handle, [0.0, 0.0, 1.0, 1.0])]);
+                b.budget = Some(b.image_live);
+            }
             let pipe = pipeline(
                 stage::draw_vs_pulling_from_a_root_buffer(),
                 stage::draw_ps_writing_root_constants(),
@@ -566,13 +648,20 @@ mod tests {
                 assert_eq!(pixel(&image, x, y), [0, 255, 0, 255], "{refusal}");
             }
             if let Some(Ok(s)) = &b.sanitizer {
-                assert_eq!(s.bytes(), 0);
+                assert_eq!(
+                    s.bytes(),
+                    if refusal == "scratch cap" {
+                        SCRATCH_CAP
+                    } else {
+                        0
+                    }
+                );
             }
         }
     }
 
     #[test]
-    fn sanitized_draws_loop_without_multi_draw_indirect() {
+    fn draws_advance_records_without_mdi_and_on_raw_limit_fallback() {
         use super::super::draw::tests::*;
         use super::super::indirect::tests::{arguments, signature};
         use super::super::replay::tests::{rtv, texture};
@@ -582,42 +671,72 @@ mod tests {
 
         let _changes = super::super::tests::gpu_changes_lock();
         let Some(mut g) = gpu_or_skip() else { return };
-        g.caps.multi_draw_indirect = false;
-        let mut b = VkBackend::new(&g);
-        let mut s = Sanitizer::new(&g).unwrap();
-        s.limits.max_draw_indirect_count = 1;
-        b.sanitizer = Some(Ok(s));
-        let target = texture(16, 8, 28, 1);
-        let handle = rtv(target);
-        let pipe = pipeline(
-            stage::draw_vs_pulling_from_a_root_buffer(),
-            stage::draw_ps_writing_root_constants(),
-            None,
-        );
-        let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
-        list.extend(state(pipe, handle));
-        list.extend([
-            Command::RootView {
-                compute: false,
-                slot: 0,
-                view: RootView::Srv,
-                address: title_memory(&floats(&TRIANGLE)),
-            },
-            constants(1, [0.0, 1.0, 0.0, 1.0]),
-            Command::ExecuteIndirect {
-                signature: signature(&[[0, 0, 0, 0]], 16),
-                max: 2,
-                // Only the second record draws, so the loop must advance its offset.
-                arguments: arguments(&[0, 1, 0, 0, 3, 1, 0, 0]),
-                offset: 0,
-                count: 0,
-                count_offset: 0,
-            },
-        ]);
-        b.execute(&[list]);
-        assert_eq!(b.stats.indirect_sanitized, 2);
-        assert_eq!(b.stats.drawn, 1, "{:?}", b.stats);
-        let image = b.read_back(target).unwrap();
-        assert_eq!(pixel(&image, 8, 4), [0, 255, 0, 255]);
+        for multi in [false, true] {
+            g.caps.multi_draw_indirect = multi;
+            g.caps.max_draw_indirect_count = 1;
+            let mut b = VkBackend::new(&g);
+            let mut s = Sanitizer::new(&g).unwrap();
+            s.limits.max_draw_indirect_count = 1;
+            b.sanitizer = Some(Ok(s));
+            let target = texture(16, 8, 28, 1);
+            let handle = rtv(target);
+            let pipe = pipeline(
+                stage::draw_vs_pulling_from_a_root_buffer(),
+                stage::draw_ps_writing_root_constants(),
+                None,
+            );
+            let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+            list.extend(state(pipe, handle));
+            list.extend([
+                Command::RootView {
+                    compute: false,
+                    slot: 0,
+                    view: RootView::Srv,
+                    address: title_memory(&floats(&TRIANGLE)),
+                },
+                constants(1, [0.0, 1.0, 0.0, 1.0]),
+                Command::ExecuteIndirect {
+                    signature: signature(&[[0, 0, 0, 0]], 16),
+                    max: 2,
+                    // Only the second record draws, so the loop must advance its offset.
+                    arguments: arguments(&[0, 1, 0, 0, 3, 1, 0, 0]),
+                    offset: 0,
+                    count: 0,
+                    count_offset: 0,
+                },
+            ]);
+            b.execute(std::slice::from_ref(&list));
+            assert_eq!(b.stats.indirect_sanitized, if multi { 0 } else { 2 });
+            assert_eq!(b.stats.drawn, 1, "{:?}", b.stats);
+            let image = b.read_back(target).unwrap();
+            assert_eq!(pixel(&image, 8, 4), [0, 255, 0, 255]);
+            let allocations: Vec<_> = b
+                .sanitizer
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| b.memory)
+                .collect();
+            b.execute(&[list]);
+            assert_eq!(b.stats.indirect_sanitized, if multi { 0 } else { 4 });
+            assert_eq!(b.stats.drawn, 2);
+            assert_eq!(
+                b.sanitizer
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .map(|b| b.memory)
+                    .collect::<Vec<_>>(),
+                allocations
+            );
+            let image = b.read_back(target).unwrap();
+            assert_eq!(pixel(&image, 8, 4), [0, 255, 0, 255]);
+        }
     }
 }
