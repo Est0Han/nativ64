@@ -1424,21 +1424,27 @@ impl<'a> Tr<'a> {
         self.add64(table, off)
     }
 
+    /// The high dword of a 48-bit address held in the low 16 bits of `word`, sign-extended from
+    /// bit 47 as the hardware does: a driver may place its device addresses in the upper half
+    /// (RADV: `0xffff_8000_0000_0000` and up). Bits above 16 of `word` (a stride) are dropped.
+    fn sext48_hi(&mut self, word: u32) -> u32 {
+        let (tb, tu) = (self.g.t_bool(), self.g.t_u32());
+        let (mask16, fifteen, ones) = (self.g.k(0xffff), self.g.k(15), self.g.k(0xffff_0000));
+        let hi = self.g.op(Op::BitwiseAnd, tu, &[word, mask16]);
+        let neg = self.g.op(Op::ShiftRightLogical, tu, &[hi, fifteen]);
+        let one = self.g.k(1);
+        let neg = self.g.op(Op::IEqual, tb, &[neg, one]);
+        let ext = self.g.op(Op::BitwiseOr, tu, &[hi, ones]);
+        self.g.op(Op::Select, tu, &[neg, ext, hi])
+    }
+
     /// A buffer built by the program: its four words are an RDNA2 V# (base in word 0 and
     /// the low 16 bits of word 1, stride in bits 16-29 of word 1, `num_records` in word 2;
     /// a stride scales `num_records`, -1 is unbounded).
     fn built_buf(&mut self, w: [u32; 4]) -> Buf {
         let (tb, tu, t64) = (self.g.t_bool(), self.g.t_u32(), self.t64());
-        let (mask16, sixteen, mask14) = (self.g.k(0xffff), self.g.k(16), self.g.k(0x3fff));
-        let hi = self.g.op(Op::BitwiseAnd, tu, &[w[1], mask16]);
-        // the 48-bit base is sign-extended, as the hardware does: a driver may place its
-        // device addresses in the upper half (RADV: 0xffff_8000_0000_0000 and up)
-        let (fifteen, ones) = (self.g.k(15), self.g.k(0xffff_0000));
-        let neg = self.g.op(Op::ShiftRightLogical, tu, &[hi, fifteen]);
-        let one = self.g.k(1);
-        let neg = self.g.op(Op::IEqual, tb, &[neg, one]);
-        let ext = self.g.op(Op::BitwiseOr, tu, &[hi, ones]);
-        let hi = self.g.op(Op::Select, tu, &[neg, ext, hi]);
+        let (sixteen, mask14) = (self.g.k(16), self.g.k(0x3fff));
+        let hi = self.sext48_hi(w[1]);
         let (lo, hi) = (self.zext(w[0]), self.zext(hi));
         let thirty_two = self.g.k(32);
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);
@@ -2094,6 +2100,7 @@ impl<'a> Tr<'a> {
         }
         // a raw load from an address the program has: a root descriptor or computed
         let (lo, hi) = (self.bits_of(c.srcs[0][0]), self.bits_of(c.srcs[0][1]));
+        let hi = self.sext48_hi(hi);
         let (lo, hi) = (self.zext(lo), self.zext(hi));
         let t64 = self.t64();
         let thirty_two = self.g.k(32);

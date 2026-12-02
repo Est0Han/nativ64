@@ -470,3 +470,27 @@ fn the_numeric_t_sharp_words_one_to_four_are_the_words_of_the_record() {
         }
     }
 }
+
+#[test]
+fn a_raw_scalar_load_sign_extends_its_48_bit_base() {
+    // RADV addresses are canonical upper-half ones (0xffff_8001_...): the pair holds the
+    // 48-bit form (high dword 0x8001), and the load goes to the sign-extended address.
+    // The high dword of the pair is s8 (not a constant, and the low one is no table's).
+    let words = translate_words(&[
+        "s_mov_b32 s2, 0x1000",
+        "s_mov_b32 s3, s8",
+        "s_load_dword s4, s[2:3], 0x0",
+        "v_mov_b32 v4, s4",
+        "exp pos0, v4, v4, v4, v4 done",
+    ]);
+    for (s8, addr) in [
+        (0x8001u32, 0xffff_8001_0000_1000u64),
+        (0x7fff, 0x7fff_0000_1000),
+        // a stride ORed above the 16 bits is not the address's
+        (0x3fff_8001, 0xffff_8001_0000_1000),
+    ] {
+        let mut vm = machine(s8, &[], &[]);
+        vm.mem.insert(addr, 0xbeef_0001);
+        assert_eq!(vm.run(&words)[0], 0xbeef_0001, "{s8:#x}: {addr:#x}");
+    }
+}

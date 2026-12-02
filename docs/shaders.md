@@ -1740,7 +1740,7 @@ it says otherwise.
      address may not be mapped; **shortcut**: a slot the title writes there later reads as
      no view until the table is imported again. **Built** = anything else (words computed by the program from user data or
      constants, e.g. a root SRV address ORed into a V#): decoded at run time as an RDNA2 V#
-     (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29, num_records = w2). S# that
+     (base = w0 | (w1 & 0xffff) << 32, **sign-extended from bit 47** as the hardware does, stride = w1 bits 16-29, num_records = w2; RADV places device addresses from `0xffff_8000_0000_0000`, a root descriptor hands the title the 48-bit form `(address >> 32) & 0xffff` so ORing a stride into word 1 stays a valid V#). S# that
      fold to constants (static samplers written by the code: `s_movk_i32 s0, 0x400`...) are
      **Code**: decoded at translation into a sampler description. A T# that is not Loaded, or
      a non-constant non-loaded S#, is `Unsupported`. A raw `s_load*` whose base is a 64-bit
@@ -1776,7 +1776,7 @@ it says otherwise.
      "the words of a loaded descriptor used as numbers: ..." }`.
    * Buffers: a `Loaded` buffer is `view_table + index * 32` (kind must be 1, else empty;
      size 0xffffffff is unbounded; stride from the record); anything else is `Built`: the four
-     words read at run time as a V# (base = w0 | (w1 & 0xffff) << 32, stride = w1 bits 16-29,
+     words read at run time as a V# (base = w0 | (w1 & 0xffff) << 32 sign-extended from bit 47, stride = w1 bits 16-29,
      size = `num_records` bytes, times the stride when it is not 0; -1 unbounded). Every dword
      read is `OpConvertUToPtr` + `Aligned 4` load under `if (offset + 4k + 4 <= size)`, else 0
      (a `Function` temporary holds the result); a store under the same condition (and the

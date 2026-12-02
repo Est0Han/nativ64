@@ -223,7 +223,8 @@ pub fn fill(
                 )?;
                 user(&mut b, n, a as u32);
                 if count > 1 {
-                    user(&mut b, n + 1, (a >> 32) as u32);
+                    // the 48-bit console form: titles OR a stride into the high half to build a V#
+                    user(&mut b, n + 1, ((a >> 32) & 0xffff) as u32);
                 }
             }
             3 | 5 | 6 => {
@@ -364,6 +365,21 @@ mod tests {
         assert!(e.contains("not set"), "{e}");
         let b = fill(&rows[..2], &args, 0, &mut tr).unwrap();
         assert_eq!(u32_at(&b, 4 * 8), 0);
+    }
+
+    #[test]
+    fn a_root_descriptor_keeps_48_bits_of_an_upper_half_address() {
+        let mut args = RootArgs::default();
+        assert!(args.apply(&Command::RootView {
+            compute: false,
+            slot: 0,
+            view: RootView::Srv,
+            address: 0x1_0000_1000,
+        }));
+        // the device address a RADV import has: titles OR a stride into the high dword
+        let mut tr = |a: u64, _span: u64| Some((a - 0x1_0000_1000 + 0xffff_8001_0000_2000, 0x40));
+        let b = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut tr).unwrap();
+        assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x2000, 0x8001));
     }
 
     #[test]

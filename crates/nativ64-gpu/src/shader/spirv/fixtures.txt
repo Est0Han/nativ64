@@ -1405,6 +1405,11 @@ f7ff85bf	s_cbranch_scc1 -9
 080084bf	s_cbranch_scc0 8
 070084bf	s_cbranch_scc0 7
 
+ff0382be00100000	s_mov_b32 s2, 0x1000
+080383be	s_mov_b32 s3, s8
+010100f4000000fa	s_load_dword s4, s[2:3], 0x0
+0402087e	v_mov_b32 v4, s4
+
 # Fine-gradient / LOD-clamp fixtures: LLVM 23.1.5, gfx1030, wavefrontsize64.
 080f88f001046000	image_sample_d v[4:7], v[1:6], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D
 080f88f0010460c0	image_sample_d v[4:5], v[1:5], s[0:7], s[12:15] dmask:0xf dim:SQ_RSRC_IMG_2D a16 d16
