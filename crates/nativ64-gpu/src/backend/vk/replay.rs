@@ -239,6 +239,10 @@ pub struct ReplayStats {
     pub dispatches: u64,
     /// Compute dispatches recorded into Vulkan (the rest are in `dispatch_skips`, or mesh).
     pub dispatched: u64,
+    /// Candidate records passed through GPU sanitization; actual modifications stay on GPU.
+    pub indirect_sanitized: u64,
+    /// Peak allocated scratch bytes, bounded to 16 MiB, without mapping or readback.
+    pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
     /// Mesh commands seen (also included in `dispatches`), replayed and skipped.
     pub mesh_dispatches: u64,
@@ -319,6 +323,7 @@ pub struct VkBackend<'g> {
     /// The compositor of multi-plane presents: None before the first, Some(None) if it
     /// could not be made.
     pub(super) compositor: Option<Option<super::composite::Compositor>>,
+    pub(super) sanitizer: Option<std::result::Result<super::sanitize::Sanitizer<'g>, String>>,
     /// An image found no room in this round of extras.
     pub(super) extra_full: bool,
     /// The submission in which an image found no room (nothing left to evict): no other image
@@ -539,6 +544,7 @@ impl<'g> VkBackend<'g> {
             hard_budget: u64::MAX,
             extra: false,
             compositor: None,
+            sanitizer: None,
             extra_full: false,
             full_at: None,
             #[cfg(test)]
@@ -695,6 +701,9 @@ impl<'g> VkBackend<'g> {
         self.finish_draw_dump();
         self.pass_map_resolve();
         self.draw.end();
+        if let Some(Ok(s)) = self.sanitizer.as_mut() {
+            s.reset();
+        }
         free_staging(gpu, staging);
         self.tex.ring.end_submission(gpu);
         self.refresh_stats();
@@ -1128,7 +1137,8 @@ impl<'g> VkBackend<'g> {
         format!(
             "nativ64-gpu: frame {}: images {} ({} MiB), placed {} ({} MiB), arena {} KiB, \
              released {}, evictions {}, wanted {}, placed keys {} over {} addresses; \
-             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); {ours}; {absent}; {host}",
+             mesh seen {} replayed {} skipped {} (pipeline {} memory {} target {} state {}); \
+             indirect sanitized {} candidates, scratch peak {} KiB; {ours}; {absent}; {host}",
             self.frames,
             s.images,
             s.image_bytes >> 20,
@@ -1147,6 +1157,8 @@ impl<'g> VkBackend<'g> {
             s.mesh_skips.memory,
             s.mesh_skips.target,
             s.mesh_skips.state,
+            s.indirect_sanitized,
+            s.indirect_scratch_peak >> 10,
         )
     }
 
@@ -2111,6 +2123,7 @@ impl Drop for VkBackend<'_> {
             if let Some(Some(c)) = self.compositor.take() {
                 c.destroy(&self.gpu.device);
             }
+            self.sanitizer.take();
             for (_, t) in std::mem::take(&mut self.images) {
                 if let Some(t) = t {
                     self.destroy(t);

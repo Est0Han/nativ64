@@ -72,7 +72,7 @@ pub(super) struct ListState {
     pub(super) scissor: Option<Rect>,
     pub(super) blend: Option<[f32; 4]>,
     stencil_ref: u32,
-    index: Option<IndexView>,
+    pub(super) index: Option<IndexView>,
     pub(super) vertex: BTreeMap<u32, VertexView>,
     /// The views `OMSetRenderTargets` bound, read when it was recorded.
     targets: Vec<Option<TargetRecord>>,
@@ -505,10 +505,20 @@ pub(super) enum ClearValue {
 impl<'g> VkBackend<'g> {
     /// Ends the open rendering instance, if any.
     pub(super) fn end_rendering(&mut self, d: &Device, cb: vk::CommandBuffer) {
+        if self.close_rendering(d, cb) {
+            global_barrier(d, cb);
+        }
+    }
+
+    /// Ends rendering without a barrier when the caller supplies the dependency (the
+    /// indirect sanitizer's first barrier also covers the attachment writes).
+    pub(super) fn close_rendering(&mut self, d: &Device, cb: vk::CommandBuffer) -> bool {
         if self.draw.open.take().is_some() {
             // SAFETY: `cb` is recording inside a rendering instance.
             unsafe { d.cmd_end_rendering(cb) };
-            global_barrier(d, cb);
+            true
+        } else {
+            false
         }
     }
 

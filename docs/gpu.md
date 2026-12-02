@@ -628,7 +628,8 @@ dispatches wrote is what runs. Draws and mesh dispatches take the ordinary draw 
 with `vkCmdDraw(Indexed)Indirect(Count)` or `vkCmdDrawMeshTasksIndirect(Count)EXT`, one call
 for all records with `multiDrawIndirect` (else one per record); dispatches take the dispatch
 path with one `vkCmdDispatchIndirect` per record, no barrier between records (D3D12 puts
-none), the global barrier after. Rendering stays open across indirect draws. The residency
+none), the global barrier after. Sanitization ends rendering before its compute pass; the
+ordinary draw path reopens rendering and restores its pipeline and bindings. The residency
 scan reads an indirect execution as a draw or dispatch by its signature. Buffers of title
 memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawIndirect` and
 `drawIndirectCount` are enabled when present.
@@ -636,8 +637,59 @@ memory carry `INDIRECT_BUFFER` usage; `drawIndirectFirstInstance`, `multiDrawInd
 Refused (tally `indirect`): signatures with several arguments (root constants or views,
 vertex or index buffer changes), counted dispatches (Vulkan has no counted indirect
 dispatch), counted draws without `drawIndirectCount`, indirect quad lists (the quad index
-buffer is built from the count), argument spans outside their buffer. Group counts are on the
-GPU, so they are not checked against device limits as direct ones are.
+buffer is built from the count), argument spans outside their buffer.
+
+By default, an internal compute pass (`backend/vk/sanitize.rs`,
+`shader/spirv/indirect.rs`, built with the compositor's SPIR-V builder) copies active records
+to tightly packed device-local scratch. It also copies the optional GPU count, clamped to
+`max_count`. Replay never maps scratch or reads back records/counts. One global barrier makes
+earlier GPU writes visible to the sanitizer (and covers attachment dependencies when ending
+rendering); one compute-write to indirect-read barrier makes the copy visible to the indirect
+consumer. The source records and padding stay untouched.
+
+- Dispatch and mesh axes are clamped to the device's `maxComputeWorkGroupCount` and
+  `maxMeshWorkGroupCount`; a pipeline with a task stage uses `maxTaskWorkGroupCount` instead.
+  Mesh totals use the matching `maxMeshWorkGroupTotalCount` / `maxTaskWorkGroupTotalCount`.
+  Vulkan has no total compute group limit: replay uses a conservative `UINT32_MAX` ceiling.
+  X, then Y, then Z are reduced to fit the total. If the **original** nonzero product exceeds
+  `UINT32_MAX`, the entire record is zeroed before any axis clamping can disguise the
+  overflow. A zero axis stays a no-op, even when the other axes would overflow.
+- Indexed draws are zeroed when `first_index + index_count` exceeds the bound index view's
+  element count (view size divided by 2 or 4, passed in push constants). Subtraction checks
+  also reject a wrapped sum. Both draw forms reject counts over 16,777,216 vertices/indices,
+  65,536 instances, or 16,777,216 vertices/indices times instances. Non-indexed vertex ranges
+  and instance ranges must also fit those caps. These defensive budgets are not Vulkan
+  limits; they leave normal batches intact while rejecting obviously corrupt workloads.
+  This does not inspect index values/base vertices or validate accesses through shader
+  pointers; it is not a general buffer-access validator.
+- Scratch uses reusable 1 MiB blocks (larger for a single large execution), at most 16 MiB
+  including Vulkan allocation padding, retained until backend destruction. Slices are unique
+  within a submission and reused only after its fence wait. Allocation failure, arena
+  exhaustion or a maximum draw count above `maxDrawIndirectCount` skips the execution with
+  the existing skip tally; it never falls back to unsanitized arguments.
+
+`NATIV64_INDIRECT_RAW=1` bypasses sanitization for A/B runs. `ReplayStats::indirect_sanitized`
+counts candidate records submitted to the pass (the CPU maximum, including inactive counted
+records), not records modified: determining that number would require readback.
+`indirect_scratch_peak` reports allocated bytes; the existing memory report includes both
+counters, and enabling the sanitizer is logged once per pipeline/kind, without per-frame
+messages. Memory bounds are checked in the allocator and the device test. The test was run
+with validation on llvmpipe (software Vulkan); physical GPU residency and performance have
+not been measured in this sandbox.
+
+Arithmetic tests execute the same expression graph the shader builder emits; `spirv-val`
+checks all three shader variants when installed. The ignored device test
+`backend::vk::sanitize::tests::gpu_written_records_and_counts_match_the_arithmetic` uses GPU
+transfer writes earlier in the same submission, padded strides, multiple executions, zero,
+oversized and partial counts, overflow and out-of-range records, and scratch reuse. Only
+this test copies scratch back for assertions. Run it on a device with:
+
+```bash
+NATIV64_VK_VALIDATION=1 cargo test -p nativ64-gpu -j 4 \
+  gpu_written_records_and_counts_match_the_arithmetic -- --ignored --nocapture
+```
+
+The device count limits follow the [Vulkan limits specification](https://docs.vulkan.org/spec/latest/chapters/limits.html).
 `NATIV64_INDIRECT_SKIP=<kinds>` (comma-separated `Draw`, `DrawIndexed`, `Dispatch`, `Mesh`)
 skips those kinds, to tell which one a behaviour depends on. `NATIV64_INDIRECT_PIPES=<hashes>`
 logs each indirect dispatch pipeline with its first record's group counts as the CPU sees them

@@ -38,6 +38,7 @@ mod residency;
 mod rgb9e5;
 mod rootblock;
 mod sampler;
+mod sanitize;
 pub(crate) mod skiptally;
 mod staging;
 pub(crate) mod subgroup;
