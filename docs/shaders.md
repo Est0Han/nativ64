@@ -1089,8 +1089,10 @@ by the ordinary `p2` passthrough. There are two representations:
   is then omitted; this path needs no barycentric device extension.
 - Otherwise the attribute uses `PerVertexKHR` `Input` arrays of three vec4s at the **same
   linked locations**. Entry i/j come from components 1/2 of `BaryCoordKHR` or
-  `BaryCoordNoPerspKHR`; centroid/sample groups use `InterpolateAtCentroid` /
-  `InterpolateAtSample` on the single built-in of each kind. Ordinary supported ALU,
+  `BaryCoordNoPerspKHR`; each used built-in has an input variable for its
+  center/centroid/sample mode, with `Centroid` or `Sample` decorations where required. Entry weights
+  reaching interpolation through mixed phis stay live on predecessors that skip
+  the coordinate write; an undefined incoming coordinate is refused. Ordinary supported ALU,
   copies, selections, implicit accumulators and derivatives keep their original computation. p1 emits
   `fma(i, P1-P0, P0)` and p2 emits `fma(j, P2-P0, partial)`, preserving the partial result
   across instructions. Delta subtractions carry `NoContraction`. Thus different offsets
@@ -1116,12 +1118,19 @@ SSA values, interpolation source/clamp/output modifiers, unsupported ALU, and th
 three-dword pull-model entry group are refused with specific reasons; the latter's
 reciprocal-weight representation is not inferred from ordinary i/j. Computed reads of flat
 or raw-half attributes remain refused because their native parameter deltas are not proven.
-Sample-coordinate queries additionally require the enabled `sampleRateShading` feature.
+Sample-coordinate inputs additionally require the enabled `sampleRateShading` feature.
+Multiple evaluation modes of the same built-in are refused: Vulkan
+`VUID-StandaloneSpirv-OpEntryPoint-09658` forbids duplicate `BuiltIn` inputs even
+with different qualifiers. Different modes of the two distinct built-ins may coexist.
+No interpolation function is applied to a barycentric built-in.
 
 Sources: [KHR barycentric SPIR-V extension](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_fragment_shader_barycentric.html),
+[KHR barycentric interpolation qualifiers](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_fragment_shader_barycentric.html),
+[Vulkan built-in interface rules](https://docs.vulkan.org/spec/latest/appendices/spirvenv.html#VUID-StandaloneSpirv-OpEntryPoint-09658),
 [GLSL interpolation instructions](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html),
 and the RDNA2 ISA listed above. Tests use synthetic LLVM `gfx1030` fixtures, translation plus
-`spirv-val`, and CPU execution of emitted SPIR-V for both passes and half packing. The
+`spirv-val`, and CPU execution of emitted SPIR-V for both passes, half packing, and
+both lane outcomes of conditional coordinate writes. The
 destination-half selector also reuses the existing gfx1013 fixture encoding. No private
 corpus remeasurement or GPU rendering validation was done for this change; the 163-refusal
 figure elsewhere is the earlier snapshot, not a count of shaders fixed here.

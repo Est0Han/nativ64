@@ -398,6 +398,21 @@ impl Tr<'_> {
             a.offsets.clear();
             a.skipped.clear();
         }
+        // A mixed phi has no single entry root. Its incoming entry weights must
+        // still be materialized, including loop edges whose producers preserve
+        // another mixed phi rather than reading the entry register directly.
+        for phi in self.f.blocks.iter().flat_map(|b| &b.phis) {
+            for (_, s) in &phi.args {
+                if let Some(n) = self.bary_root(*s) {
+                    if !allowed.contains(&phi.dst) {
+                        return unsupported(
+                            "barycentric coordinates used outside an interpolation dependency",
+                        );
+                    }
+                    a.live.insert(n);
+                }
+            }
+        }
         for i in self.f.blocks.iter().flat_map(|b| &b.insts) {
             if i.dsts.first().is_some_and(|(_, v)| a.skipped.contains(v)) {
                 continue;
@@ -464,22 +479,39 @@ impl Tr<'_> {
         } else {
             BuiltIn::BaryCoordKHR
         };
-        let var = self.builtin_in(builtin, v3);
-        let all = if centroid {
-            self.g.m.capability(Capability::InterpolationFunction);
-            self.g.ext(v3, GL::InterpolateAtCentroid, &[var])
-        } else if sample {
+        if sample {
             if !self.host.sample_rate_shading {
                 return unsupported("sample barycentric coordinates require sampleRateShading");
             }
-            self.g.m.capability(Capability::InterpolationFunction);
             self.g.m.capability(Capability::SampleRateShading);
-            let tu = self.g.t_u32();
-            let id = self.load_builtin(BuiltIn::SampleId, tu);
-            self.g.ext(v3, GL::InterpolateAtSample, &[var, id])
+        }
+        // Interpolation qualifiers belong to separate input variables, so each
+        // evaluation mode has its own weights without querying a built-in pointer.
+        let mode = (linear, centroid, sample);
+        // Vulkan VUID-StandaloneSpirv-OpEntryPoint-09658 forbids repeating a
+        // BuiltIn in the input interface, even with different qualifiers.
+        if self
+            .st()
+            .bary_inputs
+            .keys()
+            .any(|&m| m.0 == linear && m != mode)
+        {
+            return unsupported("multiple barycentric evaluation modes for one built-in");
+        }
+        let var = if let Some(&v) = self.st().bary_inputs.get(&mode) {
+            v
         } else {
-            self.g.load(v3, var)
+            let v = self.global(StorageClass::Input, v3);
+            self.g.m.decorate(v, Decoration::BuiltIn, &[builtin as u32]);
+            if centroid {
+                self.g.m.decorate(v, Decoration::Centroid, &[]);
+            } else if sample {
+                self.g.m.decorate(v, Decoration::Sample, &[]);
+            }
+            self.st().bary_inputs.insert(mode, v);
+            v
         };
+        let all = self.g.load(v3, var);
         // KHR weights are (P0, P1, P2); RDNA i/j multiply the P10/P20 deltas.
         let value = self
             .g

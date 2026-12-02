@@ -1580,3 +1580,17 @@ f10e0856	v_fmac_f32 v4, -0.5, v7
 ff0c0a560000803e	v_fmac_f32 v5, 0.25, v6
 f10e0a56	v_fmac_f32 v5, -0.5, v7
 0015087e	v_cvt_f16_f32 v4, v0
+80088a7d	v_cmp_ne_u32 vcc_lo, 0, v4
+6a3c80be	s_and_saveexec_b32 s0, vcc_lo
+7e007e88	s_or_b32 exec_lo, exec_lo, s0
+f0020a7e	v_mov_b32 v5, 0.5
+020010c8	v_interp_p1_f32 v4, v2, attr0.x
+050010c8	v_interp_p1_f32 v4, v5, attr0.x
+030011c8	v_interp_p2_f32 v4, v3, attr0.x
+0f0800f804040404	exp mrt0, v4, v4, v4, v4 done
+04010806	v_add_f32 v4, v4, v0
+05030a06	v_add_f32 v5, v5, v1
+04050806	v_add_f32 v4, v4, v2
+05070a06	v_add_f32 v5, v5, v3
+02810280	s_add_u32 s2, s2, 1
+02820abf	s_cmp_lt_u32 s2, 2

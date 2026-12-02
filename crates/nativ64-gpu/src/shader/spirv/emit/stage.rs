@@ -45,6 +45,7 @@ pub(super) struct Stage<'a> {
     mask_out: Option<u32>,
     interps: BTreeMap<u32, (Mode, u32)>,
     bary: bary::Analysis,
+    bary_inputs: BTreeMap<(bool, bool, bool), u32>,
     per_vertex: BTreeMap<u32, u32>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
@@ -67,6 +68,7 @@ impl<'a> Stage<'a> {
             mask_out: None,
             interps: BTreeMap::new(),
             bary: bary::Analysis::default(),
+            bary_inputs: BTreeMap::new(),
             per_vertex: BTreeMap::new(),
             res: Res::new(analysis),
             mesh: MeshState::default(),

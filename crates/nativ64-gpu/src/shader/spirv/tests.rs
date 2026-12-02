@@ -4267,7 +4267,7 @@ pub(crate) mod stage {
         }
     }
 
-    /// Execute the emitted, straight-line stage in lockstep with a reference rasterizer.
+    /// Execute one lane of the emitted stage, including its conditional control flow.
     /// This deliberately interprets SPIR-V, rather than repeating the emitter's half path.
     fn execute_half_stage(w: &[u32], inputs: &BTreeMap<u32, Vec<u32>>) -> BTreeMap<u32, Vec<u32>> {
         use super::super::alu::{f16_to_f32, f32_to_f16_rte};
@@ -4410,13 +4410,19 @@ pub(crate) mod stage {
                     };
                     values.insert(o[1], vec![x.to_bits()]);
                 }
-                164 | 165 | 167 | 169 | 170 | 171 | 194 | 196 | 197 | 199 => {
+                168 => {
+                    values.insert(o[1], vec![u32::from(scalar(o[2]) == 0)]);
+                }
+                128 | 164 | 165 | 166 | 167 | 169 | 170 | 171 | 176 | 194 | 196 | 197 | 199 => {
                     let a = scalar(o[2]);
                     let b = scalar(o[3]);
                     let x = match *op {
+                        128 => a.wrapping_add(b),
                         164 | 170 => u32::from(a == b),
                         165 | 171 => u32::from(a != b),
+                        166 => u32::from(a != 0 || b != 0),
                         167 => u32::from(a != 0 && b != 0),
+                        176 => u32::from(a < b),
                         169 => {
                             if a != 0 {
                                 b
@@ -4442,7 +4448,7 @@ pub(crate) mod stage {
                 }
                 253 => break,
                 // Declarations, function header, labels and structured merge annotations.
-                3..=11 | 14..=33 | 54 | 56 | 71 | 72 | 247 | 248 => {}
+                3..=11 | 14..=33 | 54 | 56 | 71 | 72 | 246..=248 => {}
                 _ => panic!("unhandled SPIR-V instruction {op}: {o:?}"),
             }
             pc += 1;

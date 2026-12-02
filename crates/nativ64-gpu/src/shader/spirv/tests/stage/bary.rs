@@ -63,9 +63,11 @@ fn capability(w: &[u32], c: Capability) -> bool {
 }
 
 fn missing(ps: &ParsedShader) {
+    let result = on(ps, None, false);
     assert!(
-        matches!(on(ps, None, false), Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
-        if u.op == "computed interpolation requires fragmentShaderBarycentric (VK_KHR_fragment_shader_barycentric)")
+        matches!(&result, Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+        if u.op == "computed interpolation requires fragmentShaderBarycentric (VK_KHR_fragment_shader_barycentric)"),
+        "{result:?}"
     );
 }
 
@@ -206,6 +208,131 @@ fn bary_general_coordinates_execute_both_passes_in_order() {
 }
 
 #[test]
+fn bary_mixed_entry_phis_keep_weights_on_lanes_that_skip_the_write() {
+    for flow in 0..3 {
+        let explicit_branch = flow != 0;
+        for overwrite_j in [false, true] {
+            let mut lines = Vec::new();
+            if flow == 2 {
+                lines.extend(["s_mov_b32 s2, 0", "s_add_u32 s2, s2, 1"]);
+            }
+            lines.extend([
+                "v_cmp_ne_u32 vcc_lo, 0, v4",
+                "s_and_saveexec_b32 s0, vcc_lo",
+            ]);
+            if explicit_branch {
+                lines.push("s_cbranch_execz 1");
+            }
+            lines.extend([
+                if overwrite_j {
+                    "v_mov_b32 v3, 0.5"
+                } else {
+                    "v_mov_b32 v2, 0.5"
+                },
+                "s_or_b32 exec_lo, exec_lo, s0",
+            ]);
+            if flow == 2 {
+                lines.extend(["s_cmp_lt_u32 s2, 2", "s_cbranch_scc1 -8"]);
+            }
+            lines.extend([
+                "v_interp_p1_f32 v4, v2, attr0.x",
+                "v_interp_p2_f32 v4, v3, attr0.x",
+                "exp mrt0, v4, v4, v4, v4 done",
+            ]);
+            // Perspective center in v0/v1, linear center in v2/v3, front face in v4.
+            let ps = pixel_attr(0x1022, &lines, 0, |p| put32(p, PS_AT + 0x14, 0x20));
+            // In the loop, the old destination is itself a mixed phi: no instruction
+            // operand alone identifies the entry weight on the zero-write lanes.
+            missing(&ps);
+            let w = on(&ps, None, true).unwrap();
+            assert_eq!(ext(&w, GL::Fma), 2);
+            if explicit_branch {
+                assert!(insts(&w)
+                    .iter()
+                    .any(|(op, _)| *op == Op::BranchConditional as u32));
+            }
+            for lane in 0..4 {
+                let writes = lane % 2 == 0;
+                let i = 0.125 * (lane + 1) as f32;
+                let j = 0.0625 * (lane + 1) as f32;
+                let inputs = [
+                    (
+                        0,
+                        [2.0f32, 8.0, -4.0]
+                            .into_iter()
+                            .flat_map(|x| [x.to_bits(); 4])
+                            .collect(),
+                    ),
+                    (
+                        0x8000_0000 | spirv::BuiltIn::BaryCoordNoPerspKHR as u32,
+                        vec![(1.0 - i - j).to_bits(), i.to_bits(), j.to_bits()],
+                    ),
+                    (
+                        0x8000_0000 | spirv::BuiltIn::FrontFacing as u32,
+                        vec![u32::from(writes)],
+                    ),
+                ]
+                .into_iter()
+                .collect();
+                let out = execute_half_stage(&w, &inputs);
+                let i = if writes && !overwrite_j { 0.5 } else { i };
+                let j = if writes && overwrite_j { 0.5 } else { j };
+                let expected = (-6.0f32).mul_add(j, 6.0f32.mul_add(i, 2.0));
+                assert_eq!(out[&0], vec![expected.to_bits(); 4], "lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bary_phi_with_an_undefined_entry_coordinate_is_refused() {
+    let ps = pixel_attr(
+        0x1022,
+        &[
+            "v_cmp_ne_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_mov_b32 v5, 0.5",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "v_interp_p1_f32 v4, v5, attr0.x",
+            "v_interp_p2_f32 v4, v3, attr0.x",
+            "exp mrt0, v4, v4, v4, v4 done",
+        ],
+        0,
+        |p| put32(p, PS_AT + 0x14, 0x20),
+    );
+    assert!(
+        matches!(on(&ps, None, true), Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+        if u.op == "computed interpolation depends on an undefined SSA value")
+    );
+}
+
+#[test]
+fn bary_phi_observed_outside_interpolation_is_refused() {
+    let ps = pixel_attr(
+        0x1022,
+        &[
+            "s_mov_b32 s2, 0",
+            "s_add_u32 s2, s2, 1",
+            "v_cmp_ne_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+            "s_cbranch_execz 1",
+            "v_mov_b32 v2, 0.5",
+            "s_or_b32 exec_lo, exec_lo, s0",
+            "s_cmp_lt_u32 s2, 2",
+            "s_cbranch_scc1 -8",
+            PAIR[2],
+        ],
+        0,
+        |p| put32(p, PS_AT + 0x14, 0x20),
+    );
+    assert!(
+        matches!(on(&ps, None, true), Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+        if u.op == "barycentric coordinates used outside an interpolation dependency")
+    );
+}
+
+#[test]
 fn bary_accumulators_read_the_original_entry_weight() {
     let ps = pixel(
         2,
@@ -325,26 +452,82 @@ fn bary_half_partial_sums_use_the_explicit_addend_and_keep_the_other_half() {
 }
 
 #[test]
-fn bary_centroid_and_sample_choices_share_one_builtin() {
-    for spi in [0x6, 0x3, 0x60, 0x30] {
-        let lines = [
-            "v_cndmask_b32_e64 v4, v0, v2, s8",
-            "v_cndmask_b32_e64 v5, v1, v3, s8",
-            PAIR[0],
-            PAIR[1],
-            PAIR[2],
-        ];
+fn bary_modes_load_decorated_inputs() {
+    for spi in [0x1u32, 0x2, 0x4, 0x10, 0x20, 0x40, 0x42, 0x21, 0x14] {
+        let mut lines = if spi.count_ones() == 1 {
+            vec!["v_add_f32 v4, 0.25, v0", "v_mul_f32 v5, 0.5, v1"]
+        } else {
+            vec![
+                "v_cndmask_b32_e64 v4, v0, v2, s8",
+                "v_cndmask_b32_e64 v5, v1, v3, s8",
+            ]
+        };
+        lines.extend(PAIR);
         let ps = pixel(spi, &lines);
         missing(&ps);
         let w = on(&ps, None, true).unwrap();
-        let builtin = if spi >= 0x10 {
-            spirv::BuiltIn::BaryCoordNoPerspKHR
-        } else {
-            spirv::BuiltIn::BaryCoordKHR
-        };
-        assert_eq!(count(&w, BUILT_IN, &[builtin as u32]), 1);
-        assert_eq!(ext(&w, GL::InterpolateAtCentroid) > 0, spi & 0x44 != 0);
-        assert_eq!(ext(&w, GL::InterpolateAtSample) > 0, spi & 0x11 != 0);
+        let decos = decorations(&w);
+        for (mask, builtin) in [
+            (7, spirv::BuiltIn::BaryCoordKHR),
+            (0x70, spirv::BuiltIn::BaryCoordNoPerspKHR),
+        ] {
+            let vars: Vec<_> = decos
+                .iter()
+                .filter(|(_, d, args)| *d == BUILT_IN && args == &[builtin as u32])
+                .map(|(id, _, _)| *id)
+                .collect();
+            assert_eq!(vars.len(), usize::from(spi & mask != 0));
+            for var in vars {
+                for (mode, bits) in [(Decoration::Centroid, 0x44), (Decoration::Sample, 0x11)] {
+                    assert_eq!(
+                        decos.iter().any(|(v, d, _)| *v == var && *d == mode as u32),
+                        spi & mask & bits != 0
+                    );
+                }
+                assert!(insts(&w).iter().any(|(op, o)| *op == Op::Variable as u32
+                    && o[1] == var
+                    && o[2] == spirv::StorageClass::Input as u32));
+                assert_eq!(
+                    insts(&w)
+                        .iter()
+                        .filter(|(op, o)| *op == Op::Load as u32 && o[2] == var)
+                        .count(),
+                    2
+                );
+            }
+        }
+        assert_eq!(ext(&w, GL::InterpolateAtCentroid), 0);
+        assert_eq!(ext(&w, GL::InterpolateAtSample), 0);
+        assert!(!capability(&w, Capability::InterpolationFunction));
+        assert_eq!(
+            capability(&w, Capability::SampleRateShading),
+            spi & 0x11 != 0
+        );
+        assert_eq!(count(&w, BUILT_IN, &[spirv::BuiltIn::SampleId as u32]), 0);
+    }
+}
+
+#[test]
+fn bary_multiple_modes_of_the_same_builtin_are_refused() {
+    for spi in [0x6u32, 0x3, 0x5, 0x7, 0x60, 0x30, 0x50, 0x70] {
+        let mut lines = vec![
+            "v_cndmask_b32_e64 v4, v0, v2, s8",
+            "v_cndmask_b32_e64 v5, v1, v3, s8",
+        ];
+        if spi.count_ones() == 3 {
+            lines = vec![
+                "v_add_f32 v4, v4, v0",
+                "v_add_f32 v5, v5, v1",
+                "v_add_f32 v4, v4, v2",
+                "v_add_f32 v5, v5, v3",
+            ];
+        }
+        lines.extend(PAIR);
+        let ps = pixel(spi, &lines);
+        assert!(
+            matches!(on(&ps, None, true), Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
+            if u.op == "multiple barycentric evaluation modes for one built-in")
+        );
     }
 }
 
