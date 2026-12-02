@@ -2,7 +2,8 @@
 //! dispatch argument runs as the matching Vulkan indirect call over the title's argument buffer
 //! (`vkCmdDraw(Indexed)Indirect(Count)`, `vkCmdDispatchIndirect`,
 //! `vkCmdDrawMeshTasksIndirect(Count)EXT`). A GPU compute pass copies and sanitizes records
-//! into bounded scratch storage first; `NATIV64_INDIRECT_RAW=1` bypasses it for A/B runs.
+//! into submission-local scratch first; `NATIV64_INDIRECT_RAW=1` bypasses it for A/B runs.
+//! Sanitizer setup/allocation refusals fall back to the original records.
 //! The buffers are translated (`GpuMemory::translate`), never read on the CPU by this pass.
 //! D3D12 argument records
 //! have the Vulkan layouts (draw 16 bytes, indexed draw 20, dispatch and mesh dispatch 12).
@@ -239,7 +240,7 @@ impl VkBackend<'_> {
             Some(i) if skipped_by_env(i.kind) => Err("NATIV64_INDIRECT_SKIP".into()),
             i => Ok(i),
         })
-        .and_then(|i| i.map(|i| self.sanitize_indirect(d, cb, i)).transpose());
+        .map(|i| i.map(|i| self.sanitize_indirect(d, cb, i)));
         match resolved {
             Err(why) => {
                 self.stats.draws += 1;
@@ -327,15 +328,10 @@ impl VkBackend<'_> {
 }
 
 impl VkBackend<'_> {
-    fn sanitize_indirect(
-        &mut self,
-        d: &Device,
-        cb: vk::CommandBuffer,
-        i: Indirect,
-    ) -> Result<Indirect, String> {
+    fn sanitize_indirect(&mut self, d: &Device, cb: vk::CommandBuffer, i: Indirect) -> Indirect {
         static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *RAW.get_or_init(|| std::env::var("NATIV64_INDIRECT_RAW").as_deref() == Ok("1")) {
-            return Ok(i);
+            return i;
         }
         let elements = self.draw.list.index.map_or(0, |v| match v.format {
             57 => v.size / 2,
@@ -367,14 +363,23 @@ impl VkBackend<'_> {
             // attachment dependency that end_rendering would ordinarily have supplied.
             super::replay::global_barrier(d, cb);
         }
-        let sanitized = result?;
+        let sanitized = match result {
+            Ok(sanitized) => sanitized,
+            Err(why) => {
+                log_once(format!(
+                    "GPU indirect sanitizer {:?} refused: {why}; replaying raw arguments",
+                    i.kind
+                ));
+                return i;
+            }
+        };
         // Stable key: once per pipeline/kind, without a count or frame number in the key.
         log_once(format!(
             "GPU indirect sanitizer {:?}: {}",
             i.kind,
             self.describe_bound_pipeline()
         ));
-        Ok(sanitized)
+        sanitized
     }
 
     /// `NATIV64_INDIRECT_PIPES=<hashes>` (diagnostic): logs each indirect dispatch pipeline

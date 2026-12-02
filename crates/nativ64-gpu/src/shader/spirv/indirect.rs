@@ -7,10 +7,6 @@ use spirv::{Capability, Decoration, ExecutionMode, ExecutionModel, Op, StorageCl
 
 pub const GROUP: u32 = 64;
 pub const PUSH_BYTES: u32 = 56;
-/// A defensive workload budget, not a Vulkan limit: 16M vertices/indices (including
-/// instances) and 64K instances. First vertex/instance plus count must fit these ceilings.
-pub const VERTEX_CAP: u32 = 1 << 24;
-pub const INSTANCE_CAP: u32 = 1 << 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
@@ -89,31 +85,23 @@ fn sanitize<A: Arithmetic>(
         }
         bad
     } else {
-        let vertices = a.constant(VERTEX_CAP);
-        let instances = a.constant(INSTANCE_CAP);
-        let bad_v = a.gt(r[0], vertices);
-        let bad_i = a.gt(r[1], instances);
-        let bad = a.or(bad_v, bad_i);
-        let di = a.nonzero_divisor(r[1]);
-        let workload = a.div(vertices, di);
-        let too_much = a.gt(r[0], workload);
-        let mut bad = a.or(bad, too_much);
+        // Offsets and workload sizes have no arbitrary ceiling. Only reject wrapped
+        // 32-bit ranges and index spans outside the bound view.
+        let max = a.constant(u32::MAX);
         let first_instance = r[if shape == Shape::Indexed { 4 } else { 3 }];
-        let count = a.min(r[1], instances);
-        let left = a.sub(instances, count);
+        let left = a.sub(max, r[1]);
         let wraps = a.gt(first_instance, left);
-        bad = a.or(bad, wraps);
         let bound = if shape == Shape::Indexed {
             elements
         } else {
-            vertices
+            max
         };
         let count = a.min(r[0], bound);
         let left = a.sub(bound, count);
         let past_count = a.gt(r[0], bound);
         let past_first = a.gt(r[2], left);
         let past = a.or(past_count, past_first);
-        a.or(bad, past)
+        a.or(wraps, past)
     };
     r.map(|v| a.select(bad, zero, v))
 }
@@ -412,7 +400,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn draws_bound_ranges_and_work_including_instances() {
+    fn indexed_draws_reject_only_out_of_bound_or_wrapped_ranges() {
         let run = |shape, r, elements| reference(shape, r, [0; 3], 0, elements);
         assert_eq!(
             run(Shape::Indexed, [3, 1, 7, u32::MAX, 0], 10),
@@ -428,17 +416,66 @@ pub(crate) mod tests {
         }
         assert_eq!(run(Shape::Indexed, [0, 1, 0, 0, 0], 0), [0, 1, 0, 0, 0]);
         assert_eq!(
-            run(Shape::Draw, [VERTEX_CAP, 1, 0, 0, 0], 0),
-            [VERTEX_CAP, 1, 0, 0, 0]
+            run(Shape::Indexed, [u32::MAX, 1, 0, 0, 0], u32::MAX),
+            [u32::MAX, 1, 0, 0, 0]
         );
-        for r in [
-            [VERTEX_CAP + 1, 1, 0, 0, 0],
-            [1, INSTANCE_CAP + 1, 0, 0, 0],
-            [VERTEX_CAP, 2, 0, 0, 0],
-            [1, 1, u32::MAX, 0, 0],
-            [1, 1, 0, u32::MAX, 0],
-        ] {
-            assert_eq!(run(Shape::Draw, r, 0), [0; 5]);
+        assert_eq!(
+            run(Shape::Indexed, [u32::MAX, 1, 1, 0, 0], u32::MAX),
+            [0; 5]
+        );
+    }
+
+    #[test]
+    fn draws_preserve_large_offsets_counts_and_instance_products() {
+        for shape in [Shape::Draw, Shape::Indexed] {
+            for mut r in [
+                [3, 1, 0, 0, 0],
+                [2000, 10000, 0, 0, 0],
+                [3, 70000, 0, 0, 0],
+                [(1 << 24) + 1, 1, 0, 0, 0],
+                [1 << 24, 1 << 16, 0, 0, 0],
+            ] {
+                // GPU-driven renderers use a running offset into instance data.
+                r[if shape == Shape::Indexed { 4 } else { 3 }] = 70000;
+                assert_eq!(reference(shape, r, [0; 3], 0, u32::MAX), r);
+            }
+        }
+        let r = [3, 1, (1 << 24) + 1, 70000, 0];
+        assert_eq!(reference(Shape::Draw, r, [0; 3], 0, 0), r);
+    }
+
+    #[test]
+    fn draw_range_boundaries_match_widened_arithmetic() {
+        let edge = [0, 1, 65536, 70000, 1 << 24, u32::MAX - 1, u32::MAX];
+        for shape in [Shape::Draw, Shape::Indexed] {
+            for count in edge {
+                for first in edge {
+                    for bound in edge {
+                        for instances in [false, true] {
+                            let mut r = [1, 1, 0, 0, 0];
+                            let end = u64::from(first) + u64::from(count);
+                            let limit = if instances || shape == Shape::Draw {
+                                u32::MAX
+                            } else {
+                                bound
+                            };
+                            if instances {
+                                r[1] = count;
+                                r[if shape == Shape::Indexed { 4 } else { 3 }] = first;
+                            } else {
+                                r[0] = count;
+                                r[2] = first;
+                            }
+                            let index_fits = shape != Shape::Indexed || !instances || bound >= 1;
+                            let valid = end <= u64::from(limit) && index_fits;
+                            assert_eq!(
+                                reference(shape, r, [0; 3], 0, bound),
+                                if valid { r } else { [0; 5] }
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

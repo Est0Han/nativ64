@@ -241,7 +241,7 @@ pub struct ReplayStats {
     pub dispatched: u64,
     /// Candidate records passed through GPU sanitization; actual modifications stay on GPU.
     pub indirect_sanitized: u64,
-    /// Peak allocated scratch bytes, bounded to 16 MiB, without mapping or readback.
+    /// Peak scratch bytes allocated within a submission, without mapping or readback.
     pub indirect_scratch_peak: u64,
     pub dispatch_skips: super::compute::DispatchSkips,
     /// Mesh commands seen (also included in `dispatches`), replayed and skipped.

@@ -1,15 +1,15 @@
 //! GPU-only copy and sanitization before an indirect call. Scratch is an arena of device
-//! local buffers, never mapped, retained across idle submissions and bounded to 16 MiB.
+//! local buffers, never mapped, grown on demand and freed after the submission wait.
 
 use super::indirect::{Indirect, Kind};
 use super::{Gpu, VkError};
 use crate::shader::spirv::indirect::{indirect_sanitize_cs, Shape, GROUP, PUSH_BYTES};
 use ash::vk;
 
-const SCRATCH_CAP: u64 = 16 << 20;
 const SCRATCH_BLOCK: u64 = 1 << 20;
 
-struct Block {
+struct Block<'g> {
+    gpu: &'g Gpu,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     address: u64,
@@ -23,7 +23,9 @@ pub(super) struct Sanitizer<'g> {
     layout: vk::PipelineLayout,
     pipelines: [vk::Pipeline; 3],
     limits: vk::PhysicalDeviceLimits,
-    blocks: Vec<Block>,
+    blocks: Vec<Block<'g>>,
+    #[cfg(test)]
+    allocation_limit: u64,
 }
 
 impl<'g> Sanitizer<'g> {
@@ -46,6 +48,8 @@ impl<'g> Sanitizer<'g> {
                 pipelines: [vk::Pipeline::null(); 3],
                 limits: gpu.instance.get_physical_device_properties(gpu.phys).limits,
                 blocks: Vec::new(),
+                #[cfg(test)]
+                allocation_limit: u64::MAX,
             };
             for (i, shape) in [Shape::Draw, Shape::Indexed, Shape::Groups]
                 .into_iter()
@@ -87,9 +91,7 @@ impl<'g> Sanitizer<'g> {
 
     /// Called only after the submission wait: no two outstanding executions share bytes.
     pub fn reset(&mut self) {
-        for b in &mut self.blocks {
-            b.used = 0;
-        }
+        self.blocks.clear();
     }
 
     fn reserve(&mut self, size: u64) -> Result<(vk::Buffer, u64, u64), String> {
@@ -98,11 +100,11 @@ impl<'g> Sanitizer<'g> {
             Some(i) => i,
             None => {
                 let size = size.max(SCRATCH_BLOCK);
-                let room = SCRATCH_CAP.saturating_sub(self.bytes());
-                if size > room {
-                    return Err("indirect scratch exceeds 16 MiB".into());
+                #[cfg(test)]
+                if size > self.allocation_limit.saturating_sub(self.bytes()) {
+                    return Err("injected indirect scratch allocation limit".into());
                 }
-                let block = Block::new(self.gpu, size, room).map_err(|e| e.to_string())?;
+                let block = Block::new(self.gpu, size).map_err(|e| e.to_string())?;
                 self.blocks.push(block);
                 self.blocks.len() - 1
             }
@@ -122,7 +124,10 @@ impl<'g> Sanitizer<'g> {
         elements: u32,
         task: bool,
     ) -> Result<Indirect, String> {
-        if i.kind != Kind::Dispatch && i.max > self.limits.max_draw_indirect_count {
+        if i.kind != Kind::Dispatch
+            && (self.gpu.caps.multi_draw_indirect || i.count.is_some())
+            && i.max > self.limits.max_draw_indirect_count
+        {
             return Err("indirect max count exceeds maxDrawIndirectCount".into());
         }
         let groups = i.max.div_ceil(GROUP);
@@ -211,8 +216,8 @@ impl<'g> Sanitizer<'g> {
     }
 }
 
-impl Block {
-    fn new(gpu: &Gpu, size: u64, room: u64) -> Result<Self, VkError> {
+impl<'g> Block<'g> {
+    fn new(gpu: &'g Gpu, size: u64) -> Result<Self, VkError> {
         let d = &gpu.device;
         // SAFETY: objects of this device, cleaned up on every error and in the owner's Drop.
         unsafe {
@@ -233,7 +238,7 @@ impl Block {
                 .map_err(|e| VkError::Vk("vkCreateBuffer", e))?;
             let req = d.get_buffer_memory_requirements(buffer);
             let ty = gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL);
-            let Some(ty) = ty.filter(|_| req.size <= room) else {
+            let Some(ty) = ty else {
                 d.destroy_buffer(buffer, None);
                 return Err(VkError::NoMemoryType);
             };
@@ -261,6 +266,7 @@ impl Block {
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer));
             super::va_log(true, "indirect-scratch", address, req.size as usize, "");
             Ok(Self {
+                gpu,
                 buffer,
                 memory,
                 address,
@@ -272,22 +278,28 @@ impl Block {
     }
 }
 
+impl Drop for Block<'_> {
+    fn drop(&mut self) {
+        // SAFETY: scratch blocks are retired only after the submission/device wait.
+        unsafe {
+            super::va_log(
+                false,
+                "indirect-scratch",
+                self.address,
+                self.allocated as usize,
+                "",
+            );
+            self.gpu.device.destroy_buffer(self.buffer, None);
+            self.gpu.device.free_memory(self.memory, None);
+        }
+    }
+}
+
 impl Drop for Sanitizer<'_> {
     fn drop(&mut self) {
         // SAFETY: the owner drops only after the backend's submission/device wait.
         unsafe {
             let d = &self.gpu.device;
-            for b in &self.blocks {
-                super::va_log(
-                    false,
-                    "indirect-scratch",
-                    b.address,
-                    b.allocated as usize,
-                    "",
-                );
-                d.destroy_buffer(b.buffer, None);
-                d.free_memory(b.memory, None);
-            }
             for p in self.pipelines {
                 d.destroy_pipeline(p, None);
             }
@@ -303,7 +315,7 @@ mod tests {
     use super::*;
     use crate::shader::spirv::indirect::tests::reference;
 
-    /// Only this device test reads scratch back. Replay never maps it or reads records.
+    /// Only device tests read scratch back. Replay never maps it or reads records.
     /// GPU transfer writes model a producer earlier in the very same command buffer.
     #[test]
     #[ignore = "requires a Vulkan device"]
@@ -330,11 +342,14 @@ mod tests {
             ],
             vec![
                 [3, 2, 7, 4, 0],
+                [2000, 10000, 1 << 25, 70000, 0],
+                [3, 70000, 0, 0, 0],
                 [u32::MAX, 1, 0, 0, 0],
                 [1, 1, u32::MAX, 0, 0],
             ],
             vec![
                 [3, 1, 7, u32::MAX, 0],
+                [3, 70000, 7, u32::MAX, 70000],
                 [4, 1, 7, 0, 0],
                 [2, 1, u32::MAX, 0, 0],
             ],
@@ -409,11 +424,200 @@ mod tests {
                 .collect();
             assert_eq!(&actual, want, "job {job}");
         }
-        let allocated = s.bytes();
-        assert!(allocated <= SCRATCH_CAP);
+        assert!(s.bytes() >= SCRATCH_BLOCK);
         s.reset();
+        assert_eq!(s.bytes(), 0, "scratch is retired after the submission wait");
         assert_eq!(s.reserve(64).unwrap().1, 0);
-        assert_eq!(s.bytes(), allocated);
-        assert!(s.reserve(SCRATCH_CAP + 4).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn scratch_grows_past_16_mib_for_large_maxima_and_later_calls() {
+        let Some(g) = gpu_or_skip() else { return };
+        let mut s = Sanitizer::new(&g).unwrap();
+        let max = (1 << 20) + 1;
+        let src_mem = AlignedBuf::new(16 + max as usize * 16, g.import_alignment());
+        let out_mem = AlignedBuf::new(65536, g.import_alignment());
+        let src = g.import_host(src_mem.as_ptr(), src_mem.len()).unwrap();
+        let out = g.import_host(out_mem.as_ptr(), out_mem.len()).unwrap();
+        let record = [3u32, 1, 1 << 25, 70000];
+        let bytes: Vec<u8> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+        g.submit_once(|d, cb| {
+            // SAFETY: all copies lie within live imports. The GPU count activates only
+            // the first record even though the reserved scratch must fit the CPU maximum.
+            unsafe {
+                d.cmd_update_buffer(cb, src.buffer, 0, &1u32.to_le_bytes());
+                d.cmd_update_buffer(cb, src.buffer, 16, &bytes);
+                for (job, max) in [max, 1].into_iter().enumerate() {
+                    let clean = s
+                        .record(
+                            cb,
+                            Indirect {
+                                kind: Kind::Draw,
+                                address: 0,
+                                device_address: src.address + 16,
+                                count_address: src.address,
+                                buffer: src.buffer,
+                                offset: 16,
+                                stride: 16,
+                                max,
+                                count: Some((src.buffer, 0)),
+                            },
+                            0,
+                            false,
+                        )
+                        .unwrap();
+                    super::super::replay::global_barrier(d, cb);
+                    d.cmd_copy_buffer(
+                        cb,
+                        clean.buffer,
+                        out.buffer,
+                        &[vk::BufferCopy::default()
+                            .src_offset(clean.offset - 4)
+                            .dst_offset(job as u64 * 20)
+                            .size(20)],
+                    );
+                }
+            }
+            super::super::replay::host_barrier(d, cb);
+        })
+        .unwrap();
+        let actual: Vec<u32> = out_mem
+            .read(40)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        assert_eq!(actual, [1, 3, 1, 1 << 25, 70000].repeat(2));
+        assert!(s.bytes() > 16 << 20);
+        assert_eq!(s.blocks.len(), 2);
+        s.reset();
+        assert_eq!(s.bytes(), 0);
+    }
+
+    #[test]
+    fn sanitizer_refusals_replay_raw_draws_and_later_calls() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::{arguments, signature};
+        use super::super::replay::tests::{rtv, texture};
+        use super::super::replay::VkBackend;
+        use crate::d3d12::command::{Command, RootView};
+        use crate::shader::spirv::tests::stage;
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        for refusal in ["scratch full", "unsupported", "setup"] {
+            let mut b = VkBackend::new(&g);
+            b.sanitizer = Some(if refusal == "setup" {
+                Err("injected sanitizer setup failure".into())
+            } else {
+                let mut s = Sanitizer::new(&g).unwrap();
+                if refusal == "scratch full" {
+                    s.allocation_limit = SCRATCH_BLOCK;
+                    s.reserve(SCRATCH_BLOCK).unwrap();
+                } else {
+                    s.limits.max_compute_work_group_count[0] = 0;
+                }
+                Ok(s)
+            });
+            let target = texture(16, 8, 28, 1);
+            let handle = rtv(target);
+            let pipe = pipeline(
+                stage::draw_vs_pulling_from_a_root_buffer(),
+                stage::draw_ps_writing_root_constants(),
+                None,
+            );
+            let args = arguments(&[3, 1, 0, 0]);
+            let signature = signature(&[[0, 0, 0, 0]], 16);
+            let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+            list.extend(state(pipe, handle));
+            list.extend([
+                Command::RootView {
+                    compute: false,
+                    slot: 0,
+                    view: RootView::Srv,
+                    address: title_memory(&floats(&TRIANGLE)),
+                },
+                constants(1, [1.0, 0.0, 0.0, 1.0]),
+                // Open rendering so refusal must preserve attachment dependencies too.
+                draw(3),
+                constants(1, [0.0, 1.0, 0.0, 1.0]),
+            ]);
+            for rect in [[0, 0, 8, 8], [8, 0, 16, 8]] {
+                list.extend([
+                    Command::Scissors(vec![rect]),
+                    Command::ExecuteIndirect {
+                        signature,
+                        max: 1,
+                        arguments: args,
+                        offset: 0,
+                        count: 0,
+                        count_offset: 0,
+                    },
+                ]);
+            }
+            b.execute(&[list]);
+            assert_eq!(b.stats.drawn, 3, "{refusal}: {:?}", b.stats);
+            assert_eq!(b.stats.draw_skips.state, 0, "{refusal}");
+            assert_eq!(b.stats.indirect_sanitized, 0, "{refusal}");
+            let image = b.read_back(target).unwrap();
+            for (x, y) in [(2, 1), (12, 6)] {
+                assert_eq!(pixel(&image, x, y), [0, 255, 0, 255], "{refusal}");
+            }
+            if let Some(Ok(s)) = &b.sanitizer {
+                assert_eq!(s.bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn sanitized_draws_loop_without_multi_draw_indirect() {
+        use super::super::draw::tests::*;
+        use super::super::indirect::tests::{arguments, signature};
+        use super::super::replay::tests::{rtv, texture};
+        use super::super::replay::VkBackend;
+        use crate::d3d12::command::{Command, RootView};
+        use crate::shader::spirv::tests::stage;
+
+        let _changes = super::super::tests::gpu_changes_lock();
+        let Some(mut g) = gpu_or_skip() else { return };
+        g.caps.multi_draw_indirect = false;
+        let mut b = VkBackend::new(&g);
+        let mut s = Sanitizer::new(&g).unwrap();
+        s.limits.max_draw_indirect_count = 1;
+        b.sanitizer = Some(Ok(s));
+        let target = texture(16, 8, 28, 1);
+        let handle = rtv(target);
+        let pipe = pipeline(
+            stage::draw_vs_pulling_from_a_root_buffer(),
+            stage::draw_ps_writing_root_constants(),
+            None,
+        );
+        let mut list = clear(handle, [0.0, 0.0, 1.0, 1.0]);
+        list.extend(state(pipe, handle));
+        list.extend([
+            Command::RootView {
+                compute: false,
+                slot: 0,
+                view: RootView::Srv,
+                address: title_memory(&floats(&TRIANGLE)),
+            },
+            constants(1, [0.0, 1.0, 0.0, 1.0]),
+            Command::ExecuteIndirect {
+                signature: signature(&[[0, 0, 0, 0]], 16),
+                max: 2,
+                // Only the second record draws, so the loop must advance its offset.
+                arguments: arguments(&[0, 1, 0, 0, 3, 1, 0, 0]),
+                offset: 0,
+                count: 0,
+                count_offset: 0,
+            },
+        ]);
+        b.execute(&[list]);
+        assert_eq!(b.stats.indirect_sanitized, 2);
+        assert_eq!(b.stats.drawn, 1, "{:?}", b.stats);
+        let image = b.read_back(target).unwrap();
+        assert_eq!(pixel(&image, 8, 4), [0, 255, 0, 255]);
     }
 }

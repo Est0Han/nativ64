@@ -656,24 +656,24 @@ consumer. The source records and padding stay untouched.
   overflow. A zero axis stays a no-op, even when the other axes would overflow.
 - Indexed draws are zeroed when `first_index + index_count` exceeds the bound index view's
   element count (view size divided by 2 or 4, passed in push constants). Subtraction checks
-  also reject a wrapped sum. Both draw forms reject counts over 16,777,216 vertices/indices,
-  65,536 instances, or 16,777,216 vertices/indices times instances. Non-indexed vertex ranges
-  and instance ranges must also fit those caps. These defensive budgets are not Vulkan
-  limits; they leave normal batches intact while rejecting obviously corrupt workloads.
+  also reject a wrapped sum. Non-indexed vertex ranges and both draw forms' instance
+  ranges are zeroed only when `first + count` overflows 32 bits. Large offsets, counts
+  and vertex/index count times instance count are preserved without workload budgets.
   This does not inspect index values/base vertices or validate accesses through shader
   pointers; it is not a general buffer-access validator.
-- Scratch uses reusable 1 MiB blocks (larger for a single large execution), at most 16 MiB
-  including Vulkan allocation padding, retained until backend destruction. Slices are unique
-  within a submission and reused only after its fence wait. Allocation failure, arena
-  exhaustion or a maximum draw count above `maxDrawIndirectCount` skips the execution with
-  the existing skip tally; it never falls back to unsanitized arguments.
+- Scratch grows on demand in 1 MiB blocks (larger for a single large execution). Slices are
+  unique within a submission; all blocks, including Vulkan allocation padding, are freed
+  after its fence wait. There is no shared submission budget that can suppress later calls.
+  Any sanitizer setup, allocation or device-limit refusal replays the original arguments
+  through the raw path. Without `multiDrawIndirect`, uncounted draws are sanitized even
+  when the maximum exceeds `maxDrawIndirectCount`: replay issues one call per record.
 
 `NATIV64_INDIRECT_RAW=1` bypasses sanitization for A/B runs. `ReplayStats::indirect_sanitized`
 counts candidate records submitted to the pass (the CPU maximum, including inactive counted
 records), not records modified: determining that number would require readback.
 `indirect_scratch_peak` reports allocated bytes; the existing memory report includes both
 counters, and enabling the sanitizer is logged once per pipeline/kind, without per-frame
-messages. Memory bounds are checked in the allocator and the device test. The test was run
+messages. Scratch growth and retirement are checked in device tests. The tests were run
 with validation on llvmpipe (software Vulkan); physical GPU residency and performance have
 not been measured in this sandbox.
 
@@ -681,12 +681,18 @@ Arithmetic tests execute the same expression graph the shader builder emits; `sp
 checks all three shader variants when installed. The ignored device test
 `backend::vk::sanitize::tests::gpu_written_records_and_counts_match_the_arithmetic` uses GPU
 transfer writes earlier in the same submission, padded strides, multiple executions, zero,
-oversized and partial counts, overflow and out-of-range records, and scratch reuse. Only
-this test copies scratch back for assertions. Run it on a device with:
+oversized and partial counts, overflow and out-of-range records, and scratch retirement.
+`scratch_grows_past_16_mib_for_large_maxima_and_later_calls` checks a large counted maximum
+with one GPU-active record followed by another execution, and verifies allocation growth
+past 16 MiB and retirement to zero bytes. Only device tests copy scratch back for assertions.
+`sanitizer_refusals_replay_raw_draws_and_later_calls` injects scratch exhaustion, unsupported
+dispatch limits and setup failure, then checks rendered pixels from two raw fallback calls.
+`sanitized_draws_loop_without_multi_draw_indirect` checks sanitization and rendering of a
+later record when `maxDrawIndirectCount` is one. Run the sanitizer device tests with:
 
 ```bash
 NATIV64_VK_VALIDATION=1 cargo test -p nativ64-gpu -j 4 \
-  gpu_written_records_and_counts_match_the_arithmetic -- --ignored --nocapture
+  backend::vk::sanitize::tests -- --include-ignored --nocapture
 ```
 
 The device count limits follow the [Vulkan limits specification](https://docs.vulkan.org/spec/latest/chapters/limits.html).
