@@ -1986,7 +1986,9 @@ it says otherwise.
      committed run, at most 128 MiB; ranges that only touch stay apart), so that two ranges
      across a window's end do not evict each other; the replaced imports live until the
      submission is done. A device address
-     must stay below 2^48 (a Built V# keeps 16 high bits): checked at import.
+     must fit 48 bits (a Built V# keeps 16 high bits): checked at import. The base is sign-extended
+     from bit 47 when a V# is built, as the hardware does: RADV places its addresses in the upper
+     half (`0xffff_8000_0000_0000` and up).
      Not covered: an address the program reads from memory (a pointer stored in a buffer),
      which reaches the GPU untranslated: `Translated` gains `memory_addresses: bool`, set when
      a raw SMEM load or a Built V# has a base that does not trace to user data; the backend

@@ -1431,6 +1431,14 @@ impl<'a> Tr<'a> {
         let (tb, tu, t64) = (self.g.t_bool(), self.g.t_u32(), self.t64());
         let (mask16, sixteen, mask14) = (self.g.k(0xffff), self.g.k(16), self.g.k(0x3fff));
         let hi = self.g.op(Op::BitwiseAnd, tu, &[w[1], mask16]);
+        // the 48-bit base is sign-extended, as the hardware does: a driver may place its
+        // device addresses in the upper half (RADV: 0xffff_8000_0000_0000 and up)
+        let (fifteen, ones) = (self.g.k(15), self.g.k(0xffff_0000));
+        let neg = self.g.op(Op::ShiftRightLogical, tu, &[hi, fifteen]);
+        let one = self.g.k(1);
+        let neg = self.g.op(Op::IEqual, tb, &[neg, one]);
+        let ext = self.g.op(Op::BitwiseOr, tu, &[hi, ones]);
+        let hi = self.g.op(Op::Select, tu, &[neg, ext, hi]);
         let (lo, hi) = (self.zext(w[0]), self.zext(hi));
         let thirty_two = self.g.k(32);
         let hi = self.g.op(Op::ShiftLeftLogical, t64, &[hi, thirty_two]);

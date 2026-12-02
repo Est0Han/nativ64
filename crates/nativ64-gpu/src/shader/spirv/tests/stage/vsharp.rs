@@ -278,7 +278,13 @@ fn machine(s8: u32, entries: &[(u64, u32)], records: &[(u32, Record)]) -> Vm {
         }
         // the dword a `s_buffer_load` at offset 0x10 of a buffer view reads
         // (from the record's address, or from the V# built from its words: 48 bits)
-        for hi in [r.hi, r.hi & 0xffff] {
+        // a base with bit 47 set is sign-extended
+        let extended = if r.hi & 0x8000 != 0 {
+            r.hi | 0xffff_0000
+        } else {
+            r.hi
+        };
+        for hi in [r.hi, r.hi & 0xffff, extended] {
             vm.mem
                 .insert((u64::from(r.lo) | u64::from(hi) << 32) + 0x10, 0);
         }
