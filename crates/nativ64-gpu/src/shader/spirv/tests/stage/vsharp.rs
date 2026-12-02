@@ -276,6 +276,9 @@ fn machine(s8: u32, entries: &[(u64, u32)], records: &[(u32, Record)]) -> Vm {
         ] {
             vm.mem.insert(at + o, v);
         }
+        if r.kind != 1 {
+            continue;
+        }
         // the dword a `s_buffer_load` at offset 0x10 of a buffer view reads
         // (from the record's address, or from the V# built from its words: 48 bits)
         // a base with bit 47 set is sign-extended
