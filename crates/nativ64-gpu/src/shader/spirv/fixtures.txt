@@ -1594,3 +1594,10 @@ f0020a7e	v_mov_b32 v5, 0.5
 05070a06	v_add_f32 v5, v5, v3
 02810280	s_add_u32 s2, s2, 1
 02820abf	s_cmp_lt_u32 s2, 2
+f2080406	v_add_f32 v2, 1.0, v4
+040020c8	v_interp_p1_f32 v8, v4, attr0.x
+050021c8	v_interp_p2_f32 v8, v5, attr0.x
+040124c8	v_interp_p1_f32 v9, v4, attr0.y
+050125c8	v_interp_p2_f32 v9, v5, attr0.y
+0f0800f808090a0a	exp mrt0, v8, v9, v10, v10 done
+0803fcbe	s_mov_b32 m0, s8

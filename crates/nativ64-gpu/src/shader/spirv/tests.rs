@@ -3642,7 +3642,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 // Stage entry points (chunk 8): synthetic VS and PS blobs, never game bytes
 
 pub(crate) mod stage {
-    mod bary;
+    pub(crate) mod bary;
     mod cooperative;
     mod grad_samples;
     mod uniform_barrier;
@@ -5093,12 +5093,24 @@ pub(crate) mod stage {
     }
 
     #[test]
-    fn barycentrics_used_other_than_by_interp_are_refused() {
+    fn barycentrics_used_other_than_by_interp_require_the_feature() {
         let p = ps_blob(0x2, &["v_add_f32 v8, v0, v1"]);
-        match io::translate_stage(&p, &[], None, 64) {
-            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => assert_eq!(u.chunk, 8),
+        let host = super::super::Host {
+            fragment_barycentric: false,
+            ..super::super::Host::default()
+        };
+        match io::translate_stage_on(&p, &[], None, 64, host) {
+            Err(io::StageError::Spirv(SpirvError::Unsupported(u))) => {
+                assert_eq!(u.chunk, 8);
+                assert!(u.op.contains("fragmentShaderBarycentric"));
+            }
             r => panic!("{:?}", r.map(|t| t.words.len())),
         }
+        let w = translate(&p, None);
+        assert_eq!(
+            count(&w, BUILT_IN, &[spirv::BuiltIn::BaryCoordKHR as u32]),
+            1
+        );
     }
 
     #[test]

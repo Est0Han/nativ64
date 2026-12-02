@@ -25,6 +25,92 @@ const PAIR: [&str; 3] = [
     "exp mrt0, v2, v2, v2, v2 done",
 ];
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DrawPath {
+    Offset,
+    Manual,
+    Centroid,
+    Sample,
+}
+
+/// Synthetic PS for real-device draws: interpolate both varying channels so the
+/// readback checks both coordinate axes, with a constant blue/alpha sentinel.
+pub(crate) fn draw_ps(path: DrawPath) -> Vec<u8> {
+    let spi = match path {
+        DrawPath::Offset => 0x20,
+        DrawPath::Manual => 0x2,
+        DrawPath::Centroid => 0x4,
+        DrawPath::Sample => 0x1,
+    };
+    let mut lines = vec!["s_mov_b32 m0, s8"];
+    if matches!(path, DrawPath::Offset) {
+        lines.extend(OFFSET);
+    } else {
+        lines.extend(["v_add_f32 v4, 0.25, v0", "v_mul_f32 v5, 0.5, v1"]);
+    }
+    lines.extend([
+        "v_interp_p1_f32 v8, v4, attr0.x",
+        "v_interp_p2_f32 v8, v5, attr0.x",
+        "v_interp_p1_f32 v9, v4, attr0.y",
+        "v_interp_p2_f32 v9, v5, attr0.y",
+        "v_mov_b32 v10, 1.0",
+        "exp mrt0, v8, v9, v10, v10 done",
+    ]);
+    let bytes = blob_bytes(
+        false,
+        &prog(&lines),
+        sigs(),
+        sig(&[("SV_Target", 0, 64, 0, 0xf)]),
+        |p, e| {
+            // This PS has no root arguments; do not inherit the fixture's SRV
+            // layout, which would conflict with the VS root descriptor.
+            put32(p, PS_AT + 0x38, 0);
+            put32(p, PS_AT + 0x3c, 0);
+            p[e + 0x24..e + 0x2c].copy_from_slice(&[6, 1, 0xf, 0, 0, 0, 1, 0]);
+            put32(p, e + 0x124, 1);
+            put32(p, e + 0x134, spi);
+            put32(p, e + 0x14c, u32::MAX);
+        },
+    );
+    // Keep the device tests tied to the intended translator path. A fallback to
+    // ordinary interpolation must not make an otherwise plausible image pass.
+    let ps = parse(&bytes).unwrap();
+    let vs = parse(&draw_vs_pulling_with_outputs()).unwrap();
+    let link = io::link(&vs, &ps);
+    let w = on(&ps, Some(&link), true).unwrap();
+    assert_eq!(
+        ext(&w, GL::InterpolateAtOffset),
+        if matches!(path, DrawPath::Offset) {
+            2
+        } else {
+            0
+        }
+    );
+    assert_eq!(
+        count(&w, Decoration::PerVertexKHR as u32, &[]),
+        usize::from(!matches!(path, DrawPath::Offset))
+    );
+    for (mode, wanted) in [
+        (Decoration::Centroid, matches!(path, DrawPath::Centroid)),
+        (Decoration::Sample, matches!(path, DrawPath::Sample)),
+    ] {
+        assert_eq!(count(&w, mode as u32, &[]), usize::from(wanted));
+    }
+    bytes
+}
+
+#[test]
+fn bary_device_shaders_select_the_expected_translation_paths() {
+    for path in [
+        DrawPath::Offset,
+        DrawPath::Manual,
+        DrawPath::Centroid,
+        DrawPath::Sample,
+    ] {
+        draw_ps(path);
+    }
+}
+
 fn pixel(spi: u32, lines: &[&str]) -> ParsedShader {
     pixel_attr(spi, lines, 0, |_| {})
 }
@@ -308,28 +394,88 @@ fn bary_phi_with_an_undefined_entry_coordinate_is_refused() {
 }
 
 #[test]
-fn bary_phi_observed_outside_interpolation_is_refused() {
+fn bary_preserved_entry_weights_can_be_exported_without_interpolation() {
+    for flow in 0..3 {
+        let mut lines = Vec::new();
+        if flow == 2 {
+            lines.extend(["s_mov_b32 s2, 0", "s_add_u32 s2, s2, 1"]);
+        }
+        lines.extend([
+            "v_cmp_ne_u32 vcc_lo, 0, v4",
+            "s_and_saveexec_b32 s0, vcc_lo",
+        ]);
+        if flow != 0 {
+            lines.push("s_cbranch_execz 1");
+        }
+        lines.extend(["v_mov_b32 v2, 0.5", "s_or_b32 exec_lo, exec_lo, s0"]);
+        if flow == 2 {
+            lines.extend(["s_cmp_lt_u32 s2, 2", "s_cbranch_scc1 -8"]);
+        }
+        lines.push(PAIR[2]);
+        let ps = pixel_attr(0x1022, &lines, 0, |p| put32(p, PS_AT + 0x14, 0x20));
+        missing(&ps);
+        let w = on(&ps, None, true).unwrap();
+        assert_eq!(count(&w, Decoration::PerVertexKHR as u32, &[]), 0);
+        for writes in [false, true] {
+            let inputs = [
+                (
+                    0x8000_0000 | spirv::BuiltIn::FrontFacing as u32,
+                    vec![u32::from(writes)],
+                ),
+                (
+                    0x8000_0000 | spirv::BuiltIn::BaryCoordNoPerspKHR as u32,
+                    vec![0.5f32.to_bits(), 0.125f32.to_bits(), 0.375f32.to_bits()],
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let out = execute_half_stage(&w, &inputs);
+            let expected: f32 = if writes { 0.5 } else { 0.125 };
+            assert_eq!(
+                out[&0],
+                vec![expected.to_bits(); 4],
+                "flow {flow}, writes {writes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bary_entry_register_can_be_reused_in_a_loop_after_ordinary_interpolation() {
     let ps = pixel_attr(
         0x1022,
         &[
+            "v_interp_p1_f32 v4, v2, attr0.x",
+            "v_interp_p2_f32 v4, v3, attr0.x",
             "s_mov_b32 s2, 0",
+            "v_add_f32 v2, 1.0, v4",
             "s_add_u32 s2, s2, 1",
-            "v_cmp_ne_u32 vcc_lo, 0, v4",
-            "s_and_saveexec_b32 s0, vcc_lo",
-            "s_cbranch_execz 1",
-            "v_mov_b32 v2, 0.5",
-            "s_or_b32 exec_lo, exec_lo, s0",
             "s_cmp_lt_u32 s2, 2",
-            "s_cbranch_scc1 -8",
+            "s_cbranch_scc1 -4",
             PAIR[2],
         ],
         0,
         |p| put32(p, PS_AT + 0x14, 0x20),
     );
-    assert!(
-        matches!(on(&ps, None, true), Err(io::StageError::Spirv(SpirvError::Unsupported(u)))
-        if u.op == "barycentric coordinates used outside an interpolation dependency")
-    );
+    let w = on(&ps, None, true).unwrap();
+    assert_eq!(count(&w, Decoration::PerVertexKHR as u32, &[]), 0);
+    for front in [false, true] {
+        let inputs = [
+            (0, vec![0.25f32.to_bits(); 4]),
+            (
+                0x8000_0000 | spirv::BuiltIn::FrontFacing as u32,
+                vec![u32::from(front)],
+            ),
+            (
+                0x8000_0000 | spirv::BuiltIn::BaryCoordNoPerspKHR as u32,
+                vec![0.5f32.to_bits(), 0.125f32.to_bits(), 0.375f32.to_bits()],
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let out = execute_half_stage(&w, &inputs);
+        assert_eq!(out[&0], vec![1.25f32.to_bits(); 4]);
+    }
 }
 
 #[test]

@@ -399,16 +399,10 @@ impl Tr<'_> {
             a.skipped.clear();
         }
         // A mixed phi has no single entry root. Its incoming entry weights must
-        // still be materialized, including loop edges whose producers preserve
-        // another mixed phi rather than reading the entry register directly.
+        // still be materialized, including loop edges and uses outside interpolation.
         for phi in self.f.blocks.iter().flat_map(|b| &b.phis) {
             for (_, s) in &phi.args {
                 if let Some(n) = self.bary_root(*s) {
-                    if !allowed.contains(&phi.dst) {
-                        return unsupported(
-                            "barycentric coordinates used outside an interpolation dependency",
-                        );
-                    }
                     a.live.insert(n);
                 }
             }
@@ -420,11 +414,6 @@ impl Tr<'_> {
             let interp = i.instr.name().starts_with("v_interp");
             for &s in i.srcs.iter().flatten() {
                 if let Some(n) = self.bary_root(s) {
-                    if !interp && !i.dsts.iter().any(|(_, v)| allowed.contains(v)) {
-                        return unsupported(
-                            "barycentric coordinates used outside an interpolation dependency",
-                        );
-                    }
                     if !interp
                         || attr_of(&i.instr).is_some_and(|(attr, _)| a.manual.contains(&attr))
                     {
@@ -432,11 +421,11 @@ impl Tr<'_> {
                     }
                 }
             }
-            if i.dsts.iter().any(|(_, v)| allowed.contains(v)) {
-                for (_, s) in &i.imps {
-                    if let Some(n) = self.bary_root(*s) {
-                        a.live.insert(n);
-                    }
+            // Every VGPR write can preserve its old value on inactive lanes, even
+            // when the result only feeds an export or an unrelated temporary.
+            for (_, s) in &i.imps {
+                if let Some(n) = self.bary_root(*s) {
+                    a.live.insert(n);
                 }
             }
         }
