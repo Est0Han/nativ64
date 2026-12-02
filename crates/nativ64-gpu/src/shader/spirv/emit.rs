@@ -1257,8 +1257,11 @@ impl Tr<'_> {
                         if class == ExecClass::Unknown && self.s.masks.has_wqm {
                             return Err(SpirvError::Unsupported(Unsupported {
                                 chunk: 7,
-                                op: "readfirstlane in a pixel program with unproved WQM state"
-                                    .into(),
+                                op: format!(
+                                    "readfirstlane in a pixel program with unproved WQM state \
+                                     (at +{:#x})",
+                                    i.instr.at
+                                ),
                             }));
                         }
                         class != ExecClass::Wqm

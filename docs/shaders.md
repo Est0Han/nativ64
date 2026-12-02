@@ -670,6 +670,24 @@ operations in `spirv/emit.rs` and `spirv/emit/stage.rs`):
   (vs 847 -> 872), valid on 64 7696 (cs 379, mesh 3552, ps 2872, vs 893). Most of the gain is
   refused on 32 by the wave rule: programs read as wave64 depend on the first lane of 64.
 
+**As built (7f, readfirstlane under WQM)** (`structure/uniform.rs`): two sound rules take
+the pixel `v_readfirstlane` refusals ("unproved WQM state") away.
+- `a & !b` (`s_andn2` / `s_andn1`) of two masks that are both Wqm is Wqm: a narrowing of a
+  quad-complete mask by a compare made under the same state, the host's helper lanes being
+  the console's on both sides. An Exact `b` is not accepted (its helper bits are unspecified
+  on the host), nor is a mask of unknown source.
+- Loop-local uniformity (`LoopUniform`): a lane-wise branch inside a loop lets lanes leave at
+  different iterations, so a value defined there is not uniform for a reader after the loop.
+  Read inside the loop, the lanes still active are on the same iteration and ran the
+  definition together; a VALU result of scalar-only operands is therefore the same in every
+  active lane there. A read counts as inside when its block is in every loop that holds
+  the definition (and its operands' definitions), and no definition is in the join after
+  one; phis stay lane-wise. A `v_readfirstlane` of such a value is a `Copy`. The refusal
+  now names the offset (`at +0x...`).
+- **Corpus** (`--subgroup 32`): translated and validated 13041 -> 13346 (ps 4155 -> 4459,
+  cs 1343 -> 1344, mesh and vs unchanged), invalid 0; the 304 refusals of this class are gone
+  (274 by the Wqm narrowing, 30 by loop-local uniformity).
+
 **As built (8, f16 interpolation)** (`io::Link::halves`, `spirv/emit/stage.rs`,
 `spirv/emit/mesh.rs`): the shared VS/mesh + PS link chooses the half-float transport from the
 PS stage flags. For interpolated fp16 inputs, the producer applies `UnpackHalf2x16` to each
@@ -2569,7 +2587,7 @@ are outside this ranking.
 | Subgroup/wave incompatibility | 710 |
 | Implicit compute derivatives without proven complete quads | 589 |
 | Structuring | 544 |
-| Pixel readfirstlane with unproved WQM state | 304 |
+| Pixel readfirstlane with unproved WQM state (gone since 7f) | 304 |
 | PC-relative address outside a proven constant load | 256 |
 | SRV/UAV kind unproved | 181 |
 | Computed interpolation barycentrics | 163 |

@@ -3404,6 +3404,61 @@ fn a_waterfall_readfirstlane_takes_the_lanes_own_value() {
     );
 }
 
+/// A loop whose lanes leave at different iterations (`s18:19` loses the lanes that finished),
+/// with `body` inside it and `after` once every lane is out.
+fn leaving_loop(body: &[&'static str], after: &[&'static str]) -> Vec<&'static str> {
+    let mut lines = vec![
+        "[w64] s_mov_b64 s[0:1], exec",
+        "[w64] s_mov_b64 s[18:19], exec",
+        "s_mov_b32 s4, 0",
+        "[w64] s_and_b64 exec, s[0:1], s[18:19]",
+    ];
+    lines.extend_from_slice(body);
+    lines.extend([
+        "s_add_u32 s4, s4, 1",
+        "[w64] v_cmp_lt_u32 vcc, v0, s4",
+        "[w64] s_andn2_b64 s[18:19], s[18:19], vcc",
+    ]);
+    lines.push("s_cbranch_scc1 BACK");
+    lines.push("[w64] s_mov_b64 exec, s[0:1]");
+    lines.extend_from_slice(after);
+    // the back edge: from the branch to the `s_and_b64` after the three set-up lines
+    let at = lines
+        .iter()
+        .position(|l| *l == "s_cbranch_scc1 BACK")
+        .unwrap();
+    let back: &'static str =
+        Box::leak(format!("s_cbranch_scc1 {}", -((at - 3) as i32) - 1).into_boxed_str());
+    lines[at] = back;
+    lines
+}
+
+#[test]
+fn readfirstlane_of_a_value_the_loop_computes_from_scalars_is_a_copy() {
+    // the lanes still in the loop are on the same iteration, and ran the definition together
+    let inside = leaving_loop(
+        &["v_mov_b32 v9, s4", "[w64] v_readfirstlane_b32 s5, v9"],
+        &[],
+    );
+    assert_eq!(lane_uses(&inside), [LaneUse::Copy]);
+    // a per-lane value is still the first lane's
+    let per_lane = leaving_loop(&["[w64] v_readfirstlane_b32 s5, v0"], &[]);
+    assert_eq!(lane_uses(&per_lane), [LaneUse::FirstLane]);
+    // read after the loop, the lanes left with the values of different iterations
+    let after = leaving_loop(&["v_mov_b32 v9, s4"], &["[w64] v_readfirstlane_b32 s5, v9"]);
+    assert_eq!(lane_uses(&after), [LaneUse::FirstLane]);
+    // so is a value of an earlier such loop read inside a later one
+    let mut twice = leaving_loop(&["v_mov_b32 v9, s4"], &[]);
+    twice.extend(leaving_loop(
+        &[
+            "v_add_nc_u32 v10, 1, v9",
+            "[w64] v_readfirstlane_b32 s5, v10",
+        ],
+        &[],
+    ));
+    assert_eq!(lane_uses(&twice), [LaneUse::FirstLane]);
+}
+
 #[test]
 fn a_load_from_a_uniform_address_is_uniform_until_a_store() {
     let m = |lines: &[&str]| {
@@ -4817,6 +4872,50 @@ pub(crate) mod stage {
         );
         let w = translate(&p, None);
         assert_eq!(count(&w, BUILT_IN, &[23]), 0); // no HelperInvocation load
+    }
+
+    #[test]
+    fn pixel_readfirstlane_under_a_narrowed_wqm_exec_keeps_helpers() {
+        // `exec = saved & !exec` after a compare, both built under the WQM state: the lanes are
+        // among the quad lanes, helpers included, on the host as on the console
+        let p = ps_blob(
+            0x100,
+            &[
+                "[w64] s_wqm_b64 exec, exec",
+                "[w64] s_mov_b64 s[2:3], exec",
+                "[w64] v_cmpx_eq_u32 0, v0",
+                "[w64] s_andn2_b64 exec, s[2:3], exec",
+                "v_readfirstlane_b32 s5, v0",
+            ],
+        );
+        let w = translate(&p, None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0); // no HelperInvocation load
+    }
+
+    #[test]
+    fn pixel_readfirstlane_of_a_loop_local_value_translates_as_a_copy() {
+        let mut lines = vec!["[w64] s_wqm_b64 exec, exec"];
+        lines.extend(super::leaving_loop(
+            &["v_mov_b32 v9, s4", "[w64] v_readfirstlane_b32 s5, v9"],
+            &[],
+        ));
+        let w = translate(&ps_blob(0x100, &lines), None);
+        assert_eq!(count(&w, BUILT_IN, &[23]), 0);
+        let wave_ops = |w: &[u32]| {
+            insts(w)
+                .iter()
+                .filter(|(op, _)| matches!(*op, 338 | 339))
+                .count()
+        };
+        assert_eq!(wave_ops(&w), 0); // no BroadcastFirst or Ballot: a copy
+                                     // a per-lane source in the same loop is still a first-lane read under a proved state
+        let mut lines = vec!["[w64] s_wqm_b64 exec, exec"];
+        lines.extend(super::leaving_loop(
+            &["[w64] v_readfirstlane_b32 s5, v0"],
+            &[],
+        ));
+        let w = translate(&ps_blob(0x100, &lines), None);
+        assert!(wave_ops(&w) > 0);
     }
 
     #[test]

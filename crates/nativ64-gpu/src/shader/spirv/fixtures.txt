@@ -1382,3 +1382,11 @@ ff03a2be0000f018	s_mov_b32 s34, 0x18f00000
 8003a3be	s_mov_b32 s35, 0
 080110f101040601	image_gather4_l v[4:7], v[1:3], s[24:31], s[32:35] dmask:0x1 dim:SQ_RSRC_IMG_2D
 080210f101040601	image_gather4_l v[4:7], v[1:3], s[24:31], s[32:35] dmask:0x2 dim:SQ_RSRC_IMG_2D
+7e0480be	[w64] s_mov_b64 s[0:1], exec
+0012fe87	[w64] s_and_b64 exec, s[0:1], s[18:19]
+0402127e	v_mov_b32 v9, s4
+6a00c1d400090002	[w64] v_cmp_lt_u32 vcc, v0, s4
+126a928a	[w64] s_andn2_b64 s[18:19], s[18:19], vcc
+0004febe	[w64] s_mov_b64 exec, s[0:1]
+8112144a	v_add_nc_u32 v10, 1, v9
+027efe8a	[w64] s_andn2_b64 exec, s[2:3], exec

@@ -516,9 +516,10 @@ pub(super) fn narrows(m: &Masks, mut a: Val, b: Val) -> bool {
 /// instructions may hold different values per lane when read after the region (`.1`: the
 /// region of a branch inside a loop, whose lanes leave at different iterations), and the
 /// blocks strictly inside a branch's region, without its join (`.2`).
-fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>, HashSet<BlockId>) {
+fn divergent_blocks(f: &Func, m: &Masks) -> Divergent {
     let (mut phis, mut all, mut inside) =
         (HashSet::default(), HashSet::default(), HashSet::default());
+    let mut loops = Vec::new();
     let pdom = post_idoms(f);
     for (d, blk) in f.blocks.iter().enumerate() {
         let Term::Branch { op, cond, .. } = &blk.term else {
@@ -548,13 +549,24 @@ fn divergent_blocks(f: &Func, m: &Masks) -> (HashSet<BlockId>, HashSet<BlockId>,
         inside.extend(seen.iter().copied());
         phis.extend(join);
         if cyclic {
-            all.extend(seen);
-            all.insert(d);
-            all.extend(join);
+            let mut cycle = seen.clone();
+            cycle.insert(d);
+            let mut with_join = cycle.clone();
+            with_join.extend(join);
+            all.extend(with_join.iter().copied());
+            loops.push((cycle, with_join));
         }
     }
-    (phis, all, inside)
+    (phis, all, inside, loops)
 }
+
+/// What `divergent_blocks` finds: see its doc, and for each lane-wise branch inside a loop the
+/// blocks of the loop (`.0`) and those plus the join (`.1`).
+type Divergent = (HashSet<BlockId>, HashSet<BlockId>, HashSet<BlockId>, Loops);
+
+/// The blocks of a loop with a lane-wise branch, and those plus the join after it.
+type LoopBlocks = (HashSet<BlockId>, HashSet<BlockId>);
+type Loops = Vec<LoopBlocks>;
 
 fn is_store(inst: &Inst) -> bool {
     let n = inst.instr.name();
@@ -759,7 +771,62 @@ pub(super) fn uniform_vals(
     m: &Masks,
     sections: &HashMap<usize, LaneUse>,
 ) -> Vec<Option<Dom>> {
-    let (div_phis, div_all, _) = divergent_blocks(f, m);
+    uniform_fixpoint(f, m, sections, false).0
+}
+
+/// Values that are the same in every lane of the loop that holds their definition, read inside
+/// it: a lane-wise branch in a loop lets lanes leave at different iterations, so a value
+/// defined there differs per lane for a reader after the loop (`uniform_vals` gives `None`),
+/// but the lanes still active inside it are on the same iteration and ran the definition
+/// together. A use is covered when it sits in every such loop its operands are defined in.
+pub(super) struct LoopUniform {
+    vals: Vec<Option<Dom>>,
+    loops: Loops,
+}
+
+impl LoopUniform {
+    pub(super) fn compute(f: &Func, m: &Masks, sections: &HashMap<usize, LaneUse>) -> Self {
+        let (vals, loops) = uniform_fixpoint(f, m, sections, true);
+        LoopUniform { vals, loops }
+    }
+
+    /// `v` read in block `at`, by an instruction running under `e`.
+    pub(super) fn holds(&self, f: &Func, m: &Masks, v: Val, at: BlockId, e: Option<Dom>) -> bool {
+        let Some(d) = self.vals[v.0 as usize] else {
+            return false;
+        };
+        let ok = match f.vals[v.0 as usize].def {
+            ValDef::Inst { block, .. } => def_visible(&self.loops, block, at),
+            _ => true,
+        };
+        ok && match e {
+            Some(e) => covers(m, d, e),
+            None => d == Dom::Full,
+        }
+    }
+}
+
+/// A value defined in `def` is the same for the active lanes of every loop of a lane-wise
+/// branch that holds `def`, read in `at`: `at` is in those loops too, and `def` is not in the
+/// join after one of them.
+fn def_visible(loops: &[(HashSet<BlockId>, HashSet<BlockId>)], def: BlockId, at: BlockId) -> bool {
+    loops.iter().all(|(cycle, with_join)| {
+        if !with_join.contains(&def) {
+            true
+        } else {
+            cycle.contains(&def) && cycle.contains(&at)
+        }
+    })
+}
+
+/// `loose`: see `LoopUniform`. The second result is the loops of lane-wise branches.
+fn uniform_fixpoint(
+    f: &Func,
+    m: &Masks,
+    sections: &HashMap<usize, LaneUse>,
+    loose: bool,
+) -> (Vec<Option<Dom>>, Loops) {
+    let (div_phis, div_all, _, loops) = divergent_blocks(f, m);
     let mut uni: Vec<Option<Dom>> = f
         .vals
         .iter()
@@ -796,8 +863,14 @@ pub(super) fn uniform_vals(
                         let mut acc = Some(Dom::Full);
                         for (_, s) in &f.blocks[block].phis[index].args {
                             if let Src::Val(x) = s {
+                                let seen_here = match f.vals[x.0 as usize].def {
+                                    ValDef::Inst { block: bd, .. } if loose => {
+                                        def_visible(&loops, bd, block)
+                                    }
+                                    _ => true,
+                                };
                                 acc = match (acc, uni[x.0 as usize]) {
-                                    (Some(a), Some(d)) => meet(m, a, d),
+                                    (Some(a), Some(d)) if seen_here => meet(m, a, d),
                                     _ => None,
                                 };
                             }
@@ -815,14 +888,21 @@ pub(super) fn uniform_vals(
                     {
                         continue;
                     }
+                    // loose: a block of a loop is fine, the join after one is not
+                    let region_ok = if loose {
+                        def_visible(&loops, block, block)
+                    } else {
+                        !div_all.contains(&block)
+                    };
                     inst_uniform(
                         f,
                         m,
                         inst,
                         &uni,
-                        !div_all.contains(&block),
+                        region_ok,
                         store_before.contains(&(block, index)),
                         lds_clean.contains(&(block, index)),
+                        loose.then_some((&loops[..], block)),
                     )
                 }
             };
@@ -833,7 +913,7 @@ pub(super) fn uniform_vals(
             }
         }
         if !changed {
-            return uni;
+            return (uni, loops);
         }
     }
 }
@@ -846,6 +926,8 @@ fn inst_uniform(
     region_ok: bool,
     after_store: bool,
     lds_clean: bool,
+    // loose: the loops of lane-wise branches and the block of the instruction
+    loose: Option<(&[LoopBlocks], BlockId)>,
 ) -> Option<Dom> {
     let i = &inst.instr;
     let n = i.name();
@@ -879,6 +961,12 @@ fn inst_uniform(
                 }
             } else if !uni[x.0 as usize].is_some_and(|d| covers(m, d, e)) {
                 return None;
+            } else if let (Some((loops, at)), ValDef::Inst { block, .. }) =
+                (loose, f.vals[x.0 as usize].def)
+            {
+                if !def_visible(loops, block, at) {
+                    return None;
+                }
             }
         }
     }
@@ -1411,9 +1499,22 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
     }
     let mut out = HashMap::default();
     let mut regions = None;
+    let mut loop_uniform: Option<LoopUniform> = None;
     for (b, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            if let Some(u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+            if let Some(mut u) = lane_use(f, m, slots, inst, &eq, &first_set) {
+                // a read of a value the lanes of its loop agree on is a copy there
+                if matches!(u, LaneUse::FirstLane)
+                    && inst.instr.name().starts_with("v_readfirstlane")
+                {
+                    if let Some(Some(Src::Val(v))) = inst.srcs.first().map(|s| s.first().copied()) {
+                        let lu = loop_uniform
+                            .get_or_insert_with(|| LoopUniform::compute(f, m, &HashMap::default()));
+                        if lu.holds(f, m, v, b, exec_dom(f, inst)) {
+                            u = LaneUse::Copy;
+                        }
+                    }
+                }
                 // Keep quad-local operations supported under lane-wise flow. These
                 // region sets include the join to reject divergent phis; membership
                 // alone does not make a quad source unavailable.
@@ -1424,7 +1525,7 @@ pub(super) fn lane_uses(f: &Func, m: &Masks, slots: &HashSet<u16>) -> HashMap<us
                         | LaneUse::MaskWord { .. }
                         | LaneUse::Swizzle { .. }
                 ) {
-                    let (divergent, looping, inside) =
+                    let (divergent, looping, inside, _) =
                         regions.get_or_insert_with(|| divergent_blocks(f, m));
                     // A swizzle after the join of a lane-wise branch whose EXEC was restored
                     // to the entry value runs on every lane, each with its own register.
@@ -1559,6 +1660,15 @@ pub(super) fn exec_classes(f: &Func, m: &Masks) -> HashMap<Val, ExecClass> {
                         // `a & !b` narrows `a`; `!a & b` narrows `b` (EXEC, the last source)
                         super::Bit::Andn2 if srcs[0] == Some(Exact) => Exact,
                         super::Bit::Andn1 if srcs.last() == Some(&Some(Exact)) => Exact,
+                        // `a & !b` of two masks built under the same WQM state: the host
+                        // computed both on its own helpers, and the result is a subset of lanes
+                        // that all exist on both sides. An Exact `b` would not do: its helper
+                        // bits are unspecified on the host.
+                        super::Bit::Andn2 | super::Bit::Andn1
+                            if srcs.iter().all(|c| *c == Some(Wqm)) =>
+                        {
+                            Wqm
+                        }
                         _ => Unknown,
                     })
                 };
