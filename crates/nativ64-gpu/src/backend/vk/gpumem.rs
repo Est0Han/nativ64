@@ -410,6 +410,31 @@ impl<'g> GpuMemory<'g> {
         self.hit(at, end)
     }
 
+    /// The device side of the `span` bytes from title address `va`, for an address whose extent
+    /// the caller does not know (a root descriptor): as much of the span as the committed run
+    /// holds, at least the byte `va` itself.
+    pub fn translate_span(&mut self, va: u64, span: u64) -> Option<Mapped> {
+        let (at, end) = bounds(va, span)?;
+        if span <= 1 {
+            return self.translate(va, 1);
+        }
+        // the common case: an import already holds the span
+        if let Some(m) = self.hit(at, end) {
+            return Some(m);
+        }
+        let align = self.gpu.import_alignment().max(1);
+        let room = self.run_around(at).map_or(1, |(_, run_end)| {
+            (run_end / align * align).saturating_sub(at)
+        });
+        let len = span.min(room as u64).max(1);
+        if len > 1 {
+            if let Some(m) = self.translate(va, len) {
+                return Some(m);
+            }
+        }
+        self.translate(va, 1)
+    }
+
     /// The bytes imported from title address `va` on, in the import holding it (0 if none):
     /// how far a shader may read from its device address.
     pub fn reach(&self, va: u64) -> u64 {
@@ -680,6 +705,32 @@ mod tests {
             "{:x?}",
             m.dropped()
         );
+        table::release(a).unwrap();
+        m.sync();
+    }
+
+    #[test]
+    fn a_span_is_imported_even_where_the_title_never_wrote() {
+        let _changes = crate::backend::vk::tests::gpu_changes_lock();
+        let Some(g) = gpu_or_skip() else { return };
+        let mut m = GpuMemory::new(&g);
+        let size = 0x40000;
+        let a = table::alloc(0, size, RESERVE | COMMIT, RW, None).unwrap();
+        touch(a, 0x1000);
+        // one byte: the written page only
+        m.translate(a as u64 + 0x100, 1).unwrap();
+        assert!(m.reach(a as u64 + 0x100) < 0x10000);
+        // a span of a buffer only the GPU writes: the pages after the address come in
+        let span = m.translate_span(a as u64 + 0x100, 0x20000).unwrap();
+        assert!(m.reach(a as u64 + 0x100) >= 0x20000);
+        assert_eq!(
+            span.address,
+            m.translate(a as u64 + 0x100, 1).unwrap().address
+        );
+        // a span running past the committed run is cut at its end
+        let near = (a + size - 0x2000) as u64;
+        m.translate_span(near, 1 << 20).unwrap();
+        assert_eq!(m.reach(near), 0x2000);
         table::release(a).unwrap();
         m.sync();
     }

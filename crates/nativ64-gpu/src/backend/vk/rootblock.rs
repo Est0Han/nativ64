@@ -147,13 +147,21 @@ pub enum FillError {
     Layout(String),
 }
 
-/// The root block for `rows`, or why it cannot be built. `translate` maps a title address to a
-/// device address (None: it is not memory we can import).
+/// The bytes after a root descriptor's address the import behind it must hold. The API gives
+/// the address and no size, a shader reaches the buffer through an unbounded V#, and the pages
+/// the title never wrote stay out of an import (`gpumem.rs` `resident_extent`): without a span a
+/// buffer only the GPU writes would be imported for the one page the address names, and a
+/// shader writing past it would fault the GPU.
+pub const ROOT_DESCRIPTOR_SPAN: u64 = 1 << 20;
+
+/// The root block for `rows`, or why it cannot be built. `translate` maps a title address and
+/// the number of bytes wanted from it (at least 1) to a device address and the bytes imported
+/// from there on (None: it is not memory we can import).
 pub fn fill(
     rows: &[RootLayout],
     args: &RootArgs,
     view_table: u64,
-    translate: &mut dyn FnMut(u64) -> Option<(u64, u64)>,
+    translate: &mut dyn FnMut(u64, u64) -> Option<(u64, u64)>,
 ) -> Result<[u8; BLOCK], FillError> {
     let mut b = [0u8; BLOCK];
     // what each user dword was given: (root type, slot)
@@ -162,11 +170,12 @@ pub fn fill(
         let at = user_offset(n);
         b[at..at + 4].copy_from_slice(&v.to_le_bytes())
     };
-    let mut tr = |a: u64, what: &str| -> Result<(u64, u64), FillError> {
+    let mut tr = |a: u64, span: u64, what: &str| -> Result<(u64, u64), FillError> {
         if a == 0 {
             return Ok((0, 0));
         }
-        translate(a).ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
+        translate(a, span)
+            .ok_or_else(|| FillError::Memory(format!("{what} at {a:#x} is not GPU memory")))
     };
     for r in rows {
         let (n, count) = (usize::from(r.first_user_dword), r.user_sgprs as usize);
@@ -209,6 +218,7 @@ pub fn fill(
             1 => {
                 let (a, _) = tr(
                     args.views.get(&slot).copied().unwrap_or(0),
+                    ROOT_DESCRIPTOR_SPAN,
                     "a root descriptor",
                 )?;
                 user(&mut b, n, a as u32);
@@ -229,7 +239,7 @@ pub fn fill(
                 if from == 0 {
                     return Err(FillError::Memory(format!("{what} is not set")));
                 }
-                let (a, reach) = tr(from, what)?;
+                let (a, reach) = tr(from, 1, what)?;
                 user(&mut b, n, a as u32);
                 b[TABLE_BASE + 8 * n..TABLE_BASE + 8 * n + 8].copy_from_slice(&a.to_le_bytes());
                 let reach = u32::try_from(reach).unwrap_or(u32::MAX);
@@ -313,8 +323,22 @@ mod tests {
             row(4, 0, 0, 0, 3),
         ];
         // device = host + 0x100, 0x40 bytes imported from there on
-        let mut tr = |a: u64| Some((a + 0x100, 0x40));
+        let spans = std::cell::RefCell::new(Vec::new());
+        let mut tr = |a: u64, span: u64| {
+            spans.borrow_mut().push((a, span));
+            Some((a + 0x100, 0x40))
+        };
         let b = fill(&rows, &args, 0xabc0, &mut tr).unwrap();
+        spans.borrow_mut().truncate(3);
+        assert_eq!(
+            spans.borrow().clone(),
+            [
+                (0x1_0000_1000, ROOT_DESCRIPTOR_SPAN),
+                (0x2_0000_0040, 1),
+                (0x2_0000_0040, 1)
+            ],
+            "a root descriptor asks for a span, a table for its first byte"
+        );
         assert_eq!((u32_at(&b, 4 * 8), u32_at(&b, 4 * 9)), (0x1000 + 0x100, 1));
         assert_eq!(
             [10, 11, 12].map(|k| u32_at(&b, 4 * k)),
@@ -351,7 +375,7 @@ mod tests {
             offset: 0,
             values: vec![1, 2, 3, 4],
         }));
-        let b = fill(&[row(0, 0, 4, 30, 2)], &args, 0, &mut |_| None).unwrap();
+        let b = fill(&[row(0, 0, 4, 30, 2)], &args, 0, &mut |_, _| None).unwrap();
         assert_eq!([u32_at(&b, 120), u32_at(&b, 124)], [1, 2]);
         assert_eq!([u32_at(&b, 520), u32_at(&b, 524)], [3, 4]);
         assert_eq!(user_offset(33), 524);
@@ -366,26 +390,27 @@ mod tests {
             view: RootView::Cbv,
             address: 0x5000,
         });
-        let Err(FillError::Memory(e)) = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut |_| None) else {
+        let Err(FillError::Memory(e)) = fill(&[row(1, 0, 2, 8, 0)], &args, 0, &mut |_, _| None)
+        else {
             panic!()
         };
         assert!(e.contains("0x5000"), "{e}");
-        let Err(FillError::Layout(e)) = fill(&[row(0, 0, 4, 60, 0)], &args, 0, &mut |_| None)
+        let Err(FillError::Layout(e)) = fill(&[row(0, 0, 4, 60, 0)], &args, 0, &mut |_, _| None)
         else {
             panic!()
         };
         assert!(e.contains("past the root block"), "{e}");
         // constants reach user dword 62, tables only 32
-        let b = fill(&[row(0, 0, 4, 30, 0)], &args, 0, &mut |_| None).unwrap();
+        let b = fill(&[row(0, 0, 4, 30, 0)], &args, 0, &mut |_, _| None).unwrap();
         assert_eq!(u32_at(&b, 520 + 4), 0);
-        let Err(FillError::Layout(e)) = fill(&[row(3, 0, 1, 32, 0)], &args, 0, &mut |_| None)
+        let Err(FillError::Layout(e)) = fill(&[row(3, 0, 1, 32, 0)], &args, 0, &mut |_, _| None)
         else {
             panic!()
         };
         assert!(e.contains("past the root block"), "{e}");
         // two meanings for one user SGPR
         let both = [row(1, 0, 2, 8, 0), row(0, 0, 4, 8, 1)];
-        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &mut |a| Some((a, 1))) else {
+        let Err(FillError::Layout(e)) = fill(&both, &args, 0, &mut |a, _| Some((a, 1))) else {
             panic!()
         };
         assert!(e.contains("user SGPR 8"), "{e}");

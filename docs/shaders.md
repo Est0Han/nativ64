@@ -1711,7 +1711,10 @@ it says otherwise.
      (a `Function` temporary holds the result); a store under the same condition (and the
      lane's EXEC bit) is skipped. Offset = `soffset + inst offset + voffset (offen) + index *
      stride (idxen)`; SMEM: immediate + optional SGPR. A raw `s_load*` (base not a table)
-     reads at `lo | hi << 32 + offset`, unbounded; so do root descriptors.
+     reads at `lo | hi << 32 + offset`, unbounded; so do root descriptors. The API gives a root
+     descriptor no size, so the backend imports `ROOT_DESCRIPTOR_SPAN` (1 MiB, cut at the end of the
+     committed run) from its address, written by the title or not (`GpuMemory::translate_span`): a
+     buffer only the GPU writes would otherwise be imported for one page and a fill past it fault.
    * Images: `image_sample`, `_l`, `_lz`, dmask any, dims 1D, 2D, 3D, cube, 2D array. The T#
      must be `Loaded`: `textures[index]` (`OpTypeImage` f32 per dimension, `UniformConstant`
      runtime array, set 0 binding 0, one variable per dimension aliasing the binding, `NonUniform`
