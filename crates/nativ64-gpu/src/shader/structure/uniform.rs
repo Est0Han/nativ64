@@ -549,9 +549,23 @@ fn divergent_blocks(f: &Func, m: &Masks) -> Divergent {
         inside.extend(seen.iter().copied());
         phis.extend(join);
         if cyclic {
-            let mut cycle = seen.clone();
+            let mut region = seen.clone();
+            region.insert(d);
+            // the natural loop: the blocks of the region that reach the branch again. The
+            // rest (exit blocks, code up to the join, or everything reachable without a
+            // join) is after the loop.
+            let mut cycle = HashSet::default();
             cycle.insert(d);
-            let mut with_join = cycle.clone();
+            let mut stack = vec![d];
+            while let Some(b) = stack.pop() {
+                for (p, pb) in f.blocks.iter().enumerate() {
+                    if region.contains(&p) && !cycle.contains(&p) && pb.succs().contains(&b) {
+                        cycle.insert(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            let mut with_join = region;
             with_join.extend(join);
             all.extend(with_join.iter().copied());
             loops.push((cycle, with_join));
@@ -918,6 +932,7 @@ fn uniform_fixpoint(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inst_uniform(
     f: &Func,
     m: &Masks,

@@ -3459,6 +3459,99 @@ fn readfirstlane_of_a_value_the_loop_computes_from_scalars_is_a_copy() {
     assert_eq!(lane_uses(&twice), [LaneUse::FirstLane]);
 }
 
+/// `leaving_loop` with a second way out: `s_cbranch_scc0` from the loop to an `s_endpgm` block
+/// (two terminal blocks, so the branch has no join). `def` runs in the loop under `exec_def`,
+/// `read` inside the loop or after it.
+fn leaving_loop_with_exit(
+    def: &[&'static str],
+    inside: &[&'static str],
+    after: &[&'static str],
+) -> Vec<&'static str> {
+    let mut lines = vec![
+        "[w64] s_mov_b64 s[0:1], exec",
+        "[w64] s_mov_b64 s[18:19], exec",
+        "s_mov_b32 s4, 0",
+        "[w64] s_and_b64 exec, s[0:1], s[18:19]",
+    ];
+    lines.extend_from_slice(def);
+    lines.extend(["[w64] s_and_b64 exec, s[0:1], s[18:19]"]);
+    lines.extend_from_slice(inside);
+    lines.push("s_add_u32 s4, s4, 1");
+    let early = lines.len();
+    lines.push("s_cbranch_scc0 EARLY");
+    lines.extend([
+        "[w64] v_cmp_lt_u32 vcc, v0, s4",
+        "[w64] s_andn2_b64 s[18:19], s[18:19], vcc",
+    ]);
+    let back = lines.len();
+    lines.push("s_cbranch_scc1 BACK");
+    lines.push("[w64] s_mov_b64 exec, s[0:1]");
+    lines.extend_from_slice(after);
+    lines.push("s_endpgm");
+    let end = lines.len();
+    lines.push("s_endpgm");
+    let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    lines[early] = leak(format!("s_cbranch_scc0 {}", end - early - 1));
+    lines[back] = leak(format!("s_cbranch_scc1 {}", 3 - back as i32 - 1));
+    lines
+}
+
+#[test]
+fn a_loop_with_an_endpgm_exit_is_not_read_as_uniform() {
+    let def = ["[w64] s_mov_b64 exec, s[0:1]", "v_mov_b32 v9, s4"];
+    // read in the loop: without a join the region is not proven, so the exchange stays
+    let inside = leaving_loop_with_exit(&def, &["[w64] v_readfirstlane_b32 s5, v9"], &[]);
+    assert_eq!(lane_uses(&inside), [LaneUse::FirstLane]);
+    // read after the loop, under the exec the loop started with: the lanes left at
+    // different iterations
+    let after = leaving_loop_with_exit(&def, &[], &["[w64] v_readfirstlane_b32 s5, v9"]);
+    assert_eq!(lane_uses(&after), [LaneUse::FirstLane]);
+    // read after the loop under a mask narrower than the one the definition ran under
+    let narrower = leaving_loop_with_exit(
+        &def,
+        &[],
+        &[
+            "[w64] s_and_b64 exec, s[0:1], s[18:19]",
+            "[w64] v_readfirstlane_b32 s5, v9",
+        ],
+    );
+    assert_eq!(lane_uses(&narrower), [LaneUse::FirstLane]);
+    // same with a definition under the narrowed exec
+    let narrowed = leaving_loop_with_exit(
+        &["v_mov_b32 v9, s4"],
+        &[],
+        &["[w64] v_readfirstlane_b32 s5, v9"],
+    );
+    assert_eq!(lane_uses(&narrowed), [LaneUse::FirstLane]);
+}
+
+#[test]
+fn a_value_of_an_inner_loop_read_in_the_outer_loop_is_per_lane() {
+    // an inner loop with an `s_endpgm` exit inside an outer loop: no join for the inner branch
+    let mut lines: Vec<&'static str> = vec![];
+    let inner = leaving_loop_with_exit(&["v_mov_b32 v9, s4"], &[], &[]);
+    // drop the inner trailing `s_endpgm` pair: the outer loop continues after the inner one
+    let n = inner.len() - 2;
+    let mut body: Vec<&'static str> = inner[..n].to_vec();
+    body.push("[w64] v_readfirstlane_b32 s5, v9");
+    body.push("s_add_u32 s4, s4, 1");
+    let outer_at = body.len();
+    body.push("s_cbranch_scc1 BACK");
+    body.push("s_endpgm");
+    let end = body.len();
+    body.push("s_endpgm");
+    // the early exit targets the last block; the outer back edge goes to line 0
+    let early = body
+        .iter()
+        .position(|l| l.starts_with("s_cbranch_scc0"))
+        .unwrap();
+    body[early] = Box::leak(format!("s_cbranch_scc0 {}", end - early - 1).into_boxed_str());
+    body[outer_at] =
+        Box::leak(format!("s_cbranch_scc1 {}", -(outer_at as i32) - 1).into_boxed_str());
+    lines.extend(body);
+    assert_eq!(lane_uses(&lines), [LaneUse::FirstLane]);
+}
+
 #[test]
 fn a_load_from_a_uniform_address_is_uniform_until_a_store() {
     let m = |lines: &[&str]| {
