@@ -1535,3 +1535,48 @@ f7ff85bf	s_cbranch_scc1 -9
 ff02027e013e0700	v_mov_b32 v1, 0x73e01
 ff02127e013e0700	v_mov_b32 v9, 0x73e01
 f202187e	v_mov_b32 v12, 1.0
+fa02087e000000ff	v_mov_b32_dpp v4, v0 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+fa020c7e005500ff	v_mov_b32_dpp v6, v0 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf
+06090c08	v_sub_f32 v6, v6, v4
+fa020e7e00aa00ff	v_mov_b32_dpp v7, v0 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf
+07090e08	v_sub_f32 v7, v7, v4
+06004bd506ff01040000803e	v_fma_f32 v6, v6, 0.25, v0
+04004bd507e31904	v_fma_f32 v4, v7, -0.5, v6
+fa020a7e010000ff	v_mov_b32_dpp v5, v1 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf
+fa020c7e015500ff	v_mov_b32_dpp v6, v1 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf
+060b0c08	v_sub_f32 v6, v6, v5
+fa020e7e01aa00ff	v_mov_b32_dpp v7, v1 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf
+070b0e08	v_sub_f32 v7, v7, v5
+06004bd506ff05040000803e	v_fma_f32 v6, v6, 0.25, v1
+05004bd507e31904	v_fma_f32 v5, v7, -0.5, v6
+040008c8	v_interp_p1_f32 v2, v4, attr0.x
+050009c8	v_interp_p2_f32 v2, v5, attr0.x
+ff0008060000803e	v_add_f32 v4, 0.25, v0
+f0020a10	v_mul_f32 v5, 0.5, v1
+01030a7e	v_mov_b32 v5, v1
+030042d700080202	v_interp_p1ll_f16 v3, v4, attr0.x
+03005ad7000a0e04	v_interp_p2_f16 v3, v5, attr0.x, v3
+030043d700080a04	v_interp_p1lv_f16 v3, v4, attr0.x, v2
+020000d600080242	v_interp_p1_f32_e64 v2, -v4, attr0.x
+040001d500052200	v_cndmask_b32_e64 v4, v0, v2, s8
+050001d501072200	v_cndmask_b32_e64 v5, v1, v3, s8
+000018c8	v_interp_p1_f32 v6, v0, attr0.x
+010019c8	v_interp_p2_f32 v6, v1, attr0.x
+0f0800f802020202	exp mrt0, v2, v2, v2, v2 done
+0f0800f802060206	exp mrt0, v2, v6, v2, v6 done
+ff0c0c100000803e	v_mul_f32 v6, 0.25, v6
+06010c06	v_add_f32 v6, v6, v0
+f10e0e10	v_mul_f32 v7, -0.5, v7
+070d0806	v_add_f32 v4, v7, v6
+06030c06	v_add_f32 v6, v6, v1
+070d0a06	v_add_f32 v5, v7, v6
+05004bd507ff19040000803e	v_fma_f32 v5, v7, 0.25, v6
+05004bd507e51904	v_fma_f32 v5, v7, 1.0, v6
+f002047e	v_mov_b32 v2, 0.5
+f0020056	v_fmac_f32 v0, 0.5, v1
+f0020856	v_fmac_f32 v4, 0.5, v1
+ff0c08560000803e	v_fmac_f32 v4, 0.25, v6
+f10e0856	v_fmac_f32 v4, -0.5, v7
+ff0c0a560000803e	v_fmac_f32 v5, 0.25, v6
+f10e0a56	v_fmac_f32 v5, -0.5, v7
+0015087e	v_cvt_f16_f32 v4, v0

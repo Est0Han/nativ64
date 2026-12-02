@@ -3642,6 +3642,7 @@ fn f16_rounding_helpers_agree_with_hardware_values() {
 // Stage entry points (chunk 8): synthetic VS and PS blobs, never game bytes
 
 pub(crate) mod stage {
+    mod bary;
     mod cooperative;
     mod grad_samples;
     mod uniform_barrier;
@@ -4292,6 +4293,10 @@ pub(crate) mod stage {
                 71 if o[1] == LOCATION => {
                     locations.insert(o[0], o[2]);
                 }
+                71 if o[1] == BUILT_IN => {
+                    // Synthetic executor input keys reserve the high bit for built-ins.
+                    locations.insert(o[0], o[2] | 0x8000_0000);
+                }
                 248 => {
                     labels.insert(o[0], k);
                 }
@@ -4345,7 +4350,12 @@ pub(crate) mod stage {
                 }
                 65 => {
                     let (root, _) = pointers[&o[2]];
-                    pointers.insert(o[1], (root, Some(scalar(*o.last().unwrap()) as usize)));
+                    let ch = if o.len() == 5 {
+                        4 * scalar(o[3]) + scalar(o[4])
+                    } else {
+                        scalar(*o.last().unwrap())
+                    };
+                    pointers.insert(o[1], (root, Some(ch as usize)));
                 }
                 61 => {
                     let (root, ch) = pointers[&o[2]];
@@ -4375,6 +4385,9 @@ pub(crate) mod stage {
                 }
                 12 => {
                     let v = match o[3] {
+                        50 => vec![f32::from_bits(scalar(o[4]))
+                            .mul_add(f32::from_bits(scalar(o[5])), f32::from_bits(scalar(o[6])))
+                            .to_bits()],
                         62 => vec![
                             f16_to_f32(scalar(o[4]) & 0xffff),
                             f16_to_f32(scalar(o[4]) >> 16),
@@ -4386,6 +4399,16 @@ pub(crate) mod stage {
                         _ => panic!("unhandled GLSL instruction {}", o[3]),
                     };
                     values.insert(o[1], v);
+                }
+                129 | 131 | 133 => {
+                    let (a, b) = (f32::from_bits(scalar(o[2])), f32::from_bits(scalar(o[3])));
+                    let x = match *op {
+                        129 => a + b,
+                        131 => a - b,
+                        133 => a * b,
+                        _ => unreachable!(),
+                    };
+                    values.insert(o[1], vec![x.to_bits()]);
                 }
                 164 | 165 | 167 | 169 | 170 | 171 | 194 | 196 | 197 | 199 => {
                     let a = scalar(o[2]);

@@ -19,6 +19,24 @@ use ash::{
 };
 use std::sync::Mutex;
 
+fn fragment_barycentric(
+    instance: &Instance,
+    phys: vk::PhysicalDevice,
+    have: &[vk::ExtensionProperties],
+) -> bool {
+    if !have
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(khr::fragment_shader_barycentric::NAME))
+    {
+        return false;
+    }
+    let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut bary);
+    // SAFETY: the physical device belongs to this instance and offers the extension.
+    unsafe { instance.get_physical_device_features2(phys, &mut f2) };
+    bary.fragment_shader_barycentric != 0
+}
+
 /// Whether `VK_EXT_shader_image_atomic_int64` is offered with `shaderImageInt64Atomics` and
 /// `R64_UINT` takes storage and atomics (the 64-bit image atomics of D3D12 run on
 /// `R32G32_UINT` resources, seen through `R64_UINT` views).
@@ -114,6 +132,8 @@ struct SubmitState {
 /// Optional features the images and samplers of the replay use when they are there.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Caps {
+    pub fragment_barycentric: bool,
+    pub sample_rate_shading: bool,
     /// `samplerAnisotropy`: the largest ratio the device filters with (None: off).
     pub max_anisotropy: Option<f32>,
     /// `samplerMirrorClampToEdge` (core 1.2).
@@ -272,6 +292,8 @@ impl Gpu {
     /// What this device offers the shader translator.
     pub fn host(&self) -> crate::shader::spirv::Host {
         crate::shader::spirv::Host {
+            fragment_barycentric: self.caps.fragment_barycentric,
+            sample_rate_shading: self.caps.sample_rate_shading,
             image_int64: self.caps.image_int64,
             shared_int64: self.caps.shared_int64,
             resource_min_lod: self.caps.resource_min_lod,
@@ -361,6 +383,8 @@ impl Gpu {
                     )
                 };
                 let mut caps = Caps {
+                    fragment_barycentric: false,
+                    sample_rate_shading: have.core.sample_rate_shading != 0,
                     max_anisotropy: (have.core.sampler_anisotropy != 0)
                         .then_some(limits.max_sampler_anisotropy),
                     mirror_clamp: have.f12.sampler_mirror_clamp_to_edge != 0,
@@ -390,6 +414,7 @@ impl Gpu {
                     .iter()
                     .any(|e| e.extension_name_as_c_str() == Ok(conservative_rasterization::NAME));
                 caps.image_int64 = image_int64(&instance, phys, &have_exts);
+                caps.fragment_barycentric = fragment_barycentric(&instance, phys, &have_exts);
                 caps.compute_derivatives = compute_derivatives(&instance, phys, &have_exts);
                 let subgroups = Subgroups::query(&instance, phys);
                 let mesh = super::mesh::Support::query(&instance, phys)
@@ -579,6 +604,12 @@ impl Gpu {
         }
         let mut ia64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
             .shader_image_int64_atomics(true);
+        let barycentric = fragment_barycentric(instance, phys, &have);
+        let mut bary_features = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(true);
+        if barycentric {
+            exts.push(khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
         let derivatives = compute_derivatives(instance, phys, &have);
         if let Some(kind) = derivatives {
             exts.push(derivative_extension(kind).as_ptr());
@@ -605,6 +636,9 @@ impl Gpu {
         }
         if int64 {
             info = info.push_next(&mut ia64);
+        }
+        if barycentric {
+            info = info.push_next(&mut bary_features);
         }
         if derivatives.is_some() {
             info = info.push_next(&mut derivative_features);

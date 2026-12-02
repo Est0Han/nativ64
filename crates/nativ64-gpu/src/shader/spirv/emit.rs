@@ -707,6 +707,10 @@ impl ComputeDerivatives {
 /// host with everything, for the tools that only translate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Host {
+    /// Enabled `VK_KHR_fragment_shader_barycentric::fragmentShaderBarycentric`.
+    pub fragment_barycentric: bool,
+    /// `sampleRateShading`: sample i/j reads use the invocation's SampleId.
+    pub sample_rate_shading: bool,
     /// `VK_EXT_shader_image_atomic_int64` (`Caps::image_int64`): 64-bit image atomics.
     pub image_int64: bool,
     /// `shaderSharedInt64Atomics`: native 64-bit LDS atomics.
@@ -720,6 +724,8 @@ pub struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
+            fragment_barycentric: true,
+            sample_rate_shading: true,
             image_int64: true,
             shared_int64: true,
             resource_min_lod: true,
@@ -1120,6 +1126,9 @@ impl Tr<'_> {
         let f = self.f;
         let blk = &f.blocks[b];
         for (k, i) in blk.insts.iter().enumerate() {
+            if self.stage.as_ref().is_some_and(|s| s.skip_interpolation(i)) {
+                continue;
+            }
             // Multi-wave cooperation excludes all LDS and device-memory writes. These
             // rendezvous carry no observable communication; outputs rendezvous in the
             // mesh wrapper after every console wave has completed.

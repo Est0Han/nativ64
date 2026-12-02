@@ -28,6 +28,8 @@ type Mode = (bool, bool, bool, bool);
 /// One location and its typed export channels.
 type ParamExport = (u32, Class, Vec<(u32, u32)>);
 
+mod bary;
+
 /// The variables of the entry point, created on first use.
 pub(super) struct Stage<'a> {
     io: &'a StageIo,
@@ -42,6 +44,8 @@ pub(super) struct Stage<'a> {
     stencil: Option<u32>,
     mask_out: Option<u32>,
     interps: BTreeMap<u32, (Mode, u32)>,
+    bary: bary::Analysis,
+    per_vertex: BTreeMap<u32, u32>,
     /// Memory and resources (chunk 9).
     pub(super) res: Res,
     /// A mesh program's outputs (chunk 9b).
@@ -62,6 +66,8 @@ impl<'a> Stage<'a> {
             stencil: None,
             mask_out: None,
             interps: BTreeMap::new(),
+            bary: bary::Analysis::default(),
+            per_vertex: BTreeMap::new(),
             res: Res::new(analysis),
             mesh: MeshState::default(),
         }
@@ -210,6 +216,9 @@ impl<'a> Tr<'a> {
         }
         let v = self.global(StorageClass::Input, ty);
         self.g.m.decorate(v, Decoration::BuiltIn, &[b as u32]);
+        if b == BuiltIn::SampleId {
+            self.g.m.decorate(v, Decoration::Flat, &[]);
+        }
         self.st().builtins.insert(b as u32, v);
         v
     }
@@ -495,7 +504,7 @@ impl<'a> Tr<'a> {
     pub(super) fn begin_stage(&mut self) -> R<()> {
         let io = self.io();
         let tu = self.g.t_u32();
-        self.check_barycentrics()?;
+        self.analyze_interpolation()?;
         if let StageIo::Mesh(m) = io {
             self.check_mesh(m)?;
         }
@@ -638,7 +647,12 @@ impl<'a> Tr<'a> {
                 Ok(self.mesh_first_vertex(m))
             }
             StageIo::Pixel(p) => match p.vgprs.get(&n).copied() {
-                Some(PsVgpr::Bary { .. }) => Ok(self.g.k(0)),
+                Some(PsVgpr::Bary {
+                    linear,
+                    centroid,
+                    sample,
+                    pair,
+                }) => self.entry_bary(n, linear, centroid, sample, pair),
                 Some(PsVgpr::Pos(c)) => {
                     let tf = self.g.t_f32();
                     let v4 = self.vec4(Class::Float);
@@ -706,34 +720,6 @@ impl<'a> Tr<'a> {
             }
         }
         root
-    }
-
-    /// A barycentric VGPR read other than by `v_interp` is an error (`docs/shaders.md`).
-    fn check_barycentrics(&self) -> R<()> {
-        let StageIo::Pixel(p) = self.io() else {
-            return Ok(());
-        };
-        let bary = |s: &Src| match s {
-            Src::Val(v) => self
-                .entry_root(*v)
-                .is_some_and(|n| matches!(p.vgprs.get(&n), Some(PsVgpr::Bary { .. }))),
-            _ => false,
-        };
-        let err = || unsupported("barycentric coordinates used outside v_interp");
-        for blk in &self.f.blocks {
-            for i in &blk.insts {
-                if i.instr.name().starts_with("v_interp") {
-                    continue;
-                }
-                // the implicit VGPR reads are the old values of the written registers
-                let imps = i.imps.iter().filter(|(r, _)| !matches!(r, Reg::V(_)));
-                let srcs = i.srcs.iter().flatten().chain(imps.map(|(_, s)| s));
-                if srcs.into_iter().any(bary) {
-                    return err();
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The branch of a pixel discard no longer leaves: the lane is demoted and runs on.
@@ -869,7 +855,14 @@ impl<'a> Tr<'a> {
     // Pixel input
 
     /// The value of channel `chan` of a pixel input read in `mode`.
-    fn attr_value(&mut self, a: &PsAttr, mode: Mode, chan: u8, high: bool) -> R<u32> {
+    fn attr_value(
+        &mut self,
+        a: &PsAttr,
+        mode: Mode,
+        chan: u8,
+        high: bool,
+        offset: Option<[u32; 2]>,
+    ) -> R<u32> {
         let Some(loc) = a.location else {
             // no vertex output feeds it: the stage data's default (0,0,0,0 / 0,0,0,1 /
             // 1,1,1,0 / 1,1,1,1)
@@ -934,7 +927,18 @@ impl<'a> Tr<'a> {
             }
         };
         let (tf, v4) = (self.scalar(class), self.vec4(class));
-        let all = self.g.load(v4, var);
+        let all = if let Some([x, y]) = offset {
+            self.g.m.capability(Capability::InterpolationFunction);
+            let v2 = self.g.t_v2();
+            let (x, y) = (
+                self.g.fconst(f32::from_bits(x)),
+                self.g.fconst(f32::from_bits(y)),
+            );
+            let offset = self.g.op(Op::CompositeConstruct, v2, &[x, y]);
+            self.g.ext(v4, GL::InterpolateAtOffset, &[var, offset])
+        } else {
+            self.g.load(v4, var)
+        };
         let x = self.g.op(Op::CompositeExtract, tf, &[all, u32::from(chan)]);
         Ok(self.as_reg_bits(class, x))
     }
@@ -957,7 +961,18 @@ impl<'a> Tr<'a> {
         {
             return unsupported("f16 interpolation with source, clamp or output modifiers");
         }
-        if name == "v_interp_p2_f32" {
+        if !name.ends_with("_f16")
+            && (i.mods.abs != 0
+                || i.mods.neg != 0
+                || i.mods.opsel != 0
+                || i.mods.clamp
+                || i.mods.omod != 0)
+        {
+            return unsupported("f32 interpolation with source, clamp or output modifiers");
+        }
+        let manual =
+            attr_of(i).is_some_and(|(a, _)| self.stage.as_ref().unwrap().bary.manual.contains(&a));
+        if name == "v_interp_p2_f32" && !manual {
             let old = c.imps.iter().find(|(r, _)| Some(*r) == dst);
             return match old {
                 Some(&(_, o)) => Ok(o),
@@ -1026,7 +1041,22 @@ impl<'a> Tr<'a> {
         } else if a.half.is_some() {
             return unsupported("an f32 pixel input with a half-precision export link");
         }
-        let mode = if name == "v_interp_mov_f32" {
+        if manual && name == "v_interp_mov_f32" {
+            if i.intrp.vsrc != 2 {
+                return unsupported("v_interp_mov of p10 / p20");
+            }
+            return self.vertex_attr(a, chan, high, 0).map(Opd::V);
+        }
+        let offset = c
+            .inst
+            .dsts
+            .first()
+            .and_then(|(_, v)| self.stage.as_ref().unwrap().bary.offsets.get(v).copied());
+        let mode = if manual {
+            (a.flat, a.linear, false, false)
+        } else if offset.is_some() {
+            (false, true, false, false)
+        } else if name == "v_interp_mov_f32" {
             if i.intrp.vsrc != 2 {
                 return unsupported("v_interp_mov of p10 / p20");
             }
@@ -1051,7 +1081,11 @@ impl<'a> Tr<'a> {
                 _ => return unsupported("interpolation with computed barycentrics"),
             }
         };
-        let bits = self.attr_value(a, mode, chan, high)?;
+        let bits = if manual && !a.flat && name != "v_interp_mov_f32" {
+            self.manual_interp(c, a, chan, high)?
+        } else {
+            self.attr_value(a, mode, chan, high, offset)?
+        };
         if name != "v_interp_p2_f16" {
             // `p1ll` / `p1lv` only start the sum `p2_f16` completes
             return Ok(Opd::V(bits));

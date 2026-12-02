@@ -737,7 +737,7 @@ input without 0x10 is refused separately, since its upper half may be invalid
 input) nor in game runs since unpaired packed inputs transport both halves.
 The link caps locations at 32 vec4s (indices 0 through 31); pipeline creation additionally
 checks `maxVertexOutputComponents/4` and `maxFragmentInputComponents/4`. Ordinary
-f32 interpolation on an fp16 input, computed barycentrics, source/clamp/output modifiers
+f32 interpolation on an fp16 input, source/clamp/output modifiers
 and `mov p10/p20` also remain refused. Rectangle lists with half inputs are refused because
 their geometry-stage interface still assumes ordinary f32 outputs. Lockstep tests execute
 the emitted vertex and pixel SPIR-V on the CPU around reference flat/linear rasterization,
@@ -1068,9 +1068,63 @@ x/y/z/w; front face; ancillary; sample coverage; fixed pos) **[spec]**. Raising:
 that attribute's location: perspective center = default, centroid = `Centroid`, sample =
 `Sample`, linear = `NoPerspective`; `v_interp_mov p0` = `Flat` (D3D and Vulkan both take the
 first vertex as provoking); linked fp16 inputs are unpacked before interpolation and f16
-forms read and round the selected half (flat inputs retain their raw bits). Barycentric VGPRs used other than by
-`v_interp` = error (or `VK_KHR_fragment_shader_barycentric`, later). Position → `FragCoord`,
+forms read and round the selected half (flat inputs retain their raw bits). Computed i/j
+operands use the classification below. Barycentric VGPR reads outside an interpolation
+dependency remain refused. Position → `FragCoord`,
 front face → `FrontFacing`, ancillary → `SampleId`, coverage → `SampleMask`.
+
+**Computed pixel barycentrics** (`spirv/emit/stage/bary.rs`). Classification follows SSA
+definitions of both passes before entry VGPRs are emitted; a computed j must not be hidden
+by the ordinary `p2` passthrough. There are two representations:
+
+- A matched **f32** p1/p2 pair using linear **center** i/j plus the same derivative-scaled x/y
+  offsets becomes GLSL.std.450 `InterpolateAtOffset` on the linked `NoPerspective` input,
+  with `InterpolationFunction` capability. The recognized derivatives are full-mask DPP
+  quad broadcasts (1 minus 0 for x, 2 minus 0 for y), followed by multiply/add, FMA, or FMAC chains.
+  The offsets are recovered as the original literal bits, never by inverting a derivative
+  matrix. Both coordinates must agree. Only multiples of 1/16 in [-0.5, 0.4375] are used,
+  within Vulkan's guaranteed offset range and precision. This is limited to one block,
+  unchanged EXEC, no phi, matching attribute/channel, and a
+  closed coordinate graph whose partial sum has no other observer. Coordinate arithmetic
+  is then omitted; this path needs no barycentric device extension.
+- Otherwise the attribute uses `PerVertexKHR` `Input` arrays of three vec4s at the **same
+  linked locations**. Entry i/j come from components 1/2 of `BaryCoordKHR` or
+  `BaryCoordNoPerspKHR`; centroid/sample groups use `InterpolateAtCentroid` /
+  `InterpolateAtSample` on the single built-in of each kind. Ordinary supported ALU,
+  copies, selections, implicit accumulators and derivatives keep their original computation. p1 emits
+  `fma(i, P1-P0, P0)` and p2 emits `fma(j, P2-P0, partial)`, preserving the partial result
+  across instructions. Delta subtractions carry `NoContraction`. Thus different offsets
+  for i/j, dynamic or out-of-range offsets, and perspective-weight derivatives use the
+  explicit math; perspective weights plus screen-space derivatives do **not** generally
+  equal perspective interpolation at an offset.
+
+For linked fp16/pack2 inputs, the existing producer unpacking and low/high location mapping
+are reused. `p1ll_f16` produces an f32 partial; `p1lv_f16` instead takes P0 from the selected
+half of its explicit VGPR addend. `p2_f16` uses its explicit partial-sum source, applies the
+existing RTE conversion, and preserves the other destination half. Even a proven affine
+offset uses explicit vertex math for f16: the preserved half contains p1's partial bits,
+which cannot be replaced by a complete interpolated value. Flat/raw-half transport
+and all existing export-link checks remain in force. The previously documented uncertainty
+about hardware-rounded f16 parameter deltas still applies; neither path promises identical
+hardware interpolation rounding, denormal handling, or signed-zero behavior.
+
+`backend/vk/device.rs` queries **both** `VK_KHR_fragment_shader_barycentric` and its
+`fragmentShaderBarycentric` feature, enables them only together, and passes the enabled
+feature through `Caps` / `Host`. Explicit vertex math requires this feature, including
+when only j is computed, and otherwise returns a named `Unsupported`. Undefined coordinate
+SSA values, interpolation source/clamp/output modifiers, unsupported ALU, and the native
+three-dword pull-model entry group are refused with specific reasons; the latter's
+reciprocal-weight representation is not inferred from ordinary i/j. Computed reads of flat
+or raw-half attributes remain refused because their native parameter deltas are not proven.
+Sample-coordinate queries additionally require the enabled `sampleRateShading` feature.
+
+Sources: [KHR barycentric SPIR-V extension](https://github.khronos.org/SPIRV-Registry/extensions/KHR/SPV_KHR_fragment_shader_barycentric.html),
+[GLSL interpolation instructions](https://registry.khronos.org/SPIR-V/specs/unified1/GLSL.std.450.html),
+and the RDNA2 ISA listed above. Tests use synthetic LLVM `gfx1030` fixtures, translation plus
+`spirv-val`, and CPU execution of emitted SPIR-V for both passes and half packing. The
+destination-half selector also reuses the existing gfx1013 fixture encoding. No private
+corpus remeasurement or GPU rendering validation was done for this change; the 163-refusal
+figure elsewhere is the earlier snapshot, not a count of shaders fixed here.
 
 **Outputs.** VS `exp pos0` → `Position` (D3D clip space; the backend sets a negative viewport
 height so y matches); `exp pos1..` with usage 7 → `ClipDistance`; `exp param n` → `Output` at
