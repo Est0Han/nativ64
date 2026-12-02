@@ -113,7 +113,13 @@ separate limits, not total process or device memory measurements.
   default `XMemAlloc` are glibc: thresholds are fixed (`xmem::return_big_blocks_to_the_host`) so
   blocks of 1 MiB or more are `munmap`ped by `free`. The GPU keeps host-pointer imports
   (`gpumem.rs`: dropped on a recorded change, after 300 idle submissions, or LRU past `IMPORT_CAP`, 2 GiB, counting only imports not used in the last two submissions: a lower cap churned dozens of imports and view records per frame) and
-  placed images (dropped when memory under them changes). The memory line (every 600 frames) ends
+  placed images (dropped when memory under them changes). **RADV limit**: it refuses host-pointer
+  import (`vkAllocateMemory`) of shared memfd memory, which is what pool memory (`XMemMapPhysicalPages`)
+  is: the import fails, is logged once (`RADV refuses host-pointer import of shared memfd memory`) and
+  remembered per range until memory there changes, and a draw reading pool memory is skipped. NVIDIA
+  imports it. The two pool import tests (`gpumem.rs`) print `SKIPPED` there; a fallback is not
+  designed here. Device addresses on RADV are canonical upper-half (`0xffff_8000_0000_0000` and up):
+  `address_fits` accepts them, shaders sign-extend 48-bit bases (`docs/shaders.md`). The memory line (every 600 frames) ends
   with `host: anon .. (trim freed ..), shmem .., xmem pages .., xmem file ..`: `xmem file` above
   `xmem pages` means freed pages stayed in the file.
 - Lifetime of images (`d3d12/resource.rs`, `backend/vk/textures.rs`, `draw.rs`): releasing a

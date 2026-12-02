@@ -28,7 +28,7 @@
 use super::{log_once, profile, Gpu, HostBuffer};
 use ash::vk;
 use nativ64::api_ms_win_core_memory as table;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Device addresses must fit a 48-bit base (a built V# keeps 48 bits), which the shader
 /// sign-extends from bit 47 as the hardware does: below `2^47`, or in the upper canonical half
@@ -43,8 +43,11 @@ fn address_fits(address: u64, len: u64) -> bool {
             .checked_add(len)
             .is_some_and(|end| end <= ADDRESS_LOWER)
     } else {
-        // a range ending at the very top wraps to 0: still canonical
+        // a range may end exactly at the top (wrapping to 0), never past it
         address >= ADDRESS_UPPER
+            && address
+                .checked_add(len)
+                .map_or(address.wrapping_add(len) == 0, |_| true)
     }
 }
 
@@ -214,6 +217,9 @@ fn import_cap() -> usize {
 pub struct GpuMemory<'g> {
     gpu: &'g Gpu,
     imports: BTreeMap<usize, Import<'g>>,
+    /// The `(start, end)` ranges the driver refused to import: not asked again (a frame would
+    /// repeat the failing `vkAllocateMemory` for every draw) until memory there changes.
+    refused: BTreeSet<(usize, usize)>,
     /// Imports replaced by a bigger one during the submission in progress, by start.
     retired: Vec<(usize, Import<'g>)>,
     /// Submissions that synced.
@@ -236,6 +242,7 @@ impl<'g> GpuMemory<'g> {
         GpuMemory {
             gpu,
             imports: BTreeMap::new(),
+            refused: BTreeSet::new(),
             retired: Vec::new(),
             epoch: 0,
             changed: Vec::new(),
@@ -365,6 +372,8 @@ impl<'g> GpuMemory<'g> {
         if changed {
             let changes = std::mem::take(&mut self.changed);
             self.forget(&changes);
+            self.refused
+                .retain(|&(s, e)| !changes.iter().any(|&(a, b)| a < e && s < b));
             self.changed = changes;
         }
         self.keep_held(IDLE_SUBMISSIONS, held);
@@ -569,6 +578,9 @@ impl<'g> GpuMemory<'g> {
         // a scene's imports add up to a host stall (`nativ64::stall`)
         let _busy = nativ64::stall::busy();
         let (start, end) = self.widen(start, end);
+        if self.refused.contains(&(start, end)) {
+            return None;
+        }
         let old: Vec<usize> = self
             .overlapping(start, end)
             .into_iter()
@@ -596,9 +608,21 @@ impl<'g> GpuMemory<'g> {
         let buffer = match imported {
             Ok(b) => b,
             Err(e) => {
-                log_once(format!(
-                    "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
-                ));
+                if crate::xmem::is_pool_backed(start) {
+                    log_once(
+                        "GPU memory: RADV refuses host-pointer import of shared memfd memory \
+                         (driver limit): draws reading pool memory are skipped"
+                            .to_string(),
+                    );
+                } else {
+                    log_once(format!(
+                        "GPU memory: cannot import {start:#x}..{end:#x}: {e}"
+                    ));
+                }
+                if self.refused.len() >= 4096 {
+                    self.refused.clear();
+                }
+                self.refused.insert((start, end));
                 return None;
             }
         };
@@ -1150,6 +1174,8 @@ mod tests {
         assert!(address_fits(0xffff_8001_0080_0000, 0x1000));
         assert!(address_fits(0xffff_ffff_ffff_f000, 0x1000));
         assert!(!address_fits(0xffff_7fff_ffff_f000, 0x10));
+        assert!(!address_fits(0xffff_ffff_ffff_f000, 0x2000));
+        assert!(address_fits(0xffff_ffff_ffff_f000, 0));
     }
 
     #[test]
@@ -1232,11 +1258,19 @@ mod tests {
     /// kernel's userptr import is anonymous memory only, so `vkAllocateMemory` fails and a draw
     /// that reads pool memory is skipped (a real limitation, see `docs/gpu.md`); a test that
     /// needs such an import skips there instead of failing on the driver.
+    /// A skip line the test harness does not capture (a green skipped test must be seen).
+    fn skip_visible(why: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED (not tested here): {why}");
+    }
+
     fn pool_import_works(g: &Gpu, base: usize) -> bool {
         match g.import_host(base as *mut u8, 0x10000) {
             Ok(_) => true,
             Err(e) => {
-                println!("skipped: the driver cannot import pool (shared) memory ({e})");
+                skip_visible(&format!(
+                    "the driver cannot import pool (shared) memory ({e}); see docs/gpu.md"
+                ));
                 false
             }
         }
